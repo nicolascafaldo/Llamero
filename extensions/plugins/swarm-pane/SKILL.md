@@ -1,5 +1,5 @@
 ---
-name: swarm_pane
+name: swarm-pane
 description: >-
   ONLY for the coordinator of an active /swarm session. What the coordinator
   writes so the Swarm UI's Overview can show the swarm's goal, its groups of

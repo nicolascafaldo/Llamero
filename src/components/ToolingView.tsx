@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   CircleOff,
@@ -25,9 +25,13 @@ import {
   FileCode2,
   LogIn,
   LogOut,
+  Square,
+  CheckSquare,
 } from 'lucide-react';
 import {
   BUILTIN_TOOL_CATALOG,
+  compareAlphaNum,
+  normalizeUniversalName,
   type CustomSlashCommand,
   type CustomToolDefinition,
   type HarnessConfig,
@@ -58,7 +62,7 @@ interface ToolingViewProps {
   onToast?: (text: string, kind?: 'info' | 'error') => void;
 }
 
-type ToolingTab = 'mcp' | 'tools' | 'plugins' | 'builtin';
+type ToolingTab = 'mcp' | 'tools' | 'plugins';
 type McpAddMode = 'form' | 'json';
 
 const SAMPLE_MCP_JSON = `{
@@ -124,13 +128,8 @@ function formatKeyValueLines(rec: Record<string, string> | undefined, separator:
 }
 
 function slugifyId(name: string, prefix: string): string {
-  return (
-    name
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9-_]+/g, '-')
-      .replace(/^-|-$/g, '') || `${prefix}-${Date.now()}`
-  );
+  const cleaned = normalizeUniversalName(name, '');
+  return cleaned || `${prefix}-${Date.now()}`;
 }
 
 function parseMcpJsonInput(raw: string): { entries: McpServerConfig[]; error?: string } {
@@ -168,7 +167,10 @@ function parseMcpJsonInput(raw: string): { entries: McpServerConfig[]; error?: s
     if (!hasUrl && !hasCmd) continue;
 
     const id = slugifyId(key, 'mcp');
-    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : key;
+    const name = slugifyId(
+      typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : id,
+      'mcp'
+    );
     if (hasUrl && !hasCmd) {
       const headers =
         obj.headers && typeof obj.headers === 'object' && !Array.isArray(obj.headers)
@@ -275,12 +277,17 @@ export function ToolingView({
 }: ToolingViewProps) {
   const [oauthBusyId, setOauthBusyId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ToolingTab>('mcp');
-  const [builtinSearch, setBuiltinSearch] = useState('');
+  const [mcpSearch, setMcpSearch] = useState('');
+  const [toolSearch, setToolSearch] = useState('');
+  const [pluginSearch, setPluginSearch] = useState('');
   const [expandedServerIds, setExpandedServerIds] = useState<Record<string, boolean>>({});
   const [mcpBusyId, setMcpBusyId] = useState<string | null>(null);
   const [rescanning, setRescanning] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [localErrorBanner, setLocalErrorBanner] = useState<string | null>(null);
+  const [deleteMode, setDeleteMode] = useState(false);
+  const [selectedDeleteKeys, setSelectedDeleteKeys] = useState<Set<string>>(new Set());
+  const [deletingBatch, setDeletingBatch] = useState(false);
 
   // Add / Edit MCP server form
   const [mcpFormOpen, setMcpFormOpen] = useState(false);
@@ -319,41 +326,120 @@ export function ToolingView({
     [mcpRuntimes]
   );
   const mcpList = useMemo(
-    () => Object.values(harnessConfig.mcpServers || {}),
+    () =>
+      Object.values(harnessConfig.mcpServers || {}).sort((a, b) =>
+        compareAlphaNum(a.name || a.id, b.name || b.id)
+      ),
     [harnessConfig.mcpServers]
   );
   const customTools = useMemo(
-    () => harnessConfig.customTools || [],
+    () => [...(harnessConfig.customTools || [])].sort((a, b) => compareAlphaNum(a.name, b.name)),
     [harnessConfig.customTools]
   );
+  const slashPlugins = useMemo(
+    () => [...(harnessConfig.slashCommands || [])].sort((a, b) => compareAlphaNum(a.name, b.name)),
+    [harnessConfig.slashCommands]
+  );
   const disabledSet = useMemo(
-    () => new Set(harnessConfig.disabledTools || []),
+    () => new Set((harnessConfig.disabledTools || []).map((t) => normalizeUniversalName(t, t))),
     [harnessConfig.disabledTools]
   );
 
   const activeBuiltinCount = BUILTIN_TOOL_CATALOG.filter((t) => !disabledSet.has(t.name)).length;
   const activeCustomToolCount = customTools.filter((t) => !disabledSet.has(t.name)).length;
+  const totalToolsCount = BUILTIN_TOOL_CATALOG.length + customTools.length;
+  const activeToolsCount = activeBuiltinCount + activeCustomToolCount;
   const connectedMcpCount = mcpList.filter(
     (s) => runtimeMap.get(s.id)?.status === 'connected'
   ).length;
 
+  const filteredMcpList = useMemo(() => {
+    const q = mcpSearch.trim().toLowerCase();
+    if (!q) return mcpList;
+    return mcpList.filter((srv) => {
+      const rt = runtimeMap.get(srv.id);
+      const cmdText =
+        srv.type === 'stdio'
+          ? `${srv.command || ''} ${(srv.args || []).join(' ')}`
+          : srv.url || '';
+      const toolHit = rt?.tools.some(
+        (t) => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)
+      );
+      return (
+        srv.name.toLowerCase().includes(q) ||
+        srv.id.toLowerCase().includes(q) ||
+        srv.type.toLowerCase().includes(q) ||
+        cmdText.toLowerCase().includes(q) ||
+        Boolean(toolHit)
+      );
+    });
+  }, [mcpList, mcpSearch, runtimeMap]);
+
+  const filteredSlashPlugins = useMemo(() => {
+    const q = pluginSearch.trim().toLowerCase();
+    if (!q) return slashPlugins;
+    return slashPlugins.filter(
+      (cmd) =>
+        cmd.name.toLowerCase().includes(q) ||
+        cmd.description.toLowerCase().includes(q) ||
+        cmd.promptTemplate.toLowerCase().includes(q)
+    );
+  }, [slashPlugins, pluginSearch]);
+
   const jsonPreview = useMemo(() => parseMcpJsonInput(mcpJsonDraft), [mcpJsonDraft]);
 
-  const groupedBuiltins = useMemo(() => {
-    const q = builtinSearch.trim().toLowerCase();
-    const filtered = BUILTIN_TOOL_CATALOG.filter(
-      (tool) =>
-        !q ||
-        tool.name.toLowerCase().includes(q) ||
-        tool.description.toLowerCase().includes(q)
-    );
-    const groups: Record<string, typeof BUILTIN_TOOL_CATALOG> = {};
-    for (const item of filtered) {
-      if (!groups[item.category]) groups[item.category] = [];
-      groups[item.category].push(item);
-    }
-    return Object.entries(groups);
-  }, [builtinSearch]);
+  const unifiedTools = useMemo(() => {
+    type UnifiedToolEntry =
+      | {
+          kind: 'builtin';
+          key: string;
+          name: string;
+          description: string;
+          modes: ('plan' | 'build')[];
+          permissionAction: string;
+        }
+      | {
+          kind: 'custom';
+          key: string;
+          name: string;
+          description: string;
+          tool: CustomToolDefinition;
+        };
+
+    const all: UnifiedToolEntry[] = [
+      ...BUILTIN_TOOL_CATALOG.map(
+        (t): UnifiedToolEntry => ({
+          kind: 'builtin',
+          key: `builtin:${t.name}`,
+          name: t.name,
+          description: t.description,
+          modes: t.modes,
+          permissionAction: t.permissionAction,
+        })
+      ),
+      ...customTools.map(
+        (t): UnifiedToolEntry => ({
+          kind: 'custom',
+          key: `custom:${t.id}`,
+          name: t.name,
+          description: t.description,
+          tool: t,
+        })
+      ),
+    ];
+
+    const q = toolSearch.trim().toLowerCase();
+    return all
+      .filter(
+        (item) =>
+          !q ||
+          item.name.toLowerCase().includes(q) ||
+          item.description.toLowerCase().includes(q) ||
+          (item.kind === 'custom' && item.tool.filePath.toLowerCase().includes(q)) ||
+          item.kind.includes(q)
+      )
+      .sort((a, b) => compareAlphaNum(a.name, b.name));
+  }, [customTools, toolSearch]);
 
   const actionBlockNote = (action: string): string | null => {
     if (action === 'none') return null;
@@ -430,10 +516,10 @@ export function ToolingView({
   const handleSaveMcp = async (e: React.FormEvent, connectImmediately: boolean) => {
     e.preventDefault();
     setLocalErrorBanner(null);
-    const cleanName = mcpName.trim();
+    const cleanName = normalizeUniversalName(mcpName, '');
     if (!cleanName) return;
 
-    const id = editingMcpId || slugifyId(cleanName, 'mcp');
+    const id = editingMcpId || cleanName;
     const envObj = parseKeyValueLines(mcpEnvText, '=');
     const headersObj = parseKeyValueLines(mcpHeadersText, ':');
 
@@ -536,19 +622,6 @@ export function ToolingView({
     }
   };
 
-  const handleDeleteMcp = async (srv: McpServerConfig) => {
-    setMcpBusyId(srv.id);
-    try {
-      await onDisconnectMcp(srv.id);
-      const next = { ...harnessConfig.mcpServers };
-      delete next[srv.id];
-      await onUpdateHarnessConfig({ mcpServers: next });
-      onToast?.(`Removed "${srv.name}"`);
-    } finally {
-      setMcpBusyId(null);
-    }
-  };
-
   // --- Custom Tool handlers ---
   const handleSaveCustomTool = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -574,16 +647,6 @@ export function ToolingView({
     }
   };
 
-  const handleDeleteCustomTool = async (tool: CustomToolDefinition) => {
-    setLocalErrorBanner(null);
-    try {
-      await onDeleteCustomTool(tool.filePath);
-      onToast?.(`Removed ${tool.filePath}`);
-    } catch (err) {
-      setLocalErrorBanner(err instanceof Error ? err.message : 'Failed to remove tool.');
-    }
-  };
-
   // --- Slash Plugin handlers ---
   const openNewPluginForm = () => {
     setEditingPluginId(null);
@@ -604,7 +667,7 @@ export function ToolingView({
   const handleSavePlugin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLocalErrorBanner(null);
-    const cleanName = pluginName.trim().replace(/^\/+/, '').replace(/\s+/g, '-');
+    const cleanName = normalizeUniversalName(pluginName, '');
     const cleanTemplate = pluginTemplate.trim();
     if (!cleanName || !cleanTemplate) return;
 
@@ -633,17 +696,17 @@ export function ToolingView({
     }
   };
 
-  const handleDeletePlugin = async (cmd: CustomSlashCommand) => {
-    setLocalErrorBanner(null);
-    try {
-      await onUpdateHarnessConfig({
-        slashCommands: harnessConfig.slashCommands.filter((c) => c.id !== cmd.id),
-      });
-      onToast?.(`Removed /${cmd.name}`);
-    } catch (err) {
-      setLocalErrorBanner(err instanceof Error ? err.message : 'Failed to remove plugin.');
-    }
-  };
+  useEffect(() => {
+    if (!deleteMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !deletingBatch) {
+        setDeleteMode(false);
+        setSelectedDeleteKeys(new Set());
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [deleteMode, deletingBatch]);
 
   const handleToggleToolEnabled = async (name: string) => {
     setLocalErrorBanner(null);
@@ -657,18 +720,136 @@ export function ToolingView({
     }
   };
 
+  // --- Top-bar Delete Mode helpers ---
+  const visibleDeletableKeys = useMemo(() => {
+    if (activeTab === 'mcp') return filteredMcpList.map((srv) => srv.id);
+    if (activeTab === 'tools') {
+      return unifiedTools
+        .filter((entry): entry is Extract<typeof entry, { kind: 'custom' }> => entry.kind === 'custom')
+        .map((entry) => entry.tool.filePath);
+    }
+    return filteredSlashPlugins.map((cmd) => cmd.id);
+  }, [activeTab, filteredMcpList, unifiedTools, filteredSlashPlugins]);
+
+  const totalDeletableInTab =
+    activeTab === 'mcp'
+      ? mcpList.length
+      : activeTab === 'tools'
+        ? customTools.length
+        : slashPlugins.length;
+
+  const selectedInTabCount = useMemo(
+    () => visibleDeletableKeys.filter((k) => selectedDeleteKeys.has(k)).length,
+    [visibleDeletableKeys, selectedDeleteKeys]
+  );
+
+  const allVisibleSelected =
+    visibleDeletableKeys.length > 0 && selectedInTabCount === visibleDeletableKeys.length;
+
+  const switchTab = (tab: ToolingTab) => {
+    setActiveTab(tab);
+    setDeleteMode(false);
+    setSelectedDeleteKeys(new Set());
+  };
+
+  const toggleDeleteMode = () => {
+    if (deleteMode) {
+      setDeleteMode(false);
+      setSelectedDeleteKeys(new Set());
+      return;
+    }
+    setMcpFormOpen(false);
+    setEditingMcpId(null);
+    setToolFormOpen(false);
+    setPluginFormOpen(false);
+    setEditingPluginId(null);
+    setSelectedDeleteKeys(new Set());
+    setDeleteMode(true);
+  };
+
+  const toggleDeleteSelection = (key: string) => {
+    setSelectedDeleteKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      setSelectedDeleteKeys(new Set());
+    } else {
+      setSelectedDeleteKeys(new Set(visibleDeletableKeys));
+    }
+  };
+
+  const handleConfirmBatchDelete = async () => {
+    const keys = visibleDeletableKeys.filter((k) => selectedDeleteKeys.has(k));
+    if (keys.length === 0) return;
+
+    setLocalErrorBanner(null);
+    setDeletingBatch(true);
+    try {
+      if (activeTab === 'mcp') {
+        const keySet = new Set(keys);
+        const targets = mcpList.filter((srv) => keySet.has(srv.id));
+        for (const srv of targets) {
+          await onDisconnectMcp(srv.id);
+        }
+        const next = { ...harnessConfig.mcpServers };
+        for (const srv of targets) {
+          delete next[srv.id];
+        }
+        await onUpdateHarnessConfig({ mcpServers: next });
+        onToast?.(
+          targets.length === 1
+            ? `Removed "${targets[0].name}"`
+            : `Removed ${targets.length} MCP servers`
+        );
+      } else if (activeTab === 'tools') {
+        const keySet = new Set(keys);
+        const targets = customTools.filter((t) => keySet.has(t.filePath));
+        for (const tool of targets) {
+          await onDeleteCustomTool(tool.filePath);
+        }
+        onToast?.(
+          targets.length === 1
+            ? `Removed ${targets[0].filePath}`
+            : `Removed ${targets.length} custom tools`
+        );
+      } else {
+        const keySet = new Set(keys);
+        const targets = slashPlugins.filter((c) => keySet.has(c.id));
+        await onUpdateHarnessConfig({
+          slashCommands: harnessConfig.slashCommands.filter((c) => !keySet.has(c.id)),
+        });
+        onToast?.(
+          targets.length === 1
+            ? `Removed /${targets[0].name}`
+            : `Removed ${targets.length} skills / plugins`
+        );
+      }
+      setSelectedDeleteKeys(new Set());
+      setDeleteMode(false);
+    } catch (err) {
+      setLocalErrorBanner(err instanceof Error ? err.message : 'Failed to delete selected items.');
+    } finally {
+      setDeletingBatch(false);
+    }
+  };
+
   const TABS: { id: ToolingTab; label: string; count: string }[] = [
     { id: 'mcp', label: 'MCP Servers', count: `${connectedMcpCount}/${mcpList.length}` },
-    { id: 'tools', label: 'Custom Tools', count: `${activeCustomToolCount}/${customTools.length}` },
-    { id: 'plugins', label: 'Slash Plugins', count: String(harnessConfig.slashCommands.length) },
-    { id: 'builtin', label: 'Built-in Tools', count: `${activeBuiltinCount}/${BUILTIN_TOOL_CATALOG.length}` },
+    { id: 'tools', label: 'Tools', count: `${activeToolsCount}/${totalToolsCount}` },
+    { id: 'plugins', label: 'Skills + Plugins', count: String(harnessConfig.slashCommands.length) },
   ];
 
   const desktopCanOpen = Boolean(window.llamadDesktop?.openPath);
 
   return (
     <div className="space-y-5">
-      {/* Main Config Pointer (like opencode.jsonc) */}
+      {/* Main Config Pointer (llamero.jsonc) */}
       {extPaths?.configFile && (
         <div className="rounded-sm border border-border-subtle bg-surface px-4 py-2.5">
           <PathLine
@@ -701,7 +882,7 @@ export function ToolingView({
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => switchTab(tab.id)}
                 className={`px-3.5 py-2 text-xs transition-colors border-b-2 -mb-px whitespace-nowrap shrink-0 flex items-center gap-2 ${
                   active
                     ? 'border-accent text-ink font-semibold'
@@ -718,60 +899,119 @@ export function ToolingView({
         </div>
 
         <div className="flex items-center gap-2 pb-2 sm:pb-1.5 shrink-0">
-          {activeTab === 'mcp' && !mcpFormOpen && (
+          {deleteMode ? (
             <>
               <button
                 type="button"
-                onClick={() => openNewMcpForm('json')}
-                className="inline-flex items-center gap-1.5 rounded-sm border border-border-subtle bg-surface px-2.5 py-1 text-xs text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap"
+                disabled={visibleDeletableKeys.length === 0 || deletingBatch}
+                onClick={toggleSelectAllVisible}
+                className="inline-flex items-center gap-1.5 rounded-sm border border-border-subtle bg-surface px-2.5 py-1 text-xs text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap disabled:opacity-40"
               >
-                <FileJson className="h-3.5 w-3.5" />
-                Paste JSON
+                {allVisibleSelected ? 'Clear' : 'Select All'}
               </button>
               <button
                 type="button"
-                onClick={() => openNewMcpForm('form')}
-                className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap"
+                disabled={selectedInTabCount === 0 || deletingBatch}
+                onClick={() => void handleConfirmBatchDelete()}
+                className="inline-flex items-center gap-1.5 rounded-sm bg-status-err px-3 py-1 text-xs font-semibold text-white hover:opacity-90 transition-opacity whitespace-nowrap disabled:opacity-40 tabular-nums"
               >
-                <Plus className="h-3.5 w-3.5" />
-                Add MCP
+                {deletingBatch ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                {selectedInTabCount > 0 ? `Delete (${selectedInTabCount})` : 'Delete'}
               </button>
+              <button
+                type="button"
+                disabled={deletingBatch}
+                onClick={toggleDeleteMode}
+                className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-surface px-2.5 py-1 text-xs text-ink-secondary hover:text-ink transition-colors whitespace-nowrap disabled:opacity-40"
+              >
+                Cancel
+              </button>
+            </>
+          ) : (
+            <>
+              {activeTab === 'mcp' && !mcpFormOpen && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => openNewMcpForm('json')}
+                    className="inline-flex items-center gap-1.5 rounded-sm border border-border-subtle bg-surface px-2.5 py-1 text-xs text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap"
+                  >
+                    <FileJson className="h-3.5 w-3.5" />
+                    Paste JSON
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openNewMcpForm('form')}
+                    className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Add MCP
+                  </button>
+                </>
+              )}
+
+              {activeTab === 'tools' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onOpenSettingsTab('policies')}
+                    className="inline-flex items-center gap-1 text-xs text-ink-muted hover:text-ink transition-colors whitespace-nowrap"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    Permissions
+                    <ArrowUpRight className="h-3 w-3" />
+                  </button>
+                  {!toolFormOpen && (
+                    <button
+                      type="button"
+                      onClick={() => setToolFormOpen(true)}
+                      className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      New Tool
+                    </button>
+                  )}
+                </>
+              )}
+
+              {activeTab === 'plugins' && !pluginFormOpen && (
+                <button
+                  type="button"
+                  onClick={openNewPluginForm}
+                  className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  New Skill / Plugin
+                </button>
+              )}
             </>
           )}
 
-          {activeTab === 'tools' && !toolFormOpen && (
-            <button
-              type="button"
-              onClick={() => setToolFormOpen(true)}
-              className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              New Tool
-            </button>
-          )}
-
-          {activeTab === 'plugins' && !pluginFormOpen && (
-            <button
-              type="button"
-              onClick={openNewPluginForm}
-              className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              New Plugin
-            </button>
-          )}
-
-          {activeTab === 'builtin' && (
-            <button
-              type="button"
-              onClick={() => onOpenSettingsTab('policies')}
-              className="inline-flex items-center gap-1 text-xs text-ink-muted hover:text-ink transition-colors whitespace-nowrap"
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              Permissions
-              <ArrowUpRight className="h-3 w-3" />
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={totalDeletableInTab === 0 || deletingBatch}
+            aria-pressed={deleteMode}
+            aria-label={deleteMode ? 'Exit delete mode' : 'Delete items'}
+            title={
+              totalDeletableInTab === 0
+                ? 'No deletable items in this tab'
+                : deleteMode
+                  ? 'Exit delete mode'
+                  : 'Select items to delete'
+            }
+            onClick={toggleDeleteMode}
+            className={`inline-flex items-center justify-center rounded-sm border p-1.5 transition-colors shrink-0 disabled:opacity-35 ${
+              deleteMode
+                ? 'border-status-err bg-status-err/15 text-status-err'
+                : 'border-border-subtle bg-surface text-ink-muted hover:border-status-err hover:text-status-err'
+            }`}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
         </div>
       </div>
 
@@ -793,13 +1033,38 @@ export function ToolingView({
       {/* =================================================================== */}
       {activeTab === 'mcp' && (
         <div className="space-y-4">
-          <PathLine
-            label="MCP directory:"
-            value={extPaths?.mcpsDir}
-            copied={copiedKey === 'mcps'}
-            onCopy={() => void handleCopy('mcps', extPaths?.mcpsDir)}
-            onOpen={desktopCanOpen ? () => void handleOpenPath(extPaths?.mcpsDir) : undefined}
-          />
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-ink-muted" />
+              <input
+                type="text"
+                value={mcpSearch}
+                onChange={(e) => setMcpSearch(e.target.value)}
+                placeholder="Filter MCP servers..."
+                className="w-full rounded-sm border border-border-subtle bg-surface pl-8 pr-7 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+              />
+              {mcpSearch && (
+                <button
+                  type="button"
+                  onClick={() => setMcpSearch('')}
+                  aria-label="Clear filter"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="min-w-0">
+              <PathLine
+                label="MCP directory:"
+                value={extPaths?.mcpsDir}
+                copied={copiedKey === 'mcps'}
+                onCopy={() => void handleCopy('mcps', extPaths?.mcpsDir)}
+                onOpen={desktopCanOpen ? () => void handleOpenPath(extPaths?.mcpsDir) : undefined}
+              />
+            </div>
+          </div>
 
           {mcpFormOpen && (
             <section className="rounded-sm border border-border-strong bg-surface p-4 space-y-3">
@@ -987,44 +1252,70 @@ export function ToolingView({
             </section>
           )}
 
-          {mcpList.length === 0 ? (
+          {filteredMcpList.length === 0 ? (
             <div className="rounded-sm border border-border-subtle bg-surface px-4 py-8 text-center text-xs text-ink-muted">
-              No MCP servers configured.
+              {mcpList.length === 0 ? 'No MCP servers configured.' : 'No MCP servers match your filter.'}
             </div>
           ) : (
             <div className="space-y-2">
-              {mcpList.map((srv) => {
+              {filteredMcpList.map((srv) => {
                 const rt = runtimeMap.get(srv.id);
                 const isConnected = rt?.status === 'connected';
                 const isError = rt?.status === 'error';
                 const isBusy = mcpBusyId === srv.id;
-                const expanded = Boolean(expandedServerIds[srv.id]) || isError;
+                const expanded = !deleteMode && (Boolean(expandedServerIds[srv.id]) || isError);
+                const isSelected = deleteMode && selectedDeleteKeys.has(srv.id);
 
                 return (
                   <div
                     key={srv.id}
-                    className={`rounded-sm border overflow-hidden transition-colors hover:border-accent ${
-                      isError
-                        ? 'border-status-err/55 bg-surface'
-                        : 'border-border-subtle bg-surface'
+                    onClick={deleteMode ? () => toggleDeleteSelection(srv.id) : undefined}
+                    className={`rounded-sm border overflow-hidden transition-colors ${
+                      deleteMode
+                        ? isSelected
+                          ? 'border-status-err/75 bg-status-err/8 cursor-pointer'
+                          : 'border-border-subtle bg-surface hover:border-status-err/50 cursor-pointer'
+                        : isError
+                          ? 'border-status-err/55 bg-surface hover:border-accent'
+                          : 'border-border-subtle bg-surface hover:border-accent'
                     }`}
                   >
                     <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="flex items-start gap-2 min-w-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedServerIds((prev) => ({ ...prev, [srv.id]: !expanded }))
-                          }
-                          className="mt-0.5 text-ink-muted hover:text-ink shrink-0"
-                          aria-label="Toggle server details"
-                        >
-                          {expanded ? (
-                            <ChevronDown className="h-3.5 w-3.5" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5" />
-                          )}
-                        </button>
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        {deleteMode ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleDeleteSelection(srv.id);
+                            }}
+                            aria-label={`Select ${srv.name} for deletion`}
+                            className={`mt-0.5 shrink-0 transition-colors ${
+                              isSelected ? 'text-status-err' : 'text-ink-muted hover:text-status-err'
+                            }`}
+                          >
+                            {isSelected ? (
+                              <CheckSquare className="h-4 w-4" />
+                            ) : (
+                              <Square className="h-4 w-4" />
+                            )}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedServerIds((prev) => ({ ...prev, [srv.id]: !expanded }))
+                            }
+                            className="mt-0.5 text-ink-muted hover:text-ink shrink-0"
+                            aria-label="Toggle server details"
+                          >
+                            {expanded ? (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        )}
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
                             <span className="font-semibold text-ink">{srv.name}</span>
@@ -1064,113 +1355,106 @@ export function ToolingView({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {srv.type === 'http' && srv.oauth !== false && (
-                          oauthState?.mcpAuth[srv.id]?.connected || rt?.oauthConnected ? (
-                            <button
-                              type="button"
-                              disabled={oauthBusyId === srv.id}
-                              onClick={async () => {
-                                setOauthBusyId(srv.id);
-                                try {
-                                  await fetch(`/api/oauth/mcp/${encodeURIComponent(srv.id)}/logout`, {
-                                    method: 'POST',
-                                    credentials: 'include',
-                                  });
-                                  if (onRefreshOAuth) await onRefreshOAuth();
-                                  onToast?.(`Signed out of ${srv.name}.`);
-                                } finally {
-                                  setOauthBusyId(null);
-                                }
-                              }}
-                              title="Signed in via OAuth — click to sign out"
-                              className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-canvas px-2 py-1 text-xs text-status-ok hover:border-status-err hover:text-status-err transition-colors whitespace-nowrap"
-                            >
-                              <LogOut className="h-3 w-3" />
-                              Sign out
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={oauthBusyId === srv.id}
-                              onClick={async () => {
-                                setOauthBusyId(srv.id);
-                                setLocalErrorBanner(null);
-                                try {
-                                  const res = await launchOAuthFlow(
-                                    `/api/oauth/mcp/${encodeURIComponent(srv.id)}/start`,
-                                    onRefreshOAuth
-                                  );
-                                  if (!res.ok) {
-                                    setLocalErrorBanner(res.error || `OAuth sign-in failed for ${srv.name}.`);
-                                  } else if (window.llamadDesktop?.isDesktop) {
-                                    onToast?.(`Opened ${srv.name} OAuth sign-in in your browser.`);
-                                  } else if (!res.cancelled) {
-                                    onToast?.(`Signed in to ${srv.name}.`);
+                      {!deleteMode && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {srv.type === 'http' && srv.oauth !== false && (
+                            oauthState?.mcpAuth[srv.id]?.connected || rt?.oauthConnected ? (
+                              <button
+                                type="button"
+                                disabled={oauthBusyId === srv.id}
+                                onClick={async () => {
+                                  setOauthBusyId(srv.id);
+                                  try {
+                                    await fetch(`/api/oauth/mcp/${encodeURIComponent(srv.id)}/logout`, {
+                                      method: 'POST',
+                                      credentials: 'include',
+                                    });
+                                    if (onRefreshOAuth) await onRefreshOAuth();
+                                    onToast?.(`Signed out of ${srv.name}.`);
+                                  } finally {
+                                    setOauthBusyId(null);
                                   }
-                                } catch (err) {
-                                  setLocalErrorBanner(
-                                    err instanceof Error ? err.message : 'OAuth sign-in failed.'
-                                  );
-                                } finally {
-                                  setOauthBusyId(null);
-                                }
-                              }}
-                              title="Authenticate with OAuth 2.1 (PKCE + Dynamic Client Registration)"
-                              className={`inline-flex items-center gap-1 rounded-sm px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-45 ${
-                                rt?.authRequired
-                                  ? 'bg-accent text-accent-ink hover:bg-accent-hover'
-                                  : 'border border-border-subtle bg-canvas text-ink-secondary hover:border-accent hover:text-ink'
-                              }`}
-                            >
-                              {oauthBusyId === srv.id ? (
-                                <RefreshCw className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <LogIn className="h-3 w-3" />
-                              )}
-                              Sign in
-                            </button>
-                          )
-                        )}
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleToggleMcpConnect(srv, isConnected)}
-                          className={`inline-flex items-center gap-1 rounded-sm px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-45 ${
-                            isConnected
-                              ? 'border border-border-strong bg-canvas text-ink-secondary hover:text-status-warn'
-                              : isError
-                                ? 'bg-status-err text-white'
-                                : 'bg-accent text-accent-ink hover:bg-accent-hover'
-                          }`}
-                        >
-                          {isBusy ? (
-                            <RefreshCw className="h-3 w-3 animate-spin" />
-                          ) : isConnected ? (
-                            <PowerOff className="h-3 w-3" />
-                          ) : (
-                            <Power className="h-3 w-3" />
+                                }}
+                                title="Signed in via OAuth — click to sign out"
+                                className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-canvas px-2 py-1 text-xs text-status-ok hover:border-status-err hover:text-status-err transition-colors whitespace-nowrap"
+                              >
+                                <LogOut className="h-3 w-3" />
+                                Sign out
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={oauthBusyId === srv.id}
+                                onClick={async () => {
+                                  setOauthBusyId(srv.id);
+                                  setLocalErrorBanner(null);
+                                  try {
+                                    const res = await launchOAuthFlow(
+                                      `/api/oauth/mcp/${encodeURIComponent(srv.id)}/start`,
+                                      onRefreshOAuth
+                                    );
+                                    if (!res.ok) {
+                                      setLocalErrorBanner(res.error || `OAuth sign-in failed for ${srv.name}.`);
+                                    } else if (window.llamadDesktop?.isDesktop) {
+                                      onToast?.(`Opened ${srv.name} OAuth sign-in in your browser.`);
+                                    } else if (!res.cancelled) {
+                                      onToast?.(`Signed in to ${srv.name}.`);
+                                    }
+                                  } catch (err) {
+                                    setLocalErrorBanner(
+                                      err instanceof Error ? err.message : 'OAuth sign-in failed.'
+                                    );
+                                  } finally {
+                                    setOauthBusyId(null);
+                                  }
+                                }}
+                                title="Authenticate with OAuth 2.1 (PKCE + Dynamic Client Registration)"
+                                className={`inline-flex items-center gap-1 rounded-sm px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-45 ${
+                                  rt?.authRequired
+                                    ? 'bg-accent text-accent-ink hover:bg-accent-hover'
+                                    : 'border border-border-subtle bg-canvas text-ink-secondary hover:border-accent hover:text-ink'
+                                }`}
+                              >
+                                {oauthBusyId === srv.id ? (
+                                  <RefreshCw className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <LogIn className="h-3 w-3" />
+                                )}
+                                Sign in
+                              </button>
+                            )
                           )}
-                          {isBusy ? 'Connecting' : isConnected ? 'Disconnect' : isError ? 'Retry' : 'Connect'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openEditMcpForm(srv)}
-                          className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-elevated"
-                          title="Edit"
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleDeleteMcp(srv)}
-                          className="p-1.5 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated"
-                          title="Remove"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleToggleMcpConnect(srv, isConnected)}
+                            className={`inline-flex items-center gap-1 rounded-sm px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-45 ${
+                              isConnected
+                                ? 'border border-border-strong bg-canvas text-ink-secondary hover:text-status-warn'
+                                : isError
+                                  ? 'bg-status-err text-white'
+                                  : 'bg-accent text-accent-ink hover:bg-accent-hover'
+                            }`}
+                          >
+                            {isBusy ? (
+                              <RefreshCw className="h-3 w-3 animate-spin" />
+                            ) : isConnected ? (
+                              <PowerOff className="h-3 w-3" />
+                            ) : (
+                              <Power className="h-3 w-3" />
+                            )}
+                            {isBusy ? 'Connecting' : isConnected ? 'Disconnect' : isError ? 'Retry' : 'Connect'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditMcpForm(srv)}
+                            className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-elevated"
+                            title="Edit"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     {isError && rt && (
@@ -1224,17 +1508,42 @@ export function ToolingView({
       )}
 
       {/* =================================================================== */}
-      {/* TAB 2: CUSTOM TOOLS                                                 */}
+      {/* TAB 2: TOOLS (UNIFIED BUILT-IN + CUSTOM)                            */}
       {/* =================================================================== */}
       {activeTab === 'tools' && (
         <div className="space-y-4">
-          <PathLine
-            label="Tools directory:"
-            value={extPaths?.toolsDir}
-            copied={copiedKey === 'tools'}
-            onCopy={() => void handleCopy('tools', extPaths?.toolsDir)}
-            onOpen={desktopCanOpen ? () => void handleOpenPath(extPaths?.toolsDir) : undefined}
-          />
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-ink-muted" />
+              <input
+                type="text"
+                value={toolSearch}
+                onChange={(e) => setToolSearch(e.target.value)}
+                placeholder="Filter tools..."
+                className="w-full rounded-sm border border-border-subtle bg-surface pl-8 pr-7 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+              />
+              {toolSearch && (
+                <button
+                  type="button"
+                  onClick={() => setToolSearch('')}
+                  aria-label="Clear filter"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="min-w-0">
+              <PathLine
+                label="Tools directory:"
+                value={extPaths?.toolsDir}
+                copied={copiedKey === 'tools'}
+                onCopy={() => void handleCopy('tools', extPaths?.toolsDir)}
+                onOpen={desktopCanOpen ? () => void handleOpenPath(extPaths?.toolsDir) : undefined}
+              />
+            </div>
+          </div>
 
           {toolFormOpen && (
             <section className="rounded-sm border border-border-strong bg-surface p-4 space-y-3">
@@ -1258,7 +1567,7 @@ export function ToolingView({
                       type="text"
                       value={toolName}
                       onChange={(e) => setToolName(e.target.value)}
-                      placeholder="my_tool"
+                      placeholder="my-tool"
                       className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
                     />
                   </div>
@@ -1315,61 +1624,133 @@ export function ToolingView({
             </section>
           )}
 
-          {customTools.length === 0 ? (
+          {unifiedTools.length === 0 ? (
             <div className="rounded-sm border border-border-subtle bg-surface px-4 py-8 text-center text-xs text-ink-muted">
-              No custom tools found.
+              No tools match your filter.
             </div>
           ) : (
             <div className="rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle">
-              {customTools.map((tool) => {
-                const isActive = !disabledSet.has(tool.name);
+              {unifiedTools.map((entry) => {
+                const isActive = !disabledSet.has(entry.name);
+                const blockNote =
+                  entry.kind === 'builtin' ? actionBlockNote(entry.permissionAction) : null;
+                const isDeletable = entry.kind === 'custom';
+                const deleteKey = entry.kind === 'custom' ? entry.tool.filePath : '';
+                const isSelected = deleteMode && isDeletable && selectedDeleteKeys.has(deleteKey);
+
                 return (
                   <div
-                    key={tool.id}
-                    className={`px-4 py-3 flex items-center justify-between gap-4 ${
-                      isActive ? '' : 'opacity-55 bg-canvas/30'
+                    key={entry.key}
+                    onClick={
+                      deleteMode && isDeletable ? () => toggleDeleteSelection(deleteKey) : undefined
+                    }
+                    className={`px-4 py-3 flex items-center justify-between gap-4 transition-colors ${
+                      deleteMode
+                        ? isDeletable
+                          ? isSelected
+                            ? 'bg-status-err/8 cursor-pointer'
+                            : 'hover:bg-elevated/40 cursor-pointer'
+                          : 'opacity-40'
+                        : isActive
+                          ? ''
+                          : 'opacity-55 bg-canvas/30'
                     }`}
                   >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-x-2 text-xs">
-                        <FileCode2 className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-accent' : 'text-ink-muted'}`} />
-                        <span className={`font-mono font-semibold ${isActive ? 'text-ink' : 'text-ink-muted line-through'}`}>
-                          /{tool.name}
-                        </span>
-                        <span aria-hidden="true" className="text-border-strong">·</span>
-                        <span className="font-mono text-[11px] text-ink-muted">{tool.filePath}</span>
-                        <span aria-hidden="true" className="text-border-strong">·</span>
-                        <span className="font-mono text-[11px] text-ink-muted">{tool.runtime}</span>
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      {deleteMode && (
+                        <div className="mt-0.5 w-4 shrink-0 flex items-center justify-center">
+                          {isDeletable ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleDeleteSelection(deleteKey);
+                              }}
+                              aria-label={`Select ${entry.name} for deletion`}
+                              className={`transition-colors ${
+                                isSelected
+                                  ? 'text-status-err'
+                                  : 'text-ink-muted hover:text-status-err'
+                              }`}
+                            >
+                              {isSelected ? (
+                                <CheckSquare className="h-4 w-4" />
+                              ) : (
+                                <Square className="h-4 w-4" />
+                              )}
+                            </button>
+                          ) : null}
+                        </div>
+                      )}
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-x-2 text-xs">
+                          {entry.kind === 'custom' ? (
+                            <FileCode2
+                              className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-accent' : 'text-ink-muted'}`}
+                            />
+                          ) : (
+                            <Wrench
+                              className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-accent' : 'text-ink-muted'}`}
+                            />
+                          )}
+                          <span
+                            className={`font-mono font-semibold ${isActive ? 'text-ink' : 'text-ink-muted line-through'}`}
+                          >
+                            /{entry.name}
+                          </span>
+                          <span aria-hidden="true" className="text-border-strong">·</span>
+                          {entry.kind === 'custom' ? (
+                            <>
+                              <span className="font-mono text-[11px] text-ink-muted">custom</span>
+                              <span aria-hidden="true" className="text-border-strong">·</span>
+                              <span className="font-mono text-[11px] text-ink-muted">
+                                {entry.tool.filePath}
+                              </span>
+                              <span aria-hidden="true" className="text-border-strong">·</span>
+                              <span className="font-mono text-[11px] text-ink-muted">
+                                {entry.tool.runtime}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="font-mono text-[11px] text-ink-muted">built-in</span>
+                              <span aria-hidden="true" className="text-border-strong">·</span>
+                              <span className="font-mono text-[11px] text-ink-muted">
+                                {entry.modes.join(' + ')}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        <p className="text-xs text-ink-muted pl-5.5">{entry.description}</p>
+                        {isActive && blockNote && (
+                          <div className="text-[11px] text-status-warn flex items-center gap-1 pl-5.5">
+                            <AlertTriangle className="h-3 w-3 shrink-0" />
+                            <span>{blockNote}</span>
+                          </div>
+                        )}
                       </div>
-                      <p className="text-xs text-ink-muted pl-5.5">{tool.description}</p>
                     </div>
 
-                    <div className="flex items-center gap-3 shrink-0">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={isActive}
-                        aria-label={`Toggle ${tool.name}`}
-                        onClick={() => void handleToggleToolEnabled(tool.name)}
-                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                          isActive ? 'bg-accent' : 'bg-elevated border border-border-strong'
-                        }`}
-                      >
-                        <span
-                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                            isActive ? 'translate-x-4.5' : 'translate-x-0.5'
+                    {!deleteMode && (
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={isActive}
+                          aria-label={`Toggle ${entry.name}`}
+                          onClick={() => void handleToggleToolEnabled(entry.name)}
+                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                            isActive ? 'bg-accent' : 'bg-elevated border border-border-strong'
                           }`}
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteCustomTool(tool)}
-                        className="p-1.5 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated"
-                        title="Delete"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
+                        >
+                          <span
+                            className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                              isActive ? 'translate-x-4.5' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1379,23 +1760,48 @@ export function ToolingView({
       )}
 
       {/* =================================================================== */}
-      {/* TAB 3: SLASH PLUGINS                                                */}
+      {/* TAB 3: SKILLS + PLUGINS                                             */}
       {/* =================================================================== */}
       {activeTab === 'plugins' && (
         <div className="space-y-4">
-          <PathLine
-            label="Plugins directory:"
-            value={extPaths?.pluginsDir}
-            copied={copiedKey === 'plugins'}
-            onCopy={() => void handleCopy('plugins', extPaths?.pluginsDir)}
-            onOpen={desktopCanOpen ? () => void handleOpenPath(extPaths?.pluginsDir) : undefined}
-          />
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-ink-muted" />
+              <input
+                type="text"
+                value={pluginSearch}
+                onChange={(e) => setPluginSearch(e.target.value)}
+                placeholder="Filter skills & plugins..."
+                className="w-full rounded-sm border border-border-subtle bg-surface pl-8 pr-7 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+              />
+              {pluginSearch && (
+                <button
+                  type="button"
+                  onClick={() => setPluginSearch('')}
+                  aria-label="Clear filter"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="min-w-0">
+              <PathLine
+                label="Skills + Plugins directory:"
+                value={extPaths?.pluginsDir}
+                copied={copiedKey === 'plugins'}
+                onCopy={() => void handleCopy('plugins', extPaths?.pluginsDir)}
+                onOpen={desktopCanOpen ? () => void handleOpenPath(extPaths?.pluginsDir) : undefined}
+              />
+            </div>
+          </div>
 
           {pluginFormOpen && (
             <section className="rounded-sm border border-border-strong bg-surface p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-ink">
-                  {editingPluginId ? `Edit /${pluginName}` : 'New Slash Plugin'}
+                  {editingPluginId ? `Edit /${pluginName}` : 'New Skill / Plugin'}
                 </span>
                 <button
                   type="button"
@@ -1470,140 +1876,81 @@ export function ToolingView({
             </section>
           )}
 
-          {harnessConfig.slashCommands.length === 0 ? (
+          {filteredSlashPlugins.length === 0 ? (
             <div className="rounded-sm border border-border-subtle bg-surface px-4 py-8 text-center text-xs text-ink-muted">
-              No slash plugins configured.
+              {slashPlugins.length === 0
+                ? 'No skills or plugins configured.'
+                : 'No skills or plugins match your filter.'}
             </div>
           ) : (
             <div className="rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle">
-              {harnessConfig.slashCommands.map((cmd) => (
-                <div
-                  key={cmd.id}
-                  className="px-4 py-3 flex items-start justify-between gap-4 hover:bg-elevated/40 transition-colors"
-                >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-x-2 text-xs">
-                      <Slash className="h-3.5 w-3.5 text-accent shrink-0" />
-                      <span className="font-mono font-semibold text-ink">/{cmd.name}</span>
-                      <span aria-hidden="true" className="text-border-strong">·</span>
-                      <span className="text-ink-secondary">{cmd.description}</span>
+              {filteredSlashPlugins.map((cmd) => {
+                const isSelected = deleteMode && selectedDeleteKeys.has(cmd.id);
+                return (
+                  <div
+                    key={cmd.id}
+                    onClick={deleteMode ? () => toggleDeleteSelection(cmd.id) : undefined}
+                    className={`px-4 py-3 flex items-start justify-between gap-4 transition-colors ${
+                      deleteMode
+                        ? isSelected
+                          ? 'bg-status-err/8 cursor-pointer'
+                          : 'hover:bg-elevated/40 cursor-pointer'
+                        : 'hover:bg-elevated/40'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      {deleteMode && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleDeleteSelection(cmd.id);
+                          }}
+                          aria-label={`Select /${cmd.name} for deletion`}
+                          className={`mt-0.5 shrink-0 transition-colors ${
+                            isSelected ? 'text-status-err' : 'text-ink-muted hover:text-status-err'
+                          }`}
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="h-4 w-4" />
+                          ) : (
+                            <Square className="h-4 w-4" />
+                          )}
+                        </button>
+                      )}
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-x-2 text-xs">
+                          <Slash className="h-3.5 w-3.5 text-accent shrink-0" />
+                          <span className="font-mono font-semibold text-ink">/{cmd.name}</span>
+                          <span aria-hidden="true" className="text-border-strong">·</span>
+                          <span className="text-ink-secondary">{cmd.description}</span>
+                        </div>
+                        <p className="text-xs text-ink-muted font-mono line-clamp-1 pl-5.5">
+                          {cmd.promptTemplate}
+                        </p>
+                      </div>
                     </div>
-                    <p className="text-xs text-ink-muted font-mono line-clamp-1 pl-5.5">
-                      {cmd.promptTemplate}
-                    </p>
-                  </div>
 
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => openEditPluginForm(cmd)}
-                      className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-elevated"
-                      title="Edit"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDeletePlugin(cmd)}
-                      className="p-1.5 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated"
-                      title="Remove"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    {!deleteMode && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => openEditPluginForm(cmd)}
+                          className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-elevated"
+                          title="Edit"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
       )}
 
-      {/* =================================================================== */}
-      {/* TAB 4: BUILT-IN TOOLS                                               */}
-      {/* =================================================================== */}
-      {activeTab === 'builtin' && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <div className="relative w-64">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-ink-muted" />
-              <input
-                type="text"
-                value={builtinSearch}
-                onChange={(e) => setBuiltinSearch(e.target.value)}
-                placeholder="Filter built-in tools..."
-                className="w-full rounded-sm border border-border-subtle bg-surface pl-8 pr-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
-              />
-            </div>
-          </div>
-
-          <div className="space-y-3">
-            {groupedBuiltins.map(([category, items]) => (
-              <div
-                key={category}
-                className="rounded-sm border border-border-subtle bg-surface overflow-hidden"
-              >
-                <div className="px-4 py-2 border-b border-border-subtle bg-canvas/40 flex items-center justify-between text-[11px] font-medium text-ink-muted">
-                  <span>{category}</span>
-                  <span className="font-mono tabular-nums">{items.length}</span>
-                </div>
-
-                <div className="divide-y divide-border-subtle">
-                  {items.map((tool) => {
-                    const isActive = !disabledSet.has(tool.name);
-                    const blockNote = actionBlockNote(tool.permissionAction);
-
-                    return (
-                      <div
-                        key={tool.name}
-                        className={`px-4 py-2.5 flex items-center justify-between gap-4 ${
-                          isActive ? '' : 'opacity-55 bg-canvas/30'
-                        }`}
-                      >
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="flex flex-wrap items-center gap-x-2 text-xs">
-                            <Wrench className={`h-3 w-3 shrink-0 ${isActive ? 'text-accent' : 'text-ink-muted'}`} />
-                            <span className={`font-mono font-medium ${isActive ? 'text-ink' : 'text-ink-muted line-through'}`}>
-                              /{tool.name}
-                            </span>
-                            <span aria-hidden="true" className="text-border-strong">·</span>
-                            <span className="font-mono text-[11px] text-ink-muted">
-                              {tool.modes.join(' + ')}
-                            </span>
-                          </div>
-                          <p className="text-xs text-ink-muted">{tool.description}</p>
-                          {isActive && blockNote && (
-                            <div className="text-[11px] text-status-warn flex items-center gap-1">
-                              <AlertTriangle className="h-3 w-3 shrink-0" />
-                              <span>{blockNote}</span>
-                            </div>
-                          )}
-                        </div>
-
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={isActive}
-                          aria-label={`Toggle ${tool.name}`}
-                          onClick={() => void handleToggleToolEnabled(tool.name)}
-                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                            isActive ? 'bg-accent' : 'bg-elevated border border-border-strong'
-                          }`}
-                        >
-                          <span
-                            className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                              isActive ? 'translate-x-4.5' : 'translate-x-0.5'
-                            }`}
-                          />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
     </div>
   );
 }

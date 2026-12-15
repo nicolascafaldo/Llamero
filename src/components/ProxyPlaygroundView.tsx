@@ -28,7 +28,7 @@ export function ProxyPlaygroundView({ config, status }: ProxyPlaygroundViewProps
     tokPerSec: number | null;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [snippetTab, setSnippetTab] = useState<'opencode' | 'curl' | 'python' | 'node'>('opencode');
+  const [snippetTab, setSnippetTab] = useState<'client' | 'curl' | 'python' | 'node'>('client');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
   const activeAlias = aliases.includes(selectedModel) ? selectedModel : aliases[0] || '';
@@ -175,8 +175,8 @@ export function ProxyPlaygroundView({ config, status }: ProxyPlaygroundViewProps
   };
 
   const snippet = useMemo(() => {
-    const model = activeAlias || 'qwen4-35b-moe';
-    if (snippetTab === 'opencode') {
+    const model = activeAlias || 'your-model-alias';
+    if (snippetTab === 'client') {
       const modelsMap: Record<string, { name: string; limit: { context: number; output: number } }> = {};
       for (const m of Object.values(config.models)) {
         if (m.llamaArgs.embeddings && !m.capabilities.includes('chat')) continue;
@@ -190,14 +190,12 @@ export function ProxyPlaygroundView({ config, status }: ProxyPlaygroundViewProps
       }
       return JSON.stringify(
         {
-          $schema: 'https://opencode.ai/config.json',
           provider: {
-            llamad: {
-              npm: '@ai-sdk/openai-compatible',
-              name: 'Llamad (local llama.cpp)',
+            llamero: {
+              name: 'Llamero (local llama.cpp)',
               options: {
                 baseURL: `${origin}/v1`,
-                apiKey: 'local-llamad',
+                apiKey: 'local-llamero',
               },
               models: modelsMap,
             },
@@ -392,13 +390,13 @@ console.log(res.choices[0].message.content);`;
         )}
       </section>
 
-      {/* Right: OpenCode & Client Config Snippets */}
+      {/* Right: Local Client Config Snippets */}
       <section className="lg:col-span-5 rounded-xl border border-border-subtle bg-surface overflow-hidden">
         <div className="flex items-center justify-between gap-2 border-b border-border-subtle px-4 py-3">
           <div className="inline-flex rounded-lg bg-elevated p-0.5 overflow-x-auto">
             {(
               [
-                { id: 'opencode', label: 'opencode.json' },
+                { id: 'client', label: 'client.json' },
                 { id: 'curl', label: 'cURL' },
                 { id: 'python', label: 'Python' },
                 { id: 'node', label: 'Node' },
@@ -419,10 +417,10 @@ console.log(res.choices[0].message.content);`;
             ))}
           </div>
           <div className="flex items-center gap-2.5 shrink-0">
-            {snippetTab === 'opencode' && (
+            {snippetTab === 'client' && (
               <button
                 type="button"
-                onClick={() => downloadTextFile('opencode.json', snippet, 'application/json')}
+                onClick={() => downloadTextFile('llamero-client.json', snippet, 'application/json')}
                 className="inline-flex items-center gap-1 text-xs font-medium text-ink-muted hover:text-ink"
               >
                 <Download className="h-3.5 w-3.5" />

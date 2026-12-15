@@ -169,11 +169,15 @@ export function MissionControlView({
               onChange={(e) => setModelAlias(e.target.value)}
               className="rounded-lg border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
             >
-              {modelAliases.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
+              {modelAliases.length === 0 ? (
+                <option value="">No models configured</option>
+              ) : (
+                modelAliases.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))
+              )}
             </select>
           </div>
 

@@ -2,10 +2,12 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
-import type {
-  McpServerConfig,
-  McpServerRuntime,
-  McpToolInfo,
+import {
+  compareAlphaNum,
+  normalizeUniversalName,
+  type McpServerConfig,
+  type McpServerRuntime,
+  type McpToolInfo,
 } from '../shared/harnessTypes.ts';
 import type { OAuthManager } from './oauthManager.ts';
 
@@ -40,7 +42,7 @@ function validateHttpMcpUrl(rawUrl: string): URL {
 }
 
 function sanitizeToolIdentifier(value: string): string {
-  return value.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return normalizeUniversalName(value, 'tool');
 }
 
 function expandEnvPlaceholders(value: string): string {
@@ -145,20 +147,23 @@ export class McpManager extends EventEmitter {
   }
 
   public listRuntimes(): McpServerRuntime[] {
-    return Array.from(this.runtimes.values()).map((rt) => ({
-      ...rt,
-      oauthConnected: this.oauth?.hasMcpToken(rt.id) ?? false,
-    }));
+    return Array.from(this.runtimes.values())
+      .map((rt) => ({
+        ...rt,
+        oauthConnected: this.oauth?.hasMcpToken(rt.id) ?? false,
+        tools: [...rt.tools].sort((a, b) => compareAlphaNum(a.name, b.name)),
+      }))
+      .sort((a, b) => compareAlphaNum(a.name || a.id, b.name || b.id));
   }
 
   public listAllTools(): McpToolInfo[] {
     const tools: McpToolInfo[] = [];
-    for (const rt of this.runtimes.values()) {
+    for (const rt of this.listRuntimes()) {
       if (rt.enabled && rt.status === 'connected') {
         tools.push(...rt.tools);
       }
     }
-    return tools;
+    return tools.sort((a, b) => compareAlphaNum(a.namespacedName, b.namespacedName));
   }
 
   public async syncServers(servers: Record<string, McpServerConfig>): Promise<void> {
@@ -430,14 +435,21 @@ export class McpManager extends EventEmitter {
       }>;
     };
 
-    runtime.tools = (listRes?.tools || []).map((t) => ({
-      serverId: cfg.id,
-      serverName: cfg.name,
-      name: t.name,
-      namespacedName: `mcp_${sanitizeToolIdentifier(cfg.id)}__${sanitizeToolIdentifier(t.name)}`,
-      description: t.description || `MCP tool ${t.name} from ${cfg.name}`,
-      inputSchema: t.inputSchema || { type: 'object', properties: {} },
-    }));
+    const serverSlug = sanitizeToolIdentifier(cfg.id);
+    runtime.tools = (listRes?.tools || [])
+      .map((t) => {
+        const normalizedToolName = sanitizeToolIdentifier(t.name);
+        return {
+          serverId: cfg.id,
+          serverName: cfg.name,
+          name: normalizedToolName,
+          rawName: t.name,
+          namespacedName: `mcp-${serverSlug}-${normalizedToolName}`,
+          description: t.description || `MCP tool ${normalizedToolName} from ${cfg.name}`,
+          inputSchema: t.inputSchema || { type: 'object', properties: {} },
+        };
+      })
+      .sort((a, b) => compareAlphaNum(a.name, b.name));
   }
 
   private sendStdioRpc(
@@ -513,14 +525,21 @@ export class McpManager extends EventEmitter {
       }>;
     };
 
-    runtime.tools = (listRes?.tools || []).map((t) => ({
-      serverId: cfg.id,
-      serverName: cfg.name,
-      name: t.name,
-      namespacedName: `mcp_${sanitizeToolIdentifier(cfg.id)}__${sanitizeToolIdentifier(t.name)}`,
-      description: t.description || `MCP tool ${t.name} from ${cfg.name}`,
-      inputSchema: t.inputSchema || { type: 'object', properties: {} },
-    }));
+    const serverSlug = sanitizeToolIdentifier(cfg.id);
+    runtime.tools = (listRes?.tools || [])
+      .map((t) => {
+        const normalizedToolName = sanitizeToolIdentifier(t.name);
+        return {
+          serverId: cfg.id,
+          serverName: cfg.name,
+          name: normalizedToolName,
+          rawName: t.name,
+          namespacedName: `mcp-${serverSlug}-${normalizedToolName}`,
+          description: t.description || `MCP tool ${normalizedToolName} from ${cfg.name}`,
+          inputSchema: t.inputSchema || { type: 'object', properties: {} },
+        };
+      })
+      .sort((a, b) => compareAlphaNum(a.name, b.name));
   }
 
   private async sendHttpRpc(
@@ -577,7 +596,12 @@ export class McpManager extends EventEmitter {
 
   public async callTool(namespacedName: string, args: Record<string, unknown>): Promise<string> {
     const allTools = this.listAllTools();
-    const match = allTools.find((t) => t.namespacedName === namespacedName);
+    const normalizedLookup = sanitizeToolIdentifier(namespacedName);
+    const match = allTools.find(
+      (t) =>
+        t.namespacedName === namespacedName ||
+        sanitizeToolIdentifier(t.namespacedName) === normalizedLookup
+    );
     if (!match) {
       throw new Error(`MCP tool "${namespacedName}" is not currently connected.`);
     }
@@ -586,20 +610,21 @@ export class McpManager extends EventEmitter {
       throw new Error(`MCP server "${match.serverId}" configuration not found.`);
     }
 
+    const wireName = match.rawName || match.name;
     const execTimeout = resolveMcpTimeout(cfg, 'execution');
     const result =
       cfg.type === 'stdio'
         ? await this.sendStdioRpc(
             cfg.id,
             'tools/call',
-            { name: match.name, arguments: args },
+            { name: wireName, arguments: args },
             execTimeout
           )
         : await this.sendHttpRpc(
             validateHttpMcpUrl(expandEnvPlaceholders(cfg.url || '')).toString(),
             await this.buildHttpHeaders(cfg),
             'tools/call',
-            { name: match.name, arguments: args },
+            { name: wireName, arguments: args },
             execTimeout
           );
 

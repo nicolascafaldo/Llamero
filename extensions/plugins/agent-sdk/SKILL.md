@@ -1,6 +1,6 @@
 ---
 name: agent-sdk
-description: "Scaffold and verify applications built on the agent SDK/client, adapted to the OpenCode SDK and HTTP client."
+description: "Scaffold and verify applications built on the local agent SDK and HTTP client."
 ---
 
 # agent-sdk

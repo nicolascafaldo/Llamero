@@ -399,7 +399,7 @@ export function WorkspaceView({
   }, [atQuery]);
 
   const activeModelAlias =
-    activeSession?.modelAlias || daemonStatus.activeAlias || modelAliases[0] || '';
+    activeSession?.modelAlias || daemonStatus.activeAlias || modelAliases[0] || remoteModels[0]?.id || '';
   const activeRemoteModel = useMemo(
     () => remoteModels.find((m) => m.id === activeModelAlias) || null,
     [remoteModels, activeModelAlias]
@@ -459,7 +459,7 @@ export function WorkspaceView({
       workspacePath: harnessConfig.activeWorkspace,
       agentId: 'build',
       mode: 'build',
-      modelAlias: daemonStatus.activeAlias || modelAliases[0] || '',
+      modelAlias: daemonStatus.activeAlias || modelAliases[0] || remoteModels[0]?.id || '',
     });
     setActiveSessionId(created.id);
     return created;
@@ -777,7 +777,7 @@ export function WorkspaceView({
                   workspacePath: harnessConfig.activeWorkspace,
                   agentId: 'build',
                   mode: 'build',
-                  modelAlias: daemonStatus.activeAlias || modelAliases[0] || '',
+                  modelAlias: daemonStatus.activeAlias || modelAliases[0] || remoteModels[0]?.id || '',
                 });
                 setActiveSessionId(created.id);
                 setSubView('session');
@@ -940,6 +940,17 @@ export function WorkspaceView({
                         </div>
                       )}
 
+                      {msg.reasoning && (
+                        <details className="rounded-sm border border-border-subtle bg-surface/60 px-3 py-2 text-xs text-ink-muted">
+                          <summary className="cursor-pointer select-none font-mono text-[11px] text-ink-secondary hover:text-ink">
+                            Thoughts
+                          </summary>
+                          <div className="mt-2 font-mono text-[11px] whitespace-pre-wrap leading-relaxed text-ink-muted max-h-64 overflow-y-auto">
+                            {msg.reasoning}
+                          </div>
+                        </details>
+                      )}
+
                       {msg.content && (
                         <div className="text-sm text-ink whitespace-pre-wrap leading-relaxed">
                           {msg.content}
@@ -975,9 +986,15 @@ export function WorkspaceView({
                     </div>
                   )}
 
-                  {activeSession.status === 'running' && (
-                    <div className="text-xs font-mono text-ink-muted">Generating...</div>
-                  )}
+                  {activeSession.status === 'running' && (() => {
+                    const lastMsg = activeSession.messages[activeSession.messages.length - 1];
+                    const activeTool = lastMsg?.toolCalls?.find((tc) => tc.status === 'running');
+                    return (
+                      <div className="text-xs font-mono text-ink-muted">
+                        {activeTool ? `Running ${activeTool.name}...` : 'Generating...'}
+                      </div>
+                    );
+                  })()}
                   {activeSession.status === 'queued' && (
                     <div className="text-xs font-mono text-status-warn">Queued for GPU...</div>
                   )}
@@ -1122,15 +1139,19 @@ export function WorkspaceView({
                         }}
                         className="rounded-sm bg-transparent px-2 py-1 font-mono text-[11px] text-ink-muted hover:text-ink focus:outline-none max-w-[200px] truncate cursor-pointer"
                       >
-                        {remoteModels.length > 0 ? (
+                        {modelAliases.length === 0 && remoteModels.length === 0 ? (
+                          <option value="">No models configured</option>
+                        ) : remoteModels.length > 0 ? (
                           <>
-                            <optgroup label="Local Models">
-                              {modelAliases.map((m) => (
-                                <option key={m} value={m}>
-                                  {m}
-                                </option>
-                              ))}
-                            </optgroup>
+                            {modelAliases.length > 0 && (
+                              <optgroup label="Local Models">
+                                {modelAliases.map((m) => (
+                                  <option key={m} value={m}>
+                                    {m}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
                             <optgroup label="Cloud Providers">
                               {remoteModels.map((rm) => (
                                 <option key={rm.id} value={rm.id}>
@@ -1324,7 +1345,7 @@ export function WorkspaceView({
                       workspacePath: harnessConfig.activeWorkspace,
                       agentId: 'build',
                       mode: 'build',
-                      modelAlias: daemonStatus.activeAlias || modelAliases[0] || '',
+                      modelAlias: daemonStatus.activeAlias || modelAliases[0] || remoteModels[0]?.id || '',
                     });
                     setActiveSessionId(created.id);
                     setSubView('session');

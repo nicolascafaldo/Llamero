@@ -1,13 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  AgentProfile,
-  AgentSession,
-  HarnessConfig,
-  PermissionAction,
-  PermissionEffect,
-  PermissionRule,
-  TerminalPolicy,
+import {
+  compareAlphaNum,
+  type AgentProfile,
+  type AgentSession,
+  type HarnessConfig,
+  type PermissionAction,
+  type PermissionEffect,
+  type PermissionRule,
+  type TerminalPolicy,
 } from '../shared/harnessTypes.ts';
 import {
   ensureExtensionsDirs,
@@ -105,19 +106,21 @@ export function createDefaultHarnessConfig(): HarnessConfig {
     agents: BUILTIN_AGENTS,
     slashCommands: [
       {
-        id: 'cmd-test',
-        name: 'test',
-        description: 'Run the project test/build suite and diagnose any failures',
-        promptTemplate: 'Run the project build or test command, summarize the output, and diagnose any errors found.',
-      },
-      {
         id: 'cmd-audit',
         name: 'audit',
         description: 'Audit current git changes for bugs and security issues',
         promptTemplate: 'Inspect the current git diff in this workspace and review every modified file for bugs, edge cases, and security issues.',
       },
+      {
+        id: 'cmd-test',
+        name: 'test',
+        description: 'Run the project test/build suite and diagnose any failures',
+        promptTemplate: 'Run the project build or test command, summarize the output, and diagnose any errors found.',
+      },
     ],
     disabledTools: [],
+    showReasoningStream: false,
+    maxStepsPerTurn: 24,
   };
 }
 
@@ -127,22 +130,29 @@ export function reloadExtensionsIntoConfig(config: HarnessConfig): HarnessConfig
   const dirMcps = scanMcpServersFromDir(paths.mcpsDir);
   const dirPlugins = scanSlashPluginsFromDir(paths.pluginsDir);
 
-  // Merge extensions/mcps/ + llamero.jsonc ("mcp") — llamero.jsonc overrides on same ID
-  const mergedMcps: Record<string, typeof dirMcps[string]> = {
+  // Merge extensions/mcps/ + llamero.jsonc ("mcp") — llamero.jsonc overrides on same ID, sorted alphanumerically
+  const rawMergedMcps: Record<string, typeof dirMcps[string]> = {
     ...dirMcps,
     ...jsonc.mcp,
   };
+  const mergedMcps: Record<string, typeof dirMcps[string]> = {};
+  for (const key of Object.keys(rawMergedMcps).sort(compareAlphaNum)) {
+    mergedMcps[key] = rawMergedMcps[key];
+  }
 
-  // Merge extensions/plugins/ + llamero.jsonc ("plugins") — deduplicated by name
+  // Merge extensions/plugins/ + llamero.jsonc ("plugins") — deduplicated by name, sorted alphanumerically
   const pluginMap = new Map<string, typeof dirPlugins[number]>();
   for (const p of dirPlugins) pluginMap.set(p.name.toLowerCase(), p);
   for (const p of jsonc.plugins) pluginMap.set(p.name.toLowerCase(), p);
+  const sortedPlugins = Array.from(pluginMap.values()).sort((a, b) =>
+    compareAlphaNum(a.name, b.name)
+  );
 
   return {
     ...config,
     extensionsPaths: paths,
     mcpServers: mergedMcps,
-    slashCommands: Array.from(pluginMap.values()),
+    slashCommands: sortedPlugins,
     customTools: scanCustomToolsFromDir(paths.toolsDir),
     disabledTools:
       jsonc.disabledTools !== undefined ? jsonc.disabledTools : config.disabledTools,
@@ -213,6 +223,11 @@ export function loadHarnessConfig(): HarnessConfig {
       disabledTools: Array.isArray(parsed.disabledTools)
         ? parsed.disabledTools.filter((x): x is string => typeof x === 'string')
         : [],
+      showReasoningStream: Boolean(parsed.showReasoningStream),
+      maxStepsPerTurn:
+        typeof parsed.maxStepsPerTurn === 'number' && Number.isFinite(parsed.maxStepsPerTurn)
+          ? Math.max(4, Math.min(64, Math.round(parsed.maxStepsPerTurn)))
+          : defaults.maxStepsPerTurn,
     };
     return reloadExtensionsIntoConfig(base);
   } catch {
@@ -257,6 +272,11 @@ export function saveHarnessConfig(
     permissions: config.permissions,
     agents: config.agents,
     disabledTools: config.disabledTools,
+    showReasoningStream: Boolean(config.showReasoningStream),
+    maxStepsPerTurn:
+      typeof config.maxStepsPerTurn === 'number' && Number.isFinite(config.maxStepsPerTurn)
+        ? Math.max(4, Math.min(64, Math.round(config.maxStepsPerTurn)))
+        : 24,
   };
   fs.writeFileSync(HARNESS_CONFIG_PATH, JSON.stringify(toPersist, null, 2), 'utf8');
   return reloadExtensionsIntoConfig(config);

@@ -14,18 +14,20 @@ import {
   Slash,
 } from 'lucide-react';
 import type { DaemonConfig } from '../../../shared/types';
-import type {
-  AgentMode,
-  AgentProfile,
-  CustomSlashCommand,
-  HarnessConfig,
-  McpServerConfig,
-  McpServerRuntime,
-  PermissionAction,
-  PermissionEffect,
-  PermissionRule,
-  PlanReviewPolicy,
-  TerminalPolicy,
+import {
+  compareAlphaNum,
+  normalizeUniversalName,
+  type AgentMode,
+  type AgentProfile,
+  type CustomSlashCommand,
+  type HarnessConfig,
+  type McpServerConfig,
+  type McpServerRuntime,
+  type PermissionAction,
+  type PermissionEffect,
+  type PermissionRule,
+  type PlanReviewPolicy,
+  type TerminalPolicy,
 } from '../../../shared/harnessTypes';
 import { THEMES, type ThemeId } from '../../themes/theme';
 
@@ -126,16 +128,15 @@ export function HarnessDrawers({
   if (!openTab) return null;
 
   const runtimeMap = new Map(mcpRuntimes.map((r) => [r.id, r]));
-  const mcpList = Object.values(harnessConfig.mcpServers || {});
+  const mcpList = Object.values(harnessConfig.mcpServers || {}).sort((a, b) =>
+    compareAlphaNum(a.name || a.id, b.name || b.id)
+  );
 
   const handleAddMcp = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanName = mcpName.trim();
+    const cleanName = normalizeUniversalName(mcpName, '');
     if (!cleanName) return;
-    const id = cleanName
-      .toLowerCase()
-      .replace(/[^a-z0-9-_]+/g, '-')
-      .replace(/^-|-$/g, '') || `mcp-${Date.now()}`;
+    const id = cleanName;
 
     const entry: McpServerConfig =
       mcpType === 'stdio'
@@ -256,10 +257,10 @@ export function HarnessDrawers({
 
   const handleAddSlashCommand = async (e: React.FormEvent) => {
     e.preventDefault();
-    const clean = cmdName.trim().replace(/^\/+/, '');
+    const clean = normalizeUniversalName(cmdName, '');
     if (!clean || !cmdTemplate.trim()) return;
     const nextCmd: CustomSlashCommand = {
-      id: `cmd-${Date.now()}`,
+      id: `plugin-${clean}`,
       name: clean,
       description: cmdDesc.trim() || 'Custom slash command',
       promptTemplate: cmdTemplate.trim(),
@@ -835,7 +836,9 @@ export function HarnessDrawers({
 
                 {harnessConfig.slashCommands.length > 0 && (
                   <div className="rounded-xl border border-border-subtle bg-canvas/40 divide-y divide-border-subtle">
-                    {harnessConfig.slashCommands.map((cmd) => (
+                    {[...harnessConfig.slashCommands]
+                      .sort((a, b) => compareAlphaNum(a.name, b.name))
+                      .map((cmd) => (
                       <div key={cmd.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
                         <div className="min-w-0">
                           <div className="font-mono font-semibold text-accent">/{cmd.name}</div>

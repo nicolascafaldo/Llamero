@@ -5,6 +5,8 @@ import path from 'node:path';
 import YAML from 'yaml';
 import {
   BUILTIN_TOOL_CATALOG,
+  compareAlphaNum,
+  normalizeUniversalName,
   type CustomSlashCommand,
   type CustomToolDefinition,
   type ExtensionsPaths,
@@ -94,12 +96,15 @@ export function writeLlameroJsonc(
   }
 ): void {
   const mcpBlock: Record<string, Record<string, unknown>> = {};
-  for (const [id, srv] of Object.entries(data.mcp)) {
+  const sortedMcpEntries = Object.entries(data.mcp).sort(([a], [b]) => compareAlphaNum(a, b));
+  for (const [rawId, srv] of sortedMcpEntries) {
+    const id = sanitizeId(rawId, 'mcp');
+    const normName = sanitizeId(srv.name || id, 'mcp');
     mcpBlock[id] =
       srv.type === 'http'
         ? {
             type: 'http',
-            name: srv.name,
+            name: normName,
             enabled: srv.enabled,
             url: srv.url || '',
             ...(srv.headers && Object.keys(srv.headers).length > 0 ? { headers: srv.headers } : {}),
@@ -108,7 +113,7 @@ export function writeLlameroJsonc(
           }
         : {
             type: 'stdio',
-            name: srv.name,
+            name: normName,
             enabled: srv.enabled,
             command: srv.command || '',
             args: srv.args || [],
@@ -118,21 +123,25 @@ export function writeLlameroJsonc(
   }
 
   const pluginsBlock: Record<string, { description: string; promptTemplate: string }> = {};
-  for (const cmd of data.plugins) {
+  const sortedPlugins = [...data.plugins].sort((a, b) => compareAlphaNum(a.name, b.name));
+  for (const cmd of sortedPlugins) {
     // Only inline short user-defined plugins; large SKILL.md directories live in extensions/plugins/
     if (cmd.promptTemplate.length <= 1200) {
-      pluginsBlock[cmd.name] = {
+      const normCmdName = sanitizeId(cmd.name, 'cmd');
+      pluginsBlock[normCmdName] = {
         description: cmd.description,
         promptTemplate: cmd.promptTemplate,
       };
     }
   }
 
+  const sortedDisabled = [...new Set(data.disabledTools)].sort(compareAlphaNum);
+
   const body = JSON.stringify(
     {
       mcp: mcpBlock,
       plugins: pluginsBlock,
-      disabledTools: data.disabledTools,
+      disabledTools: sortedDisabled,
     },
     null,
     2
@@ -199,7 +208,7 @@ function parseMcpServerEntries(
     if (!hasUrl && !hasCmd) continue;
 
     const id = sanitizeId(typeof obj.id === 'string' && obj.id.trim() ? obj.id : key, 'mcp');
-    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : key;
+    const name = sanitizeId(typeof obj.name === 'string' && obj.name.trim() ? obj.name : id, 'mcp');
     const enabled = obj.enabled !== false;
     const timeout = parseMcpTimeout(obj.timeout);
 
@@ -299,7 +308,10 @@ export function readLlameroJsonc(configFile: string): LlameroJsoncData {
         : null);
 
     if (rawMcpSource) {
-      for (const srv of parseMcpServerEntries(unwrapMcpMap(rawMcpSource), baseDir)) {
+      const parsedEntries = parseMcpServerEntries(unwrapMcpMap(rawMcpSource), baseDir).sort((a, b) =>
+        compareAlphaNum(a.id, b.id)
+      );
+      for (const srv of parsedEntries) {
         mcp[srv.id] = srv;
       }
     }
@@ -307,11 +319,11 @@ export function readLlameroJsonc(configFile: string): LlameroJsoncData {
     const plugins: CustomSlashCommand[] = [];
     if (root.plugins && typeof root.plugins === 'object' && !Array.isArray(root.plugins)) {
       for (const [key, val] of Object.entries(root.plugins as Record<string, unknown>)) {
-        const cleanName = key.trim().replace(/^\/+/, '').replace(/\s+/g, '-');
+        const cleanName = sanitizeId(key, 'cmd');
         if (!cleanName) continue;
         if (typeof val === 'string' && val.trim()) {
           plugins.push({
-            id: `plugin-${sanitizeId(cleanName, 'cmd')}`,
+            id: `plugin-${cleanName}`,
             name: cleanName,
             description: `Run /${cleanName} plugin`,
             promptTemplate: val.trim(),
@@ -325,7 +337,7 @@ export function readLlameroJsonc(configFile: string): LlameroJsoncData {
               : '';
           if (!prompt) continue;
           plugins.push({
-            id: `plugin-${sanitizeId(cleanName, 'cmd')}`,
+            id: `plugin-${cleanName}`,
             name: cleanName,
             description:
               typeof obj.description === 'string' && obj.description.trim()
@@ -337,8 +349,13 @@ export function readLlameroJsonc(configFile: string): LlameroJsoncData {
       }
     }
 
+    plugins.sort((a, b) => compareAlphaNum(a.name, b.name));
+
     const disabledTools = Array.isArray(root.disabledTools)
-      ? root.disabledTools.filter((x): x is string => typeof x === 'string')
+      ? root.disabledTools
+          .filter((x): x is string => typeof x === 'string')
+          .map((x) => normalizeUniversalName(x, x))
+          .sort(compareAlphaNum)
       : undefined;
 
     return { mcp, plugins, disabledTools };
@@ -383,22 +400,13 @@ export function ensureExtensionsDirs(): ExtensionsPaths {
 }
 
 function sanitizeId(raw: string, fallbackPrefix: string): string {
-  const cleaned = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+  const cleaned = normalizeUniversalName(raw, '');
   return cleaned || `${fallbackPrefix}-${Date.now()}`;
 }
 
 function sanitizeToolName(raw: string): string {
-  const base = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_]+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  const safe = base || 'custom_tool';
-  return BUILTIN_TOOL_NAMES.has(safe) ? `ext_${safe}` : safe;
+  const safe = normalizeUniversalName(raw, 'custom-tool');
+  return BUILTIN_TOOL_NAMES.has(safe) ? `ext-${safe}` : safe;
 }
 
 function resolveRelativeTo(baseDir: string, val: string): string {
@@ -476,7 +484,11 @@ export function scanMcpServersFromDir(mcpsDir: string): Record<string, McpServer
       }
     }
   }
-  return out;
+  const sortedOut: Record<string, McpServerConfig> = {};
+  for (const key of Object.keys(out).sort(compareAlphaNum)) {
+    sortedOut[key] = out[key];
+  }
+  return sortedOut;
 }
 
 export function syncMcpServersToDir(
@@ -602,9 +614,11 @@ function parseMarkdownPlugin(filePath: string, fallbackName?: string): CustomSla
     body = `${body}\n\n[Supporting references directory: ${refsDir}]`;
   }
 
+  const normalizedName = sanitizeId(name, 'cmd');
+
   return {
-    id: `plugin-${sanitizeId(name, 'cmd')}`,
-    name,
+    id: `plugin-${normalizedName}`,
+    name: normalizedName,
     description,
     promptTemplate: body,
   };
@@ -614,11 +628,11 @@ function parseJsonPlugin(filePath: string): CustomSlashCommand | null {
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<CustomSlashCommand>;
     const stem = path.basename(filePath, '.json');
-    const name = (parsed.name || stem).trim().replace(/^\/+/, '').replace(/\s+/g, '-');
+    const name = sanitizeId(parsed.name || stem, 'cmd');
     const promptTemplate = (parsed.promptTemplate || '').trim();
     if (!name || !promptTemplate) return null;
     return {
-      id: parsed.id || `plugin-${sanitizeId(name, 'cmd')}`,
+      id: parsed.id || `plugin-${name}`,
       name,
       description: (parsed.description || `Run /${name} plugin`).trim(),
       promptTemplate,
@@ -657,7 +671,7 @@ export function scanSlashPluginsFromDir(pluginsDir: string): CustomSlashCommand[
       results.push(cmd);
     }
   }
-  return results;
+  return results.sort((a, b) => compareAlphaNum(a.name, b.name));
 }
 
 export function syncSlashPluginsToDir(
@@ -835,7 +849,7 @@ export function scanCustomToolsFromDir(toolsDir: string): CustomToolDefinition[]
     });
   }
 
-  return results;
+  return results.sort((a, b) => compareAlphaNum(a.name, b.name));
 }
 
 export function createCustomToolScript(params: {

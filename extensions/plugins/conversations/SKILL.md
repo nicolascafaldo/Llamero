@@ -1,13 +1,6 @@
 ---
 name: conversations
-description: >-
-  Manage local Antigravity conversations programmatically over HTTP+JSON:
-  create a new conversation (with an optional initial prompt), list
-  conversations, read conversation metadata and run state, rename, archive,
-  pin, star, tag, or group conversations, and delete conversations. Use when
-  the user asks to list, rename, pin, star, archive, delete, or start
-  conversations, including the current one, or when a script, plugin, or
-  automation needs to manage conversations outside of subagent tool calls.
+description: "Manage local conversations programmatically over HTTP+JSON: create, list, inspect state, rename, archive, pin, star, tag, group, and delete conversations."
 disable-slash-command: true
 ---
 

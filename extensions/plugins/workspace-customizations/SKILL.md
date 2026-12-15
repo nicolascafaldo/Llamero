@@ -1,9 +1,6 @@
 ---
-name: agy-customizations
-description: >-
-  Comprehensive guide and reference for the Antigravity Customization System.
-  Use to explain how customizations work, their loading priority, discovery mechanisms,
-  and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
+name: workspace-customizations
+description: "Comprehensive guide and reference for the workspace customization system: loading priority, discovery mechanisms, skills, rules, plugins, hooks, and MCP servers."
 ---
 
 # Antigravity Customization System Guide

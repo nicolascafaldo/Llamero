@@ -1,6 +1,6 @@
 ---
 name: migrate-agent-settings
-description: Migrates the user's MCP servers, skills, slash commands, subagents, and instruction files from other coding agents (Claude Code, Codex, Cursor, Gemini CLI) into one new Antigravity plugin. Use when the user wants to bring over, import, or migrate their setup or config from another agent or tool. Don't use for installing Marketplace plugins or authoring a new plugin from scratch (use the plugin skill).
+description: "Import and migrate existing MCP servers, skills, slash commands, subagents, and instruction files from other local coding tools into a unified plugin bundle."
 ---
 
 # Migrate agent settings into an Antigravity plugin

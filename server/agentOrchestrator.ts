@@ -1,17 +1,19 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import type {
-  AgentMessage,
-  AgentMode,
-  AgentSession,
-  ArtifactType,
-  HarnessConfig,
-  PendingApproval,
-  PermissionAction,
-  ReviewComment,
-  TaskChecklistItem,
-  ToolCallRecord,
+import {
+  compareAlphaNum,
+  normalizeUniversalName,
+  type AgentMessage,
+  type AgentMode,
+  type AgentSession,
+  type ArtifactType,
+  type HarnessConfig,
+  type PendingApproval,
+  type PermissionAction,
+  type ReviewComment,
+  type TaskChecklistItem,
+  type ToolCallRecord,
 } from '../shared/harnessTypes.ts';
 import type { LlamaLifecycleManager } from './lifecycle.ts';
 import {
@@ -168,6 +170,12 @@ export class AgentOrchestrator extends EventEmitter {
       ...this.config,
       ...patch,
     };
+    if (patch.maxStepsPerTurn !== undefined) {
+      next.maxStepsPerTurn = Math.max(4, Math.min(64, Math.round(Number(patch.maxStepsPerTurn) || 24)));
+    }
+    if (patch.showReasoningStream !== undefined) {
+      next.showReasoningStream = Boolean(patch.showReasoningStream);
+    }
     if (patch.activeWorkspace) {
       const resolved = resolveWorkspaceRoot(patch.activeWorkspace);
       next.activeWorkspace = resolved;
@@ -559,7 +567,7 @@ export class AgentOrchestrator extends EventEmitter {
       {
         type: 'function',
         function: {
-          name: 'list_files',
+          name: 'list-files',
           description: 'List files in the active workspace repository.',
           parameters: { type: 'object', properties: {} },
         },
@@ -567,7 +575,7 @@ export class AgentOrchestrator extends EventEmitter {
       {
         type: 'function',
         function: {
-          name: 'read_file',
+          name: 'read-file',
           description: 'Read a file inside the active workspace.',
           parameters: {
             type: 'object',
@@ -579,7 +587,31 @@ export class AgentOrchestrator extends EventEmitter {
       {
         type: 'function',
         function: {
-          name: 'search_files',
+          name: 'save-implementation-plan',
+          description: 'Publish or update the structured implementation_plan.md artifact for human review.',
+          parameters: {
+            type: 'object',
+            properties: { markdown: { type: 'string' } },
+            required: ['markdown'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'save-walkthrough',
+          description: 'Publish or update the walkthrough.md artifact summarizing completed edits and verification.',
+          parameters: {
+            type: 'object',
+            properties: { markdown: { type: 'string' } },
+            required: ['markdown'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'search-files',
           description: 'Search text across workspace files.',
           parameters: {
             type: 'object',
@@ -591,8 +623,8 @@ export class AgentOrchestrator extends EventEmitter {
       {
         type: 'function',
         function: {
-          name: 'update_task_list',
-          description: 'Update the structured Antigravity task checklist artifact.',
+          name: 'update-task-list',
+          description: 'Update the structured task checklist artifact.',
           parameters: {
             type: 'object',
             properties: {
@@ -612,30 +644,6 @@ export class AgentOrchestrator extends EventEmitter {
           },
         },
       },
-      {
-        type: 'function',
-        function: {
-          name: 'save_implementation_plan',
-          description: 'Publish or update the structured implementation_plan.md artifact for human review.',
-          parameters: {
-            type: 'object',
-            properties: { markdown: { type: 'string' } },
-            required: ['markdown'],
-          },
-        },
-      },
-      {
-        type: 'function',
-        function: {
-          name: 'save_walkthrough',
-          description: 'Publish or update the walkthrough.md artifact summarizing completed edits and verification.',
-          parameters: {
-            type: 'object',
-            properties: { markdown: { type: 'string' } },
-            required: ['markdown'],
-          },
-        },
-      },
     ];
 
     if (isBuild) {
@@ -643,22 +651,7 @@ export class AgentOrchestrator extends EventEmitter {
         {
           type: 'function',
           function: {
-            name: 'write_file',
-            description: 'Create or overwrite a file in the active workspace.',
-            parameters: {
-              type: 'object',
-              properties: {
-                path: { type: 'string' },
-                content: { type: 'string' },
-              },
-              required: ['path', 'content'],
-            },
-          },
-        },
-        {
-          type: 'function',
-          function: {
-            name: 'patch_file',
+            name: 'patch-file',
             description: 'Replace an exact text snippet inside an existing workspace file.',
             parameters: {
               type: 'object',
@@ -674,12 +667,27 @@ export class AgentOrchestrator extends EventEmitter {
         {
           type: 'function',
           function: {
-            name: 'run_command',
-            description: 'Run a shell command inside the active workspace directory (subject to OpenCode permissions & Terminal policy).',
+            name: 'run-command',
+            description: 'Run a shell command inside the active workspace directory (subject to workspace permissions & terminal policy).',
             parameters: {
               type: 'object',
               properties: { command: { type: 'string' } },
               required: ['command'],
+            },
+          },
+        },
+        {
+          type: 'function',
+          function: {
+            name: 'write-file',
+            description: 'Create or overwrite a file in the active workspace.',
+            parameters: {
+              type: 'object',
+              properties: {
+                path: { type: 'string' },
+                content: { type: 'string' },
+              },
+              required: ['path', 'content'],
             },
           },
         }
@@ -722,8 +730,14 @@ export class AgentOrchestrator extends EventEmitter {
       });
     }
 
-    const disabled = new Set(this.config.disabledTools || []);
-    return disabled.size > 0 ? tools.filter((t) => !disabled.has(t.function.name)) : tools;
+    const disabled = new Set(
+      (this.config.disabledTools || []).map((t) => normalizeUniversalName(t, t))
+    );
+    const active =
+      disabled.size > 0
+        ? tools.filter((t) => !disabled.has(normalizeUniversalName(t.function.name, t.function.name)))
+        : tools;
+    return active.sort((a, b) => compareAlphaNum(a.function.name, b.function.name));
   }
 
   private async runAgentTurn(session: AgentSession, attachments: string[]): Promise<void> {
@@ -742,7 +756,7 @@ export class AgentOrchestrator extends EventEmitter {
           Object.keys(daemonCfg.models)[0];
 
       if (!modelAlias) {
-        throw new Error('No model preset is configured in models.yaml.');
+        throw new Error('No model configured. Add a local GGUF in Model Config or sign in to a cloud provider in Settings.');
       }
       session.modelAlias = modelAlias;
 
@@ -786,7 +800,10 @@ export class AgentOrchestrator extends EventEmitter {
         })),
       ];
 
-      for (let step = 0; step < 8; step++) {
+      const maxSteps = Math.max(4, Math.min(64, Math.round(this.config.maxStepsPerTurn ?? 24)));
+      let completedNormally = false;
+
+      for (let step = 0; step < maxSteps; step++) {
         if (controller.signal.aborted) break;
 
         await this.acquireGpuSlot(session);
@@ -857,6 +874,8 @@ export class AgentOrchestrator extends EventEmitter {
                   choices?: Array<{
                     delta?: {
                       content?: string;
+                      reasoning_content?: string;
+                      reasoning?: string;
                       tool_calls?: Array<{
                         index?: number;
                         id?: string;
@@ -876,6 +895,23 @@ export class AgentOrchestrator extends EventEmitter {
                   exactOutputTokens = parsed.timings.predicted_n;
                 }
                 const delta = parsed.choices?.[0]?.delta;
+                if (this.config.showReasoningStream) {
+                  const rChunk =
+                    typeof delta?.reasoning_content === 'string'
+                      ? delta.reasoning_content
+                      : typeof delta?.reasoning === 'string'
+                        ? delta.reasoning
+                        : '';
+                  if (rChunk) {
+                    assistantMsg.reasoning = (assistantMsg.reasoning || '') + rChunk;
+                    this.emit('session-delta', {
+                      sessionId: session.id,
+                      messageId: assistantMsg.id,
+                      delta: '',
+                      reasoningDelta: rChunk,
+                    });
+                  }
+                }
                 if (typeof delta?.content === 'string') {
                   assistantMsg.content += delta.content;
                   this.emit('session-delta', {
@@ -933,6 +969,7 @@ export class AgentOrchestrator extends EventEmitter {
         session.tokenEstimate = session.usage.contextTokens;
 
         if (rawToolCalls.length === 0) {
+          completedNormally = true;
           session.status = 'idle';
           session.updatedAt = Date.now();
           saveSessionToDisk(session);
@@ -966,8 +1003,9 @@ export class AgentOrchestrator extends EventEmitter {
             tool_call_id: tc.id,
             content: rec.output || '',
           });
+          const normalizedCallName = normalizeUniversalName(tc.name, tc.name);
           if (
-            tc.name === 'save_implementation_plan' &&
+            normalizedCallName === 'save-implementation-plan' &&
             (session.mode === 'plan' || this.config.planReviewPolicy === 'request_review')
           ) {
             pausedForPlanReview = true;
@@ -979,11 +1017,26 @@ export class AgentOrchestrator extends EventEmitter {
         session.usage.contextTokens = updatedCtx;
         session.updatedAt = Date.now();
         if (pausedForPlanReview) {
+          completedNormally = true;
           session.status = 'awaiting_plan_review';
           saveSessionToDisk(session);
           this.emit('session-update', session);
           break;
         }
+        saveSessionToDisk(session);
+        this.emit('session-update', session);
+      }
+
+      // If the turn hit the max tool-step limit without a final text-only turn, cleanly return to idle
+      if (!controller.signal.aborted && !completedNormally) {
+        session.messages.push({
+          id: makeId('msg'),
+          role: 'system',
+          content: `Paused after reaching the ${maxSteps}-step tool limit for this turn. Send "continue" to keep going, or adjust Max Tool Steps in Settings → Policies & Rules.`,
+          timestamp: Date.now(),
+        });
+        session.status = 'idle';
+        session.updatedAt = Date.now();
         saveSessionToDisk(session);
         this.emit('session-update', session);
       }
@@ -997,6 +1050,13 @@ export class AgentOrchestrator extends EventEmitter {
       }
     } finally {
       this.abortControllers.delete(session.id);
+      // Defensive guardrail: never leave a session stuck in running/queued once the turn exits
+      if (session.status === 'running' || session.status === 'queued') {
+        session.status = 'idle';
+        session.updatedAt = Date.now();
+        saveSessionToDisk(session);
+        this.emit('session-update', session);
+      }
     }
   }
 
@@ -1029,23 +1089,23 @@ export class AgentOrchestrator extends EventEmitter {
 
     try {
       // 1. Always inspect the real local workspace first
-      await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'list_files', {});
+      await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'list-files', {});
 
-      // If user attached files, read the first attached file via real read_file tool
+      // If user attached files, read the first attached file via real read-file tool
       if (attachments.length > 0) {
-        await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'read_file', {
+        await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'read-file', {
           path: attachments[0],
         });
       }
 
-      // Check if user asked to run a shell command (demonstrates real OpenCode approval gate!)
+      // Check if user asked to run a shell command (exercises real workspace approval gate)
       const lower = prompt.toLowerCase();
       if (
         session.mode === 'build' &&
         (lower.includes('git status') || lower.includes('test') || lower.includes('build') || lower.includes('run '))
       ) {
         const cmd = lower.includes('git status') ? 'git status -s' : 'npm run lint';
-        await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'run_command', {
+        await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'run-command', {
           command: cmd,
         });
       }
@@ -1067,7 +1127,7 @@ export class AgentOrchestrator extends EventEmitter {
             { id: 't3', label: 'Publish Walkthrough artifact summary', status: 'done' },
           ];
 
-      await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'update_task_list', {
+      await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'update-task-list', {
         items: tasks,
       });
 
@@ -1091,7 +1151,7 @@ export class AgentOrchestrator extends EventEmitter {
           '- Inspect pending changes in the Changes diff tab and run project verification commands.',
         ].join('\n');
 
-        await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'save_implementation_plan', {
+        await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'save-implementation-plan', {
           markdown: planMd,
         });
       } else {
@@ -1110,7 +1170,7 @@ export class AgentOrchestrator extends EventEmitter {
           '- Connect your local `llama-server` binary on Fedora 45 (or switch Execution Mode to Live) for full GGUF inference.',
         ].join('\n');
 
-        await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'save_walkthrough', {
+        await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'save-walkthrough', {
           markdown: walkMd,
         });
       }
@@ -1225,25 +1285,26 @@ export class AgentOrchestrator extends EventEmitter {
     toolName: string,
     args: Record<string, unknown>
   ): { action: PermissionAction; resource: string } | null {
-    if (toolName === 'read_file') {
+    const normalized = normalizeUniversalName(toolName, toolName);
+    if (normalized === 'read-file') {
       return { action: 'read', resource: String(args.path || '*') };
     }
-    if (toolName === 'list_files' || toolName === 'search_files') {
+    if (normalized === 'list-files' || normalized === 'search-files') {
       return { action: 'read', resource: '*' };
     }
-    if (toolName === 'write_file' || toolName === 'patch_file') {
+    if (normalized === 'write-file' || normalized === 'patch-file') {
       return { action: 'edit', resource: String(args.path || '*') };
     }
-    if (toolName === 'run_command') {
+    if (normalized === 'run-command') {
       return { action: 'shell', resource: String(args.command || '*') };
     }
-    if (toolName.startsWith('mcp_')) {
-      return { action: 'mcp', resource: toolName };
+    if (normalized.startsWith('mcp-')) {
+      return { action: 'mcp', resource: normalized };
     }
-    if ((this.config.customTools || []).some((t) => t.name === toolName)) {
-      return { action: 'shell', resource: `tool:${toolName}` };
+    if ((this.config.customTools || []).some((t) => t.name === normalized || t.name === toolName)) {
+      return { action: 'shell', resource: `tool:${normalized}` };
     }
-    // Artifact updates (update_task_list, save_implementation_plan, save_walkthrough) are internal state updates
+    // Artifact updates (update-task-list, save-implementation-plan, save-walkthrough) are internal state updates
     return null;
   }
 
@@ -1330,19 +1391,20 @@ export class AgentOrchestrator extends EventEmitter {
     this.emit('session-update', session);
 
     try {
-      if (toolName === 'list_files') {
+      const normalized = normalizeUniversalName(toolName, toolName);
+      if (normalized === 'list-files') {
         const files = flattenWorkspaceFiles(listWorkspaceTree(session.workspacePath));
         rec.output = files.slice(0, 120).join('\n') || '(empty workspace)';
-      } else if (toolName === 'read_file') {
+      } else if (normalized === 'read-file') {
         const read = readWorkspaceFile(session.workspacePath, String(args.path || ''));
         rec.output = `${read.relativePath} (${read.lineCount} lines)\n${read.content.slice(0, 12000)}`;
-      } else if (toolName === 'search_files') {
+      } else if (normalized === 'search-files') {
         const hits = searchWorkspaceText(session.workspacePath, String(args.query || ''));
         rec.output =
           hits.length > 0
             ? hits.map((h) => `${h.file}:${h.line}: ${h.text}`).join('\n')
             : 'No matches found.';
-      } else if (toolName === 'write_file') {
+      } else if (normalized === 'write-file') {
         const res = writeWorkspaceFile(
           session.workspacePath,
           String(args.path || ''),
@@ -1353,7 +1415,7 @@ export class AgentOrchestrator extends EventEmitter {
         }
         rec.diffPreview = res.diffPreview;
         rec.output = `${res.created ? 'Created' : 'Updated'} ${res.relativePath}`;
-      } else if (toolName === 'patch_file') {
+      } else if (normalized === 'patch-file') {
         const res = patchWorkspaceFile(
           session.workspacePath,
           String(args.path || ''),
@@ -1365,10 +1427,10 @@ export class AgentOrchestrator extends EventEmitter {
         }
         rec.diffPreview = res.diffPreview;
         rec.output = `Patched ${res.relativePath}`;
-      } else if (toolName === 'run_command') {
+      } else if (normalized === 'run-command') {
         const res = await runWorkspaceShellCommand(session.workspacePath, String(args.command || ''));
         rec.output = `exit ${res.exitCode}\n${res.output}`;
-      } else if (toolName === 'update_task_list') {
+      } else if (normalized === 'update-task-list') {
         const rawItems = Array.isArray(args.items) ? args.items : [];
         session.artifacts.taskItems = rawItems.map((item: Record<string, unknown>, i: number) => ({
           id: `task-${i + 1}`,
@@ -1377,18 +1439,20 @@ export class AgentOrchestrator extends EventEmitter {
             item.status === 'done' || item.status === 'in_progress' ? item.status : 'pending',
         }));
         rec.output = `Updated task.md (${session.artifacts.taskItems.length} items)`;
-      } else if (toolName === 'save_implementation_plan') {
+      } else if (normalized === 'save-implementation-plan') {
         session.artifacts.planMarkdown = String(args.markdown || '');
         session.artifacts.planUpdatedAt = Date.now();
         rec.output = 'Published implementation_plan.md artifact.';
-      } else if (toolName === 'save_walkthrough') {
+      } else if (normalized === 'save-walkthrough') {
         session.artifacts.walkthroughMarkdown = String(args.markdown || '');
         session.artifacts.walkthroughUpdatedAt = Date.now();
         rec.output = 'Published walkthrough.md artifact.';
-      } else if (toolName.startsWith('mcp_')) {
+      } else if (normalized.startsWith('mcp-')) {
         rec.output = await this.mcp.callTool(toolName, args);
       } else {
-        const customTool = (this.config.customTools || []).find((t) => t.name === toolName);
+        const customTool = (this.config.customTools || []).find(
+          (t) => t.name === normalized || t.name === toolName
+        );
         if (customTool) {
           const res = await runCustomTool(customTool, session.workspacePath, args);
           rec.output = `exit ${res.exitCode}\n${res.output}`;

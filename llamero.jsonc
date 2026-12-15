@@ -5,39 +5,15 @@
 {
   "mcp": {
     "servers": {
-      // --- Built-in Local MCP Suite (portable paths under ./extensions/mcps) ---
-      "codex-tools": {
-        "type": "local",
-        "command": ["python3", "./extensions/mcps/cleanroom_codex_tools/codex-tools-mcp/server.py"],
-        "enabled": true
-      },
-      "swarm": {
-        "type": "local",
-        "command": ["node", "./extensions/mcps/swarm/mcp-server.js"],
-        "environment": {
-          // Lifecycle actions (add/kill/model/channel) go through the bundled swarm CLI.
-          "SWARM_CLI": "./extensions/mcps/swarm/swarm-runtime/swarm.js"
-        },
-        "enabled": true
-      },
-      "comfyui": {
-        "type": "local",
-        "command": ["python3", "./extensions/mcps/comfyui_mcp/server.py"],
-        "enabled": true
-      },
+      // --- Built-in & Cloud MCP Suite (alphanumeric, lowercase kebab-case) ---
       "code-safety-scan": {
         "type": "local",
         "command": ["python3", "./extensions/mcps/code-safety-scan/mcp_server.py"],
         "enabled": true
       },
-      "legacy-modernization": {
+      "comfyui": {
         "type": "local",
-        "command": ["python3", "./extensions/mcps/legacy-modernization/mcp_server.py"],
-        "enabled": true
-      },
-      "manufacturing": {
-        "type": "local",
-        "command": ["python3", "./extensions/mcps/manufacturing-computes/mcp_server.py"],
+        "command": ["python3", "./extensions/mcps/comfyui_mcp/server.py"],
         "enabled": true
       },
       "device-onboarding": {
@@ -46,19 +22,6 @@
         "command": ["python3", "./extensions/mcps/device-onboarding/mcp_server.py"],
         "enabled": true
       },
-      "plugin-validators": {
-        "type": "local",
-        "command": ["python3", "./extensions/mcps/plugin-validators/mcp_server.py"],
-        "enabled": true
-      },
-      "private-mcp-tunnel": {
-        "type": "local",
-        // Preflight checks only; starting/stopping tunnels stays user-confirmed.
-        "command": ["python3", "./extensions/mcps/private-mcp-tunnel/mcp_server.py"],
-        "enabled": true
-      },
-
-      // --- Vendor & Cloud MCPs ---
       "firebase": {
         "type": "local",
         "command": ["firebase", "mcp"],
@@ -78,10 +41,45 @@
         // Sign in via Tooling -> MCP Servers -> Sign in (OAuth 2.1)
         "enabled": true
       },
+      "legacy-modernization": {
+        "type": "local",
+        "command": ["python3", "./extensions/mcps/legacy-modernization/mcp_server.py"],
+        "enabled": true
+      },
+      "manufacturing": {
+        "type": "local",
+        "command": ["python3", "./extensions/mcps/manufacturing-computes/mcp_server.py"],
+        "enabled": true
+      },
       "onshape": {
         "type": "remote",
         "url": "https://fs-mcp.labs.onshape.app/mcp",
         // Sign in via Tooling -> MCP Servers -> Sign in (OAuth 2.1)
+        "enabled": true
+      },
+      "plugin-validators": {
+        "type": "local",
+        "command": ["python3", "./extensions/mcps/plugin-validators/mcp_server.py"],
+        "enabled": true
+      },
+      "private-mcp-tunnel": {
+        "type": "local",
+        // Preflight checks only; starting/stopping tunnels stays user-confirmed.
+        "command": ["python3", "./extensions/mcps/private-mcp-tunnel/mcp_server.py"],
+        "enabled": true
+      },
+      "swarm": {
+        "type": "local",
+        "command": ["node", "./extensions/mcps/swarm/mcp-server.js"],
+        "environment": {
+          // Lifecycle actions (add/kill/model/channel) go through the bundled swarm CLI.
+          "SWARM_CLI": "./extensions/mcps/swarm/swarm-runtime/swarm.js"
+        },
+        "enabled": true
+      },
+      "system-skills": {
+        "type": "local",
+        "command": ["python3", "./extensions/mcps/cleanroom_codex_tools/codex-tools-mcp/server.py"],
         "enabled": true
       }
     }

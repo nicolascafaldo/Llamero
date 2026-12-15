@@ -1,5 +1,5 @@
 ---
-name: swarm_narrator
+name: swarm-narrator
 description: >-
   ONLY for the native-swarm worker whose brief says it is the narrator. It
   watches the board and keeps the facts behind the user's Overview

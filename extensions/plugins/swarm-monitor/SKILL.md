@@ -1,5 +1,5 @@
 ---
-name: swarm_monitor
+name: swarm-monitor
 description: >-
   ONLY for the native-swarm worker whose brief says it is the monitor. On a
   timer, it checks whether the whole swarm has stalled and calls on the one

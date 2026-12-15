@@ -226,10 +226,13 @@ export default function App() {
     });
     es.addEventListener('session-delta', (evt) => {
       try {
-        const { sessionId, messageId, delta } = JSON.parse((evt as MessageEvent).data) as {
+        const { sessionId, messageId, delta, reasoningDelta } = JSON.parse(
+          (evt as MessageEvent).data
+        ) as {
           sessionId: string;
           messageId: string;
-          delta: string;
+          delta?: string;
+          reasoningDelta?: string;
         };
         setSessions((prev) =>
           prev.map((s) => {
@@ -237,7 +240,15 @@ export default function App() {
             return {
               ...s,
               messages: s.messages.map((m) =>
-                m.id === messageId ? { ...m, content: m.content + delta } : m
+                m.id === messageId
+                  ? {
+                      ...m,
+                      content: delta ? m.content + delta : m.content,
+                      ...(reasoningDelta
+                        ? { reasoning: (m.reasoning || '') + reasoningDelta }
+                        : {}),
+                    }
+                  : m
               ),
             };
           })
@@ -474,7 +485,7 @@ export default function App() {
         const mcps = Object.keys(data.config?.mcpServers || {}).length;
         const tools = (data.config?.customTools || []).length;
         const plugins = (data.config?.slashCommands || []).length;
-        pushToast(`Rescanned extensions: ${mcps} MCP, ${tools} tools, ${plugins} plugins`);
+        pushToast(`Rescanned extensions: ${mcps} MCP, ${tools} tools, ${plugins} skills + plugins`);
       }
     } catch {
       if (!silent) pushToast('Failed to rescan extensions folder', 'error');
@@ -835,7 +846,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-canvas kinetic-canvas-bg text-ink flex flex-col">
       {/* Kinetic Slash Minimal 44px Sub-Page Header */}
-      <header className="sticky top-0 z-30 h-11 px-5 sm:px-6 border-b border-border-subtle bg-canvas/95 kinetic-canvas-bg backdrop-blur-xs flex items-center justify-between gap-4 shrink-0">
+      <header className="sticky top-0 z-30 h-11 px-5 sm:px-6 border-b border-border-subtle bg-canvas/90 backdrop-blur-xs flex items-center justify-between gap-4 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"

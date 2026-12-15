@@ -42,7 +42,10 @@ export interface McpServerConfig {
 export interface McpToolInfo {
   serverId: string;
   serverName: string;
+  /** Normalized universal lowercase kebab-case display/catalog name */
   name: string;
+  /** Exact upstream MCP wire tool name used for tools/call */
+  rawName?: string;
   namespacedName: string;
   description: string;
   inputSchema: Record<string, unknown>;
@@ -64,9 +67,24 @@ export interface McpServerRuntime {
   tools: McpToolInfo[];
 }
 
+export function normalizeUniversalName(raw: string, fallback = 'item'): string {
+  const cleaned = raw
+    .trim()
+    .replace(/^\/+/, '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return cleaned || fallback;
+}
+
+export function compareAlphaNum(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+}
+
 export interface BuiltinToolCatalogItem {
   name: string;
-  category: 'Workspace Read & Search' | 'File Editing & Shell' | 'Planning & Artifacts';
+  category: 'File Editing & Shell' | 'Planning & Artifacts' | 'Workspace Read & Search';
   description: string;
   modes: ('plan' | 'build')[];
   permissionAction: PermissionAction | 'none';
@@ -74,67 +92,67 @@ export interface BuiltinToolCatalogItem {
 
 export const BUILTIN_TOOL_CATALOG: BuiltinToolCatalogItem[] = [
   {
-    name: 'list_files',
+    name: 'list-files',
     category: 'Workspace Read & Search',
     description: 'List files and directory structure in the active workspace.',
     modes: ['plan', 'build'],
     permissionAction: 'read',
   },
   {
-    name: 'read_file',
-    category: 'Workspace Read & Search',
-    description: 'Read contents of any non-restricted file inside the workspace.',
-    modes: ['plan', 'build'],
-    permissionAction: 'read',
-  },
-  {
-    name: 'search_files',
-    category: 'Workspace Read & Search',
-    description: 'Search text substrings across workspace source files.',
-    modes: ['plan', 'build'],
-    permissionAction: 'read',
-  },
-  {
-    name: 'write_file',
-    category: 'File Editing & Shell',
-    description: 'Create or overwrite a file in the active workspace with diff preview.',
-    modes: ['build'],
-    permissionAction: 'edit',
-  },
-  {
-    name: 'patch_file',
+    name: 'patch-file',
     category: 'File Editing & Shell',
     description: 'Apply an exact snippet replacement inside an existing file.',
     modes: ['build'],
     permissionAction: 'edit',
   },
   {
-    name: 'run_command',
+    name: 'read-file',
+    category: 'Workspace Read & Search',
+    description: 'Read contents of any non-restricted file inside the workspace.',
+    modes: ['plan', 'build'],
+    permissionAction: 'read',
+  },
+  {
+    name: 'run-command',
     category: 'File Editing & Shell',
     description: 'Execute a shell command in the workspace subject to terminal & permission policies.',
     modes: ['build'],
     permissionAction: 'shell',
   },
   {
-    name: 'update_task_list',
-    category: 'Planning & Artifacts',
-    description: 'Maintain the structured task checklist in the right-hand Tasks tab.',
-    modes: ['plan', 'build'],
-    permissionAction: 'none',
-  },
-  {
-    name: 'save_implementation_plan',
+    name: 'save-implementation-plan',
     category: 'Planning & Artifacts',
     description: 'Publish or update the Implementation Plan artifact for review.',
     modes: ['plan', 'build'],
     permissionAction: 'none',
   },
   {
-    name: 'save_walkthrough',
+    name: 'save-walkthrough',
     category: 'Planning & Artifacts',
     description: 'Publish or update the Summary walkthrough after completing work.',
     modes: ['plan', 'build'],
     permissionAction: 'none',
+  },
+  {
+    name: 'search-files',
+    category: 'Workspace Read & Search',
+    description: 'Search text substrings across workspace source files.',
+    modes: ['plan', 'build'],
+    permissionAction: 'read',
+  },
+  {
+    name: 'update-task-list',
+    category: 'Planning & Artifacts',
+    description: 'Maintain the structured task checklist in the right-hand Tasks tab.',
+    modes: ['plan', 'build'],
+    permissionAction: 'none',
+  },
+  {
+    name: 'write-file',
+    category: 'File Editing & Shell',
+    description: 'Create or overwrite a file in the active workspace with diff preview.',
+    modes: ['build'],
+    permissionAction: 'edit',
   },
 ];
 
@@ -186,6 +204,10 @@ export interface HarnessConfig {
   agents: AgentProfile[];
   slashCommands: CustomSlashCommand[];
   disabledTools: string[];
+  /** Stream hidden reasoning/thinking tokens live to the UI (off by default to save CPU/RAM) */
+  showReasoningStream?: boolean;
+  /** Maximum consecutive tool-calling steps per agent turn (default 24) */
+  maxStepsPerTurn?: number;
   /** Unified single-source-of-truth directory paths (extensions/{mcps,tools,plugins}) */
   extensionsPaths?: ExtensionsPaths;
   /** Custom executable tools discovered inside extensions/tools/ */
@@ -268,6 +290,7 @@ export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
+  reasoning?: string;
   attachments?: string[];
   toolCalls?: ToolCallRecord[];
   usage?: TokenUsage;

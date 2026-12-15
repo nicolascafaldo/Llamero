@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-SERVER_NAME = "codex-tools"
+SERVER_NAME = "system-skills"
 SERVER_VERSION = "1.0.0"
 DEFAULT_PROTOCOL = "2025-06-18"
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
@@ -42,10 +42,10 @@ ROOT = Path(
 DB_PATH = Path(os.environ.get("CODEX_TOOLS_DB", ROOT / "sqlite" / "codex.db")).resolve()
 
 INSTRUCTIONS = (
-    "Read-only access to the Codex system skills and the local Codex app-state "
-    "database. Call list_skills, then get_skill (or the matching prompt) to load a "
-    "skill's instructions before using it. Call describe_codex_db before "
-    "query_codex_db. Nothing exposed here can modify the skills or the database."
+    "Read-only access to local system skills and the local app-state SQLite "
+    "database. Call list-skills, then get-skill (or the matching prompt) to load a "
+    "skill's instructions before using it. Call describe-state-db before "
+    "query-state-db. Nothing exposed here can modify the skills or the database."
 )
 
 
@@ -371,27 +371,15 @@ def _tool_describe_codex_db(_: Dict[str, Any]) -> Dict[str, Any]:
 
 TOOLS = [
     {
-        "name": "list_skills",
+        "name": "describe-state-db",
         "description": (
-            "List the available Codex system skills with their descriptions, UI "
-            "names, invocation policy, and file counts."
+            "Describe the local app-state SQLite database: schema version, tables, "
+            "columns, row counts, indexes, and latest migration."
         ),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
-        "name": "list_skill_files",
-        "description": "List every file inside one skill package with relative paths and sizes.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "name": {"type": "string", "description": "Skill folder name, e.g. skill-creator"}
-            },
-            "required": ["name"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "get_skill",
+        "name": "get-skill",
         "description": (
             "Read a UTF-8 text file from a skill package. Defaults to SKILL.md. "
             "Paths are relative to the skill directory and cannot escape it."
@@ -410,18 +398,30 @@ TOOLS = [
         },
     },
     {
-        "name": "describe_codex_db",
+        "name": "list-skill-files",
+        "description": "List every file inside one skill package with relative paths and sizes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Skill folder name, e.g. skill-creator"}
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list-skills",
         "description": (
-            "Describe the Codex app-state SQLite database: schema version, tables, "
-            "columns, row counts, indexes, and latest migration."
+            "List available local system skills with their descriptions, display "
+            "names, invocation policy, and file counts."
         ),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
-        "name": "query_codex_db",
+        "name": "query-state-db",
         "description": (
             "Run one read-only SELECT / WITH / EXPLAIN query against a copy of the "
-            "Codex app-state database. The connection is opened read-only and the "
+            "local app-state database. The connection is opened read-only and the "
             "result set is capped."
         ),
         "inputSchema": {
@@ -447,6 +447,12 @@ TOOLS = [
 ]
 
 TOOL_HANDLERS = {
+    "describe-state-db": _tool_describe_codex_db,
+    "get-skill": _tool_get_skill,
+    "list-skill-files": _tool_list_skill_files,
+    "list-skills": _tool_list_skills,
+    "query-state-db": _tool_query_codex_db,
+    # Legacy aliases for backwards compatibility
     "list_skills": _tool_list_skills,
     "list_skill_files": _tool_list_skill_files,
     "get_skill": _tool_get_skill,
@@ -473,7 +479,7 @@ def _resources() -> List[Dict[str, Any]]:
     resources.append(
         {
             "uri": "codex://database/schema",
-            "name": "Codex state database schema",
+            "name": "Local state database schema",
             "description": "Tables, columns, row counts, indexes, and latest migration.",
             "mimeType": "application/json",
         }

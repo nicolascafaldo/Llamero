@@ -1,6 +1,6 @@
 ---
 name: mcp-development
-description: "Design and build MCP servers that work well with OpenCode: deployment models (remote HTTP, local stdio, bundles), tool design, and config. Utilities mode for any live servers it touches."
+description: "Design and build MCP servers: deployment models (remote HTTP, local stdio, bundles), tool design, and configuration."
 ---
 
 # mcp-development

@@ -1,6 +1,6 @@
 ---
-name: opencode-plugin-development
-description: "Build OpenCode plugins: structure, agents, commands, hooks, settings, and MCP integration, with validators in standalone-tools/plugin-validators."
+name: plugin-development
+description: "Build workspace plugins: structure, agents, commands, hooks, settings, and MCP integration with automated validators."
 ---
 
 # opencode-plugin-development

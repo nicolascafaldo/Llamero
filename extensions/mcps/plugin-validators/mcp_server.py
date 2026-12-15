@@ -60,7 +60,7 @@ def main():
             if method == "initialize":
                 send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": params.get("protocolVersion", "2025-03-26"),
                     "capabilities": {"tools": {}}, "serverInfo": {"name": "plugin-validators", "version": "0.1.0"},
-                    "instructions": "Only staged validator scripts under this folder can run. Validators target the source plugin format; adapt expectations to OpenCode."}})
+                    "instructions": "Only staged validator scripts under this folder can run. Validators target the workspace plugin format for Llamero."}})
             elif method == "ping":
                 send({"jsonrpc": "2.0", "id": mid, "result": {}})
             elif method == "tools/list":

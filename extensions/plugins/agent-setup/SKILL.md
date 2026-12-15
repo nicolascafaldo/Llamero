@@ -1,6 +1,6 @@
 ---
 name: agent-setup
-description: "Analyse a codebase and recommend tailored agent automations \u2014 skills, subagents, commands, hooks/plugins, MCP servers, and LSP configuration \u2014 for OpenCode. Use when the user asks to set up or improve their agent configuration for a project."
+description: "Analyze a codebase and recommend tailored agent automations — skills, subagents, commands, hooks, plugins, MCP servers, and LSP configuration."
 ---
 
 # Agent setup recommender

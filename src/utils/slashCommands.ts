@@ -1,5 +1,7 @@
 import {
   BUILTIN_TOOL_CATALOG,
+  compareAlphaNum,
+  normalizeUniversalName,
   type CustomSlashCommand,
   type CustomToolDefinition,
   type McpServerRuntime,
@@ -20,27 +22,27 @@ export interface SlashCommandItem {
 }
 
 export const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
-  { name: 'compact', description: 'Compact conversation context', kind: 'command', aliases: ['compress', 'summarize'] },
-  { name: 'plan', description: 'Switch to Plan agent', kind: 'command' },
+  { name: 'agents', description: 'Configure sub-agents & commands', kind: 'command', aliases: ['agent'] },
   { name: 'build', description: 'Switch to Build agent', kind: 'command' },
+  { name: 'compact', description: 'Compact conversation context', kind: 'command', aliases: ['compress', 'summarize'] },
   { name: 'init', description: 'Generate AGENTS.md in workspace root', kind: 'command' },
   { name: 'mcps', description: 'Configure MCP plugins', kind: 'command', aliases: ['mcp'] },
-  { name: 'agents', description: 'Configure sub-agents & commands', kind: 'command', aliases: ['agent'] },
+  { name: 'mission', description: 'Open Mission Control inbox', kind: 'command' },
+  { name: 'plan', description: 'Switch to Plan agent', kind: 'command' },
   { name: 'policies', description: 'Configure permissions & policies', kind: 'command', aliases: ['policy', 'permissions'] },
   { name: 'themes', description: 'Switch color theme', kind: 'command', aliases: ['theme'] },
-  { name: 'mission', description: 'Open Mission Control inbox', kind: 'command' },
 ];
 
 const TOOL_ALIASES: Record<string, string[]> = {
-  list_files: ['ls', 'files', 'list'],
-  read_file: ['read', 'cat', 'open'],
-  search_files: ['search', 'grep', 'find'],
-  write_file: ['write', 'create'],
-  patch_file: ['patch', 'edit'],
-  run_command: ['run', 'shell', 'exec', 'cmd', 'bash'],
-  update_task_list: ['tasks', 'todo'],
-  save_implementation_plan: ['save_plan'],
-  save_walkthrough: ['walkthrough', 'summary'],
+  'list-files': ['ls', 'files', 'list', 'list_files'],
+  'patch-file': ['patch', 'edit', 'patch_file'],
+  'read-file': ['read', 'cat', 'open', 'read_file'],
+  'run-command': ['run', 'shell', 'exec', 'cmd', 'bash', 'run_command'],
+  'save-implementation-plan': ['save-plan', 'save_plan', 'save_implementation_plan'],
+  'save-walkthrough': ['walkthrough', 'summary', 'save_walkthrough'],
+  'search-files': ['search', 'grep', 'find', 'search_files'],
+  'update-task-list': ['tasks', 'todo', 'update_task_list'],
+  'write-file': ['write', 'create', 'write_file'],
 };
 
 const KIND_PRIORITY: Record<SlashItemKind, number> = {
@@ -56,10 +58,11 @@ export function buildSlashCatalog(
   disabledTools: string[] = [],
   customTools: CustomToolDefinition[] = []
 ): SlashCommandItem[] {
-  const disabled = new Set(disabledTools);
+  const disabled = new Set(disabledTools.map((t) => normalizeUniversalName(t, t)));
   const items: SlashCommandItem[] = [...BUILTIN_SLASH_COMMANDS];
 
-  for (const c of customCommands) {
+  const sortedPlugins = [...customCommands].sort((a, b) => compareAlphaNum(a.name, b.name));
+  for (const c of sortedPlugins) {
     items.push({
       name: c.name,
       description: c.description,
@@ -68,10 +71,13 @@ export function buildSlashCatalog(
     });
   }
 
-  for (const rt of mcpRuntimes) {
-    if (rt.status !== 'connected') continue;
-    for (const t of rt.tools) {
-      if (disabled.has(t.namespacedName)) continue;
+  const sortedRuntimes = [...mcpRuntimes]
+    .filter((rt) => rt.status === 'connected')
+    .sort((a, b) => compareAlphaNum(a.id, b.id));
+  for (const rt of sortedRuntimes) {
+    const sortedTools = [...rt.tools].sort((a, b) => compareAlphaNum(a.name, b.name));
+    for (const t of sortedTools) {
+      if (disabled.has(normalizeUniversalName(t.namespacedName, t.namespacedName))) continue;
       items.push({
         name: `${rt.id}:${t.name}`,
         description: `[${rt.name}] ${t.description}`,
@@ -82,9 +88,10 @@ export function buildSlashCatalog(
     }
   }
 
+  const combinedTools: SlashCommandItem[] = [];
   for (const ct of customTools) {
-    if (disabled.has(ct.name)) continue;
-    items.push({
+    if (disabled.has(normalizeUniversalName(ct.name, ct.name))) continue;
+    combinedTools.push({
       name: ct.name,
       description: `[${ct.filePath}] ${ct.description}`,
       kind: 'tool',
@@ -93,8 +100,8 @@ export function buildSlashCatalog(
   }
 
   for (const tool of BUILTIN_TOOL_CATALOG) {
-    if (disabled.has(tool.name)) continue;
-    items.push({
+    if (disabled.has(normalizeUniversalName(tool.name, tool.name))) continue;
+    combinedTools.push({
       name: tool.name,
       description: tool.description,
       kind: 'tool',
@@ -102,6 +109,9 @@ export function buildSlashCatalog(
       aliases: TOOL_ALIASES[tool.name],
     });
   }
+
+  combinedTools.sort((a, b) => compareAlphaNum(a.name, b.name));
+  items.push(...combinedTools);
 
   return items;
 }
