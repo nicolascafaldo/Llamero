@@ -1,0 +1,213 @@
+{
+  "prompt": {
+    "1": {
+      "inputs": {
+        "ckpt_name": "noobai_xl.safetensors"
+      },
+      "class_type": "CheckpointLoaderSimple",
+      "_meta": {
+        "title": "Load Checkpoint"
+      }
+    },
+    "2": {
+      "inputs": {
+        "width": 1536,
+        "height": 864,
+        "batch_size": 1
+      },
+      "class_type": "EmptyLatentImage",
+      "_meta": {
+        "title": "Empty Latent Image"
+      }
+    },
+    "3": {
+      "inputs": {
+        "text": "masterpiece, best quality, amazing quality, highres, absurdres, 1girl, only one girl, one body, cynthia, pokemon champion, adult woman, perfect anatomy, correct proportions, blonde hair, very long hair, black hair cones, grey eyes, gentle smile, multiple shaymin, several shaymin, (shaymin:1.4), shaymin playing in flowers, small white pokemon, pink flower on head, lying on back, vast flower field stretching to horizon, meadow, thousands of tiny pastel blue flowers, tiny pastel yellow flowers, tiny pink flowers, flowers covering ground, grassland, wide shot, full body, visible arms and legs, two legs only, two feet only, black lace lingerie, bra, thong, barefoot, soft daylight, looking at viewer",
+        "clip": [
+          "1",
+          1
+        ]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "CLIP Text Encode (Prompt)"
+      }
+    },
+    "4": {
+      "inputs": {
+        "seed": 3003,
+        "steps": 30,
+        "cfg": 6.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "23",
+          0
+        ],
+        "positive": [
+          "3",
+          0
+        ],
+        "negative": [
+          "10",
+          0
+        ],
+        "latent_image": [
+          "2",
+          0
+        ]
+      },
+      "class_type": "KSampler",
+      "_meta": {
+        "title": "KSampler"
+      }
+    },
+    "5": {
+      "inputs": {
+        "samples": [
+          "4",
+          0
+        ],
+        "vae": [
+          "1",
+          2
+        ]
+      },
+      "class_type": "VAEDecode",
+      "_meta": {
+        "title": "VAE Decode"
+      }
+    },
+    "8": {
+      "inputs": {
+        "images": [
+          "5",
+          0
+        ]
+      },
+      "class_type": "PreviewImage",
+      "_meta": {
+        "title": "Preview Image"
+      }
+    },
+    "9": {
+      "inputs": {
+        "filename_prefix": "ipadapter_var_h_seed3003",
+        "format": "png",
+        "format.bit_depth": "8-bit",
+        "format.input_color_space": "sRGB",
+        "format.channels": "auto",
+        "images": [
+          "5",
+          0
+        ]
+      },
+      "class_type": "SaveImageAdvanced",
+      "_meta": {
+        "title": "Save Image (Advanced)"
+      }
+    },
+    "10": {
+      "inputs": {
+        "text": "worst quality, low quality, lowres, bad anatomy, bad proportions, incorrect anatomy, multiple girls, 2girls, two girls, duplicate, duplicate character, clone, twins, extra head, extra body, fused bodies, conjoined bodies, extra arms, extra legs, three legs, third leg, duplicate legs, many legs, extra hands, extra feet, extra foot, three feet, third foot, missing arms, missing legs, missing hands, missing feet, extra digits, missing digits, extra fingers, missing fingers, extra toes, missing toes, malformed hands, malformed feet, deformed limbs, bad feet, blue hair, aqua hair, brown eyes, short hair, indoors, bedroom, bed, black coat, pants, high heels, gloves, abstract background, giant petals, giant flowers, bubbles, floating spheres, floating orbs, close-up, macro, signature, watermark, text, logo",
+        "clip": [
+          "1",
+          1
+        ]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "CLIP Text Encode (Prompt)"
+      }
+    },
+    "20": {
+      "class_type": "IPAdapterModelLoader",
+      "inputs": {
+        "ipadapter_file": "ip-adapter-plus_sdxl_vit-h.safetensors"
+      }
+    },
+    "21": {
+      "class_type": "CLIPVisionLoader",
+      "inputs": {
+        "clip_name": "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors"
+      }
+    },
+    "22": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "cynthia.jpg"
+      }
+    },
+    "23": {
+      "class_type": "IPAdapterAdvanced",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "ipadapter": [
+          "20",
+          0
+        ],
+        "image": [
+          "27",
+          0
+        ],
+        "clip_vision": [
+          "21",
+          0
+        ],
+        "weight": 0.4,
+        "weight_type": "linear",
+        "combine_embeds": "concat",
+        "start_at": 0.0,
+        "end_at": 0.8,
+        "embeds_scaling": "V only"
+      }
+    },
+    "24": {
+      "class_type": "PrepImageForClipVision",
+      "inputs": {
+        "image": [
+          "22",
+          0
+        ],
+        "interpolation": "LANCZOS",
+        "crop_position": "top",
+        "sharpening": 0.15
+      }
+    },
+    "25": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "shaymin_ref.png"
+      }
+    },
+    "26": {
+      "class_type": "PrepImageForClipVision",
+      "inputs": {
+        "image": [
+          "25",
+          0
+        ],
+        "interpolation": "LANCZOS",
+        "crop_position": "center",
+        "sharpening": 0.0
+      }
+    },
+    "27": {
+      "class_type": "ImageBatch",
+      "inputs": {
+        "image1": [
+          "24",
+          0
+        ],
+        "image2": [
+          "26",
+          0
+        ]
+      }
+    }
+  }
+}

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""security-audit MCP server — deterministic stage runner over audit.py (stdio MCP).
+"""code-safety-scan MCP server — dependency-free stdio MCP (JSON-RPC, newline-delimited).
 
-Allowlisted stages only, args as array (no shell). Assurance mode: these
-stages record/render/triage analysis output; they do not patch code or
-post findings anywhere. The vendor sandbox scan entrypoint is not exposed.
+Tools run the deterministic pattern engine only (no model calls, no edits,
+no network). Assurance mode: report findings, change nothing.
 """
 import json
 import subprocess
@@ -11,44 +10,46 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-STAGES = {
-    "surface-start": "Create output dir and record what is analysed.",
-    "surface-check": "Compare checkout with what start recorded.",
-    "surface-write": "Write attack-surface results from stage records.",
-    "render": "Render a scan report from its run directory.",
-    "triage": "Finding triage lists/counts/load/report.",
-    "meta": "Write scan metadata.",
-    "status": "Session status helper.",
-}
+sys.path.insert(0, str(HERE))
+from scan import scan_text, scan_diff  # noqa: E402
+
 TOOLS = [
-    {"name": "run_stage", "description": "Run a security-audit deterministic stage. Stages: " + ", ".join(sorted(STAGES)),
-     "inputSchema": {"type": "object", "required": ["stage"], "properties": {
-         "stage": {"type": "string", "enum": sorted(STAGES)},
-         "args": {"type": "array", "items": {"type": "string"}}}}},
-    {"name": "list_stages", "description": "List available stages with descriptions.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "scan_files", "description": "Pattern-scan files for common security mistakes. Returns findings as JSON.",
+     "inputSchema": {"type": "object", "required": ["paths"],
+                     "properties": {"paths": {"type": "array", "items": {"type": "string"}}}}},
+    {"name": "scan_diff", "description": "Pattern-scan a git diff (default against HEAD) or supplied unified diff text.",
+     "inputSchema": {"type": "object", "properties": {
+         "base": {"type": "string", "description": "Git base ref (default HEAD)"},
+         "diff": {"type": "string", "description": "Unified diff text; overrides base"}}}},
 ]
 
 
-def call(name, a):
-    if name == "list_stages":
-        return {"stages": STAGES}
-    if name == "run_stage":
-        stage = a.get("stage")
-        if stage not in STAGES:
-            return {"error": f"unknown stage: {stage}", "stages": sorted(STAGES)}
-        r = subprocess.run([sys.executable, str(HERE / "audit.py"), stage, *[str(x) for x in a.get("args", [])]],
-                           capture_output=True, text=True, timeout=600)
-        return {"returncode": r.returncode, "stdoutTail": r.stdout[-3000:], "stderrTail": r.stderr[-1000:]}
+def call_tool(name, args):
+    if name == "scan_files":
+        out = []
+        for f in args.get("paths", []):
+            out.extend(scan_text(f, Path(f).read_text(errors="replace")))
+        return {"findings": out, "count": len(out)}
+    if name == "scan_diff":
+        if args.get("diff"):
+            diff = args["diff"]
+        else:
+            diff = subprocess.run(["git", "diff", args.get("base", "HEAD")],
+                                  capture_output=True, text=True, check=True).stdout
+        out = scan_diff(diff)
+        return {"findings": out, "count": len(out)}
     raise ValueError(f"unknown tool: {name}")
 
 
-def send(o):
-    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
 
 
 def main():
     for line in sys.stdin:
-        if not line.strip():
+        line = line.strip()
+        if not line:
             continue
         try:
             msg = json.loads(line)
@@ -57,18 +58,22 @@ def main():
         mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
         try:
             if method == "initialize":
-                send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": params.get("protocolVersion", "2025-03-26"),
-                    "capabilities": {"tools": {}}, "serverInfo": {"name": "security-audit", "version": "0.1.0"},
-                    "instructions": "Assurance mode: deterministic record/render/triage stages only. No patching, no posting, no sandbox scans via this server."}})
+                send({"jsonrpc": "2.0", "id": mid, "result": {
+                    "protocolVersion": params.get("protocolVersion", "2025-03-26"),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "code-safety-scan", "version": "0.1.0"},
+                    "instructions": "Assurance mode: read-only pattern scan. Report findings with evidence; do not edit files."}})
             elif method == "ping":
                 send({"jsonrpc": "2.0", "id": mid, "result": {}})
             elif method == "tools/list":
                 send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
             elif method == "tools/call":
-                r = call(params.get("name"), params.get("arguments") or {})
-                send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps(r)}]}})
+                r = call_tool(params.get("name"), params.get("arguments") or {})
+                send({"jsonrpc": "2.0", "id": mid, "result": {
+                    "content": [{"type": "text", "text": json.dumps(r)}]}})
             elif mid is not None:
-                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}})
+                send({"jsonrpc": "2.0", "id": mid,
+                      "error": {"code": -32601, "message": f"method not found: {method}"}})
         except Exception as e:  # noqa: BLE001
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(e)}})
 
