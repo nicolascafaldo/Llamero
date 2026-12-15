@@ -1,0 +1,354 @@
+anon@syn-2603-7083-e800-00f1-0000-0000-0000-182c:~$ cd llamero/
+anon@syn-2603-7083-e800-00f1-0000-0000-0000-182c:~/llamero$ chmod +x setup-fedora45.sh 
+anon@syn-2603-7083-e800-00f1-0000-0000-0000-182c:~/llamero$ ./setup-fedora45.sh 
+
+==> Checking Fedora environment & probing GPU hardware / drivers
+Detected OS: Fedora Linux 45 (Forty Five)
+----------------------------------------------------------------------
+  Hardware & Driver Detection Summary
+----------------------------------------------------------------------
+  GPU         : 03:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Vega 10 XT [Radeon PRO WX 9100]
+  NVIDIA Drv  : Not active
+  AMD ROCm    : root=/usr, arch=gfx900 (rocBLAS kernels verified in /usr/lib64/rocblas/library for gfx900)
+  Vulkan      : radeon_icd (Mesa RADV)
+  Intel SYCL  : Not detected
+----------------------------------------------------------------------
+[OK] Selected llama.cpp backend: rocm
+[INFO] AMD GPU with supported ROCm/HIP stack detected (gfx900: rocBLAS kernels verified in /usr/lib64/rocblas/library for gfx900)
+
+==> Cleaning previous Llamero & llama.cpp install artifacts (preserving ./models & sessions)
+[OK] Cleared previous llama.cpp binaries & backend libraries from /home/anon/.local
+
+==> Installing Fedora 45 build & runtime packages via dnf5
+[sudo] password for anon: 
+Updating and loading repositories:
+Last metadata expiration check: 1:01:02 ago on 2026-12-14 19:21:22.
+Repositories loaded.
+Package "git-2.56.1-1.fc45.x86_64" is already installed.
+Package "cmake-4.3.0-7.fc45.x86_64" is already installed.
+Package "ninja-build-1.13.2-6.fc45.x86_64" is already installed.
+Package "gcc-16.2.1-3.fc45.x86_64" is already installed.
+Package "gcc-c++-16.2.1-3.fc45.x86_64" is already installed.
+Package "make-1:4.4.1-13.fc45.x86_64" is already installed.
+Package "pkgconf-pkg-config-2.5.1-2.fc45.x86_64" is already installed.
+Package "libcurl-devel-8.21.0-13.fc45.x86_64" is already installed.
+Package "openssl-devel-1:4.0.3-1.fc45.x86_64" is already installed.
+Package "ccache-4.13.6-3.fc45.x86_64" is already installed.
+Package "numactl-2.0.19-5.fc45.x86_64" is already installed.
+Package "util-linux-2.42.4-1.fc45.x86_64" is already installed.
+Package "curl-8.21.0-13.fc45.x86_64" is already installed.
+Package "unzip-6.0-71.fc45.x86_64" is already installed.
+Package "pciutils-3.15.0-2.fc45.x86_64" is already installed.
+Package "nodejs-1:22.23.4-5.fc45.x86_64" is already installed.
+Package "nodejs-npm-2:10.9.9-1.22.23.4.5.fc45.x86_64" is already installed.
+Package "nodejs22-npm-2:10.9.9-1.22.23.4.5.fc45.noarch" is already installed.
+Package "rocm-hip-devel-7.2.2-4.fc45.x86_64" is already installed.
+Package "rocblas-devel-7.2.0-9.fc45.x86_64" is already installed.
+Package "hipblas-devel-7.2.0-8.fc45.x86_64" is already installed.
+Package "rocm-comgr-devel-22-15.rocm7.2.1.fc45.x86_64" is already installed.
+Package "rocm-device-libs-22-15.rocm7.2.1.fc45.x86_64" is already installed.
+Package "rocm-smi-7.2.1-4.fc45.x86_64" is already installed.
+Package "rocminfo-7.2.0-5.fc45.x86_64" is already installed.
+
+Package                                              Arch         Version                                              Repository                        Size
+Installing:
+ clang                                               x86_64       0:23.1.6-1.fc45                                      updates                       66.5 MiB
+ lld                                                 x86_64       0:23.1.6-1.fc45                                      updates                       42.5 KiB
+Installing dependencies:
+ clang-libs                                          x86_64       0:23.1.6-1.fc45                                      updates                      110.5 MiB
+ clang-resource-filesystem                           x86_64       0:23.1.6-1.fc45                                      updates                       15.3 KiB
+ lld-libs                                            x86_64       0:23.1.6-1.fc45                                      updates                        6.3 MiB
+Installing weak dependencies:
+ compiler-rt                                         x86_64       0:23.1.6-1.fc45                                      updates                       42.5 MiB
+ libomp-devel                                        x86_64       0:23.1.6-1.fc45                                      updates                        3.0 MiB
+
+Transaction Summary:
+ Installing:         7 packages
+
+Total size of inbound packages is 41 MiB. Need to download 41 MiB.
+After this operation, 229 MiB extra will be used (install 229 MiB, remove 0 B).
+[1/7] clang-resource-filesystem-0:23.1.6-1.fc45.x86_64                                                               100% | 317.3 KiB/s |  13.3 KiB |  00m00s
+[2/7] lld-0:23.1.6-1.fc45.x86_64                                                                                     100% | 604.5 KiB/s |  32.6 KiB |  00m00s
+[3/7] libomp-devel-0:23.1.6-1.fc45.x86_64                                                                            100% |   2.8 MiB/s | 566.4 KiB |  00m00s
+[4/7] lld-libs-0:23.1.6-1.fc45.x86_64                                                                                100% |   3.8 MiB/s |   1.7 MiB |  00m00s
+[5/7] compiler-rt-0:23.1.6-1.fc45.x86_64                                                                             100% |   4.4 MiB/s |   3.1 MiB |  00m01s
+[6/7] clang-0:23.1.6-1.fc45.x86_64                                                                                   100% |   8.0 MiB/s |   7.6 MiB |  00m01s
+[7/7] clang-libs-0:23.1.6-1.fc45.x86_64                                                                              100% |  13.6 MiB/s |  28.5 MiB |  00m02s
+-------------------------------------------------------------------------------------------------------------------------------------------------------------
+[7/7] Total                                                                                                          100% |  17.4 MiB/s |  41.5 MiB |  00m02s
+Running transaction
+[1/9] Verify package files                                                                                           100% |  15.0   B/s |   7.0   B |  00m00s
+[2/9] Prepare transaction                                                                                            100% |  11.0   B/s |   7.0   B |  00m01s
+[3/9] Installing clang-resource-filesystem-0:23.1.6-1.fc45.x86_64                                                    100% |   2.0 MiB/s |  16.7 KiB |  00m00s
+[4/9] Installing clang-libs-0:23.1.6-1.fc45.x86_64                                                                   100% | 198.9 MiB/s | 110.6 MiB |  00m01s
+[5/9] Installing lld-libs-0:23.1.6-1.fc45.x86_64                                                                     100% | 160.9 MiB/s |   6.3 MiB |  00m00s
+[6/9] Installing lld-0:23.1.6-1.fc45.x86_64                                                                          100% | 773.4 KiB/s |  45.6 KiB |  00m00s
+[7/9] Installing clang-0:23.1.6-1.fc45.x86_64                                                                        100% | 215.4 MiB/s |  66.5 MiB |  00m00s
+[8/9] Installing compiler-rt-0:23.1.6-1.fc45.x86_64                                                                  100% | 231.0 MiB/s |  42.5 MiB |  00m00s
+[9/9] Installing libomp-devel-0:23.1.6-1.fc45.x86_64                                                                 100% |   3.0 MiB/s |   3.0 MiB |  00m01s
+Complete!
+[OK] Node.js v20.20.2 & npm 10.8.2 ready
+
+==> Fetching and compiling llama.cpp (rocm backend)
+Updating existing llama.cpp checkout in /home/anon/.local/src/llama.cpp...
+remote: Total 0 (delta 0), reused 0 (delta 0), pack-reused 0 (from 0)
+From https://github.com/ggml-org/llama.cpp
+ * branch            master     -> FETCH_HEAD
+HEAD is now at f5b4584 build-3rd-party : run on HF jobs (#34723)
+[INFO] Using HIP Clang compiler: /usr/lib64/rocm/llvm/bin/clang++
+[INFO] Targeting AMDGPU arch(s): gfx900
+-- The C compiler identification is GNU 16.2.1
+-- The CXX compiler identification is GNU 16.2.1
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /usr/lib64/ccache/cc - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/lib64/ccache/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- llama.cpp version: 1.1.1-dev
+CMAKE_BUILD_TYPE=Release
+-- Found Git: /usr/bin/git (found version "2.56.1")
+-- The ASM compiler identification is GNU
+-- Found assembler: /usr/lib64/ccache/cc
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+-- ccache found, compilation results will be cached. Disable with GGML_CCACHE=OFF.
+-- CMAKE_SYSTEM_PROCESSOR: x86_64
+-- GGML_SYSTEM_ARCH: x86
+-- Found OpenMP_C: -fopenmp (found version "5.2")
+-- Found OpenMP_CXX: -fopenmp (found version "5.2")
+-- Found OpenMP: TRUE (found version "5.2")
+-- Including CPU backend
+-- x86 detected
+-- Adding CPU backend variant ggml-cpu: -march=native 
+-- The HIP compiler identification is Clang 22.0.0
+-- Detecting HIP compiler ABI info
+-- Detecting HIP compiler ABI info - done
+-- Check for working HIP compiler: /usr/lib64/rocm/llvm/bin/clang++ - skipped
+-- Detecting HIP compile features
+-- Detecting HIP compile features - done
+-- HIP and hipBLAS found
+-- FlashAttention K-V type combinations: f16-f16;q4_0-q4_0;q8_0-q8_0;bf16-bf16;f8_e4m3-f8_e4m3
+-- Including HIP backend
+-- ggml version: 1.2.0
+-- ggml commit:  f5b4584
+-- Found OpenSSL: /usr/lib64/libcrypto.so (found version "4.0.3")
+-- Performing Test OPENSSL_VERSION_SUPPORTED
+-- Performing Test OPENSSL_VERSION_SUPPORTED - Success
+-- OpenSSL found: 4.0.3
+-- UI: shallow clone, prebuilt UI version: latest
+-- Generating embedded license file for target: llama-app
+-- Configuring done (5.9s)
+-- Generating done (0.2s)
+-- Build files have been written to: /home/anon/.local/src/llama.cpp/build
+[290/376] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_4_cxx.cxx.o
+In file included from /home/anon/.local/src/llama.cpp/tools/mtmd/models/models.h:3,
+                 from /home/anon/.local/src/llama.cpp/tools/mtmd/models/step3vl.cpp:1,
+                 from /home/anon/.local/src/llama.cpp/build/tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_4_cxx.cxx:4:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:12:62: warning: bitwise operation between different enumeration types ‘ggml_scale_mode’ and ‘ggml_scale_flag’ is deprecated [-Wdeprecated-enum-enum-conversion]
+   12 | #define DEFAULT_INTERPOLATION_MODE (GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)
+      |                                     ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:84:76: note: in expansion of macro ‘DEFAULT_INTERPOLATION_MODE’
+   84 |     ggml_tensor * resize_position_embeddings(uint32_t interpolation_mode = DEFAULT_INTERPOLATION_MODE);
+      |                                                                            ^~~~~~~~~~~~~~~~~~~~~~~~~~
+[299/376] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_0_cxx.cxx.o
+In file included from /home/anon/.local/src/llama.cpp/tools/mtmd/models/models.h:3,
+                 from /home/anon/.local/src/llama.cpp/tools/mtmd/models/chatterbox-gen.cpp:1,
+                 from /home/anon/.local/src/llama.cpp/build/tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_0_cxx.cxx:4:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:12:62: warning: bitwise operation between different enumeration types ‘ggml_scale_mode’ and ‘ggml_scale_flag’ is deprecated [-Wdeprecated-enum-enum-conversion]
+   12 | #define DEFAULT_INTERPOLATION_MODE (GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)
+      |                                     ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:84:76: note: in expansion of macro ‘DEFAULT_INTERPOLATION_MODE’
+   84 |     ggml_tensor * resize_position_embeddings(uint32_t interpolation_mode = DEFAULT_INTERPOLATION_MODE);
+      |                                                                            ^~~~~~~~~~~~~~~~~~~~~~~~~~
+[300/376] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_1_cxx.cxx.o
+In file included from /home/anon/.local/src/llama.cpp/tools/mtmd/models/models.h:3,
+                 from /home/anon/.local/src/llama.cpp/tools/mtmd/models/hy-v4.cpp:1,
+                 from /home/anon/.local/src/llama.cpp/build/tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_1_cxx.cxx:4:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:12:62: warning: bitwise operation between different enumeration types ‘ggml_scale_mode’ and ‘ggml_scale_flag’ is deprecated [-Wdeprecated-enum-enum-conversion]
+   12 | #define DEFAULT_INTERPOLATION_MODE (GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)
+      |                                     ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:84:76: note: in expansion of macro ‘DEFAULT_INTERPOLATION_MODE’
+   84 |     ggml_tensor * resize_position_embeddings(uint32_t interpolation_mode = DEFAULT_INTERPOLATION_MODE);
+      |                                                                            ^~~~~~~~~~~~~~~~~~~~~~~~~~
+[303/376] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_2_cxx.cxx.o
+In file included from /home/anon/.local/src/llama.cpp/tools/mtmd/models/models.h:3,
+                 from /home/anon/.local/src/llama.cpp/tools/mtmd/models/qwen2vl.cpp:1,
+                 from /home/anon/.local/src/llama.cpp/build/tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_2_cxx.cxx:4:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:12:62: warning: bitwise operation between different enumeration types ‘ggml_scale_mode’ and ‘ggml_scale_flag’ is deprecated [-Wdeprecated-enum-enum-conversion]
+   12 | #define DEFAULT_INTERPOLATION_MODE (GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)
+      |                                     ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:84:76: note: in expansion of macro ‘DEFAULT_INTERPOLATION_MODE’
+   84 |     ggml_tensor * resize_position_embeddings(uint32_t interpolation_mode = DEFAULT_INTERPOLATION_MODE);
+      |                                                                            ^~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /home/anon/.local/src/llama.cpp/build/tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_2_cxx.cxx:13:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/qwen3vl.cpp: In member function ‘virtual ggml_cgraph* mtmd_graph_qwen3vl::build()’:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/qwen3vl.cpp:40:90: warning: bitwise operation between different enumeration types ‘ggml_scale_mode’ and ‘ggml_scale_flag’ is deprecated [-Wdeprecated-enum-enum-conversion]
+   40 |     ggml_tensor * learned_pos_embd = resize_position_embeddings(GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS);
+      |                                                                 ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /home/anon/.local/src/llama.cpp/build/tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_2_cxx.cxx:28:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/ling3vl.cpp: In member function ‘virtual ggml_cgraph* mtmd_graph_ling3vl::build()’:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/ling3vl.cpp:41:90: warning: bitwise operation between different enumeration types ‘ggml_scale_mode’ and ‘ggml_scale_flag’ is deprecated [-Wdeprecated-enum-enum-conversion]
+   41 |     ggml_tensor * learned_pos_embd = resize_position_embeddings(GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS);
+      |                                                                 ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+[308/376] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-graph.cpp.o
+In file included from /home/anon/.local/src/llama.cpp/tools/mtmd/mtmd-graph.cpp:1:
+/home/anon/.local/src/llama.cpp/tools/mtmd/mtmd-graph.h:12:62: warning: bitwise operation between different enumeration types ‘ggml_scale_mode’ and ‘ggml_scale_flag’ is deprecated [-Wdeprecated-enum-enum-conversion]
+   12 | #define DEFAULT_INTERPOLATION_MODE (GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)
+      |                                     ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/anon/.local/src/llama.cpp/tools/mtmd/mtmd-graph.h:84:76: note: in expansion of macro ‘DEFAULT_INTERPOLATION_MODE’
+   84 |     ggml_tensor * resize_position_embeddings(uint32_t interpolation_mode = DEFAULT_INTERPOLATION_MODE);
+      |                                                                            ^~~~~~~~~~~~~~~~~~~~~~~~~~
+[311/376] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-audio.cpp.o
+In file included from /home/anon/.local/src/llama.cpp/tools/mtmd/models/models.h:3,
+                 from /home/anon/.local/src/llama.cpp/tools/mtmd/mtmd-audio.cpp:3:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:12:62: warning: bitwise operation between different enumeration types ‘ggml_scale_mode’ and ‘ggml_scale_flag’ is deprecated [-Wdeprecated-enum-enum-conversion]
+   12 | #define DEFAULT_INTERPOLATION_MODE (GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)
+      |                                     ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:84:76: note: in expansion of macro ‘DEFAULT_INTERPOLATION_MODE’
+   84 |     ggml_tensor * resize_position_embeddings(uint32_t interpolation_mode = DEFAULT_INTERPOLATION_MODE);
+      |                                                                            ^~~~~~~~~~~~~~~~~~~~~~~~~~
+[312/376] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_3_cxx.cxx.o
+In file included from /home/anon/.local/src/llama.cpp/tools/mtmd/models/models.h:3,
+                 from /home/anon/.local/src/llama.cpp/tools/mtmd/models/fish-s2-spkenc.cpp:1,
+                 from /home/anon/.local/src/llama.cpp/build/tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_3_cxx.cxx:4:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:12:62: warning: bitwise operation between different enumeration types ‘ggml_scale_mode’ and ‘ggml_scale_flag’ is deprecated [-Wdeprecated-enum-enum-conversion]
+   12 | #define DEFAULT_INTERPOLATION_MODE (GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)
+      |                                     ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:84:76: note: in expansion of macro ‘DEFAULT_INTERPOLATION_MODE’
+   84 |     ggml_tensor * resize_position_embeddings(uint32_t interpolation_mode = DEFAULT_INTERPOLATION_MODE);
+      |                                                                            ^~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /home/anon/.local/src/llama.cpp/build/tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_3_cxx.cxx:43:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/soprano.cpp: In member function ‘virtual ggml_cgraph* mtmd_graph_soprano::build()’:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/soprano.cpp:14:83: warning: bitwise operation between different enumeration types ‘ggml_scale_mode’ and ‘ggml_scale_flag’ is deprecated [-Wdeprecated-enum-enum-conversion]
+   14 |     cur = ggml_interpolate(ctx0, cur, n_up, n_inp, 1, 1, GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS);
+      |                                                          ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+[314/376] Provisioning UI assets
+-- UI: downloading from latest: https://huggingface.co/buckets/ggml-org/llama-ui/resolve/latest/dist.tar.gz
+-- UI: archive verified and extracted
+-- UI: HF download succeeded, stamp updated (ggml-org/llama-ui|latest, resolved: latest)
+-- UI: gzip compression applied (/home/anon/.local/src/llama.cpp/build/ui/apps/chat/ui-gzip/_gzip)
+-- UI: embedded 302 assets
+[318/376] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-subcontext.cpp.o
+In file included from /home/anon/.local/src/llama.cpp/tools/mtmd/mtmd-subcontext.cpp:2:
+/home/anon/.local/src/llama.cpp/tools/mtmd/mtmd-graph.h:12:62: warning: bitwise operation between different enumeration types ‘ggml_scale_mode’ and ‘ggml_scale_flag’ is deprecated [-Wdeprecated-enum-enum-conversion]
+   12 | #define DEFAULT_INTERPOLATION_MODE (GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)
+      |                                     ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/anon/.local/src/llama.cpp/tools/mtmd/mtmd-graph.h:84:76: note: in expansion of macro ‘DEFAULT_INTERPOLATION_MODE’
+   84 |     ggml_tensor * resize_position_embeddings(uint32_t interpolation_mode = DEFAULT_INTERPOLATION_MODE);
+      |                                                                            ^~~~~~~~~~~~~~~~~~~~~~~~~~
+[331/376] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd.cpp.o
+In file included from /home/anon/.local/src/llama.cpp/tools/mtmd/models/models.h:3,
+                 from /home/anon/.local/src/llama.cpp/tools/mtmd/mtmd.cpp:2:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:12:62: warning: bitwise operation between different enumeration types ‘ggml_scale_mode’ and ‘ggml_scale_flag’ is deprecated [-Wdeprecated-enum-enum-conversion]
+   12 | #define DEFAULT_INTERPOLATION_MODE (GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)
+      |                                     ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:84:76: note: in expansion of macro ‘DEFAULT_INTERPOLATION_MODE’
+   84 |     ggml_tensor * resize_position_embeddings(uint32_t interpolation_mode = DEFAULT_INTERPOLATION_MODE);
+      |                                                                            ^~~~~~~~~~~~~~~~~~~~~~~~~~
+[343/376] Building CXX object tools/server/CMakeFiles/llama-server-impl.dir/server-service.cpp.o
+/home/anon/.local/src/llama.cpp/tools/server/server-service.cpp: In member function ‘bool server_service::init(const common_params&, server_models_routes&, const std::function<void(server_http_context&)>&, const wrap_t&, std::function<void()>)’:
+/home/anon/.local/src/llama.cpp/tools/server/server-service.cpp:177:52: warning: ‘std::filesystem::__cxx11::path std::filesystem::__cxx11::u8path(const _Source&) [with _Source = std::__cxx11::basic_string<char>; _Require = path; _CharT = char]’ is deprecated: use 'path((const char8_t*)&*source)' instead [-Wdeprecated-declarations]
+  177 |     std::filesystem::remove(std::filesystem::u8path(sock), ec); // left by a service that died
+      |                             ~~~~~~~~~~~~~~~~~~~~~~~^~~~~~
+In file included from /usr/include/c++/16/filesystem:55,
+                 from /home/anon/.local/src/llama.cpp/common/./common.h:20,
+                 from /home/anon/.local/src/llama.cpp/tools/server/server-service.h:3,
+                 from /home/anon/.local/src/llama.cpp/tools/server/server-service.cpp:1:
+/usr/include/c++/16/bits/fs_path.h:847:5: note: declared here
+  847 |     u8path(const _Source& __source)
+      |     ^~~~~~
+/home/anon/.local/src/llama.cpp/tools/server/server-service.cpp: In member function ‘void server_service::shutdown()’:
+/home/anon/.local/src/llama.cpp/tools/server/server-service.cpp:326:52: warning: ‘std::filesystem::__cxx11::path std::filesystem::__cxx11::u8path(const _Source&) [with _Source = std::__cxx11::basic_string<char>; _Require = path; _CharT = char]’ is deprecated: use 'path((const char8_t*)&*source)' instead [-Wdeprecated-declarations]
+  326 |     std::filesystem::remove(std::filesystem::u8path(sock), ec);
+      |                             ~~~~~~~~~~~~~~~~~~~~~~~^~~~~~
+/usr/include/c++/16/bits/fs_path.h:847:5: note: declared here
+  847 |     u8path(const _Source& __source)
+      |     ^~~~~~
+[348/376] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-model.cpp.o
+In file included from /home/anon/.local/src/llama.cpp/tools/mtmd/models/models.h:3,
+                 from /home/anon/.local/src/llama.cpp/tools/mtmd/mtmd-model.cpp:3:
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:12:62: warning: bitwise operation between different enumeration types ‘ggml_scale_mode’ and ‘ggml_scale_flag’ is deprecated [-Wdeprecated-enum-enum-conversion]
+   12 | #define DEFAULT_INTERPOLATION_MODE (GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)
+      |                                     ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/anon/.local/src/llama.cpp/tools/mtmd/models/../mtmd-graph.h:84:76: note: in expansion of macro ‘DEFAULT_INTERPOLATION_MODE’
+   84 |     ggml_tensor * resize_position_embeddings(uint32_t interpolation_mode = DEFAULT_INTERPOLATION_MODE);
+      |                                                                            ^~~~~~~~~~~~~~~~~~~~~~~~~~
+[351/376] Building CXX object tools/server/CMakeFiles/llama-server-impl.dir/server-models.cpp.o
+/home/anon/.local/src/llama.cpp/tools/server/server-models.cpp: In member function ‘std::string server_models::spawn(const spawn_options&)’:
+/home/anon/.local/src/llama.cpp/tools/server/server-models.cpp:1463:87: warning: ‘std::filesystem::__cxx11::path std::filesystem::__cxx11::u8path(const _Source&) [with _Source = std::__cxx11::basic_string<char>; _Require = path; _CharT = char]’ is deprecated: use 'path((const char8_t*)&*source)' instead [-Wdeprecated-declarations]
+ 1463 |             if (preset.get_option(key, val) && !val.empty() && std::filesystem::u8path(val).is_relative()) {
+      |                                                                ~~~~~~~~~~~~~~~~~~~~~~~^~~~~
+In file included from /usr/include/c++/16/filesystem:55,
+                 from /home/anon/.local/src/llama.cpp/common/./common.h:20,
+                 from /home/anon/.local/src/llama.cpp/tools/server/server-common.h:3,
+                 from /home/anon/.local/src/llama.cpp/tools/server/server-models.cpp:1:
+/usr/include/c++/16/bits/fs_path.h:847:5: note: declared here
+  847 |     u8path(const _Source& __source)
+      |     ^~~~~~
+/home/anon/.local/src/llama.cpp/tools/server/server-models.cpp:1464:76: warning: ‘std::filesystem::__cxx11::path std::filesystem::__cxx11::u8path(const _Source&) [with _Source = std::__cxx11::basic_string<char>; _Require = path; _CharT = char]’ is deprecated: use 'path((const char8_t*)&*source)' instead [-Wdeprecated-declarations]
+ 1464 |                 preset.set_option(ctx_preset, key, (std::filesystem::u8path(opts.cwd) / std::filesystem::u8path(val)).string());
+      |                                                     ~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~
+/usr/include/c++/16/bits/fs_path.h:847:5: note: declared here
+  847 |     u8path(const _Source& __source)
+      |     ^~~~~~
+/home/anon/.local/src/llama.cpp/tools/server/server-models.cpp:1464:112: warning: ‘std::filesystem::__cxx11::path std::filesystem::__cxx11::u8path(const _Source&) [with _Source = std::__cxx11::basic_string<char>; _Require = path; _CharT = char]’ is deprecated: use 'path((const char8_t*)&*source)' instead [-Wdeprecated-declarations]
+ 1464 |                 preset.set_option(ctx_preset, key, (std::filesystem::u8path(opts.cwd) / std::filesystem::u8path(val)).string());
+      |                                                                                         ~~~~~~~~~~~~~~~~~~~~~~~^~~~~
+/usr/include/c++/16/bits/fs_path.h:847:5: note: declared here
+  847 |     u8path(const _Source& __source)
+      |     ^~~~~~
+/home/anon/.local/src/llama.cpp/tools/server/server-models.cpp:1493:43: warning: ‘std::filesystem::__cxx11::path std::filesystem::__cxx11::u8path(const _Source&) [with _Source = std::__cxx11::basic_string<char>; _Require = path; _CharT = char]’ is deprecated: use 'path((const char8_t*)&*source)' instead [-Wdeprecated-declarations]
+ 1493 |             name = std::filesystem::u8path(p.model.path).stem().string();
+      |                    ~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~
+/usr/include/c++/16/bits/fs_path.h:847:5: note: declared here
+  847 |     u8path(const _Source& __source)
+      |     ^~~~~~
+[376/376] Linking CXX executable bin/llama-cli
+-- Installing: /home/anon/.local/lib64/libggml-cpu.so.1.2.0
+-- Installing: /home/anon/.local/lib64/libggml-cpu.so.1
+-- Installing: /home/anon/.local/lib64/libggml-cpu.so
+-- Installing: /home/anon/.local/lib64/libggml-hip.so.1.2.0
+-- Installing: /home/anon/.local/lib64/libggml-hip.so.1
+-- Installing: /home/anon/.local/lib64/libggml-hip.so
+-- Installing: /home/anon/.local/lib64/libggml.so.1.2.0
+-- Installing: /home/anon/.local/lib64/libggml.so.1
+-- Installing: /home/anon/.local/lib64/libggml.so
+-- Installing: /home/anon/.local/include/ggml.h
+-- Installing: /home/anon/.local/include/ggml-cpu.h
+-- Installing: /home/anon/.local/include/ggml-alloc.h
+-- Installing: /home/anon/.local/include/ggml-backend.h
+-- Installing: /home/anon/.local/include/ggml-blas.h
+-- Installing: /home/anon/.local/include/ggml-cann.h
+-- Installing: /home/anon/.local/include/ggml-cpp.h
+-- Installing: /home/anon/.local/include/ggml-cuda.h
+-- Installing: /home/anon/.local/include/ggml-opt.h
+-- Installing: /home/anon/.local/include/ggml-metal.h
+-- Installing: /home/anon/.local/include/ggml-rpc.h
+-- Installing: /home/anon/.local/include/ggml-virtgpu.h
+-- Installing: /home/anon/.local/include/ggml-sycl.h
+-- Installing: /home/anon/.local/include/ggml-vulkan.h
+-- Installing: /home/anon/.local/include/ggml-webgpu.h
+-- Installing: /home/anon/.local/include/ggml-zendnn.h
+-- Installing: /home/anon/.local/include/ggml-openvino.h
+-- Installing: /home/anon/.local/include/gguf.h
+-- Installing: /home/anon/.local/lib64/libggml-base.so.1.2.0
+-- Installing: /home/anon/.local/lib64/libggml-base.so.1
+-- Installing: /home/anon/.local/lib64/libggml-base.so
+-- Installing: /home/anon/.local/lib64/cmake/ggml/ggml-config.cmake
+-- Installing: /home/anon/.local/lib64/cmake/ggml/ggml-config-version.cmake
+CMake Error at /home/anon/.local/src/llama.cpp/build/tools/batched-bench/cmake_install.cmake:46 (file):
+  file INSTALL cannot find
+  "/home/anon/.local/src/llama.cpp/build/bin/libllama-batched-bench-impl.so":
+  No such file or directory.
+Call Stack (most recent call first):
+  /home/anon/.local/src/llama.cpp/build/tools/cmake_install.cmake:47 (include)
+  /home/anon/.local/src/llama.cpp/build/cmake_install.cmake:67 (include)
+
+
+anon@syn-2603-7083-e800-00f1-0000-0000-0000-182c:~/llamero$ 

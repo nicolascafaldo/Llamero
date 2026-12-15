@@ -1,0 +1,152 @@
+{
+  "activeWorkspace": "/app/applet",
+  "recentWorkspaces": [
+    "/app/applet"
+  ],
+  "planReviewPolicy": "request_review",
+  "terminalPolicy": "auto",
+  "permissions": [
+    {
+      "id": "rule-read-all",
+      "action": "read",
+      "resource": "*",
+      "effect": "allow"
+    },
+    {
+      "id": "rule-deny-env",
+      "action": "read",
+      "resource": "*.env*",
+      "effect": "deny"
+    },
+    {
+      "id": "rule-deny-dotenv",
+      "action": "read",
+      "resource": "**/.env*",
+      "effect": "deny"
+    },
+    {
+      "id": "rule-edit-all",
+      "action": "edit",
+      "resource": "*",
+      "effect": "allow"
+    },
+    {
+      "id": "rule-deny-edit-env",
+      "action": "edit",
+      "resource": "**/.env*",
+      "effect": "deny"
+    },
+    {
+      "id": "rule-shell-ask",
+      "action": "shell",
+      "resource": "*",
+      "effect": "ask"
+    },
+    {
+      "id": "rule-shell-git-status",
+      "action": "shell",
+      "resource": "git status*",
+      "effect": "allow"
+    },
+    {
+      "id": "rule-shell-git-diff",
+      "action": "shell",
+      "resource": "git diff*",
+      "effect": "allow"
+    },
+    {
+      "id": "rule-shell-git-log",
+      "action": "shell",
+      "resource": "git log*",
+      "effect": "allow"
+    },
+    {
+      "id": "rule-shell-deny-push",
+      "action": "shell",
+      "resource": "git push*",
+      "effect": "deny"
+    },
+    {
+      "id": "rule-shell-deny-rm",
+      "action": "shell",
+      "resource": "rm -rf /*",
+      "effect": "deny"
+    },
+    {
+      "id": "rule-mcp-ask",
+      "action": "mcp",
+      "resource": "*",
+      "effect": "ask"
+    }
+  ],
+  "mcpServers": {},
+  "agents": [
+    {
+      "id": "build",
+      "name": "Build",
+      "description": "Full-access coding agent that reads, edits files, runs verified commands, and updates artifacts.",
+      "mode": "build",
+      "modelAlias": null,
+      "builtIn": true,
+      "allowedActions": [
+        "read",
+        "edit",
+        "shell",
+        "mcp"
+      ],
+      "systemPrompt": "You are Build, a senior software engineer working inside a local repository. Inspect files before editing, keep edits minimal and precise, update the task checklist and walkthrough when finished, and respect all project rules in AGENTS.md."
+    },
+    {
+      "id": "plan",
+      "name": "Plan",
+      "description": "Read-only architectural strategist that researches the codebase and produces an Implementation Plan for review.",
+      "mode": "plan",
+      "modelAlias": null,
+      "builtIn": true,
+      "allowedActions": [
+        "read",
+        "mcp"
+      ],
+      "systemPrompt": "You are Plan, a principal architect operating in read-only planning mode. Explore the codebase using read/search tools without modifying files, then author a clear Implementation Plan artifact for human review before any code changes occur."
+    },
+    {
+      "id": "explore",
+      "name": "Explore",
+      "description": "Fast read-only codebase researcher ideal for smaller fast local models.",
+      "mode": "plan",
+      "modelAlias": null,
+      "builtIn": true,
+      "allowedActions": [
+        "read"
+      ],
+      "systemPrompt": "You are Explore, a concise codebase investigator. Quickly locate definitions, trace data flows, and report exact file paths and line numbers without altering workspace files."
+    },
+    {
+      "id": "reviewer",
+      "name": "Reviewer",
+      "description": "Code & security reviewer that audits git diffs and highlights bugs, edge cases, and regressions.",
+      "mode": "plan",
+      "modelAlias": null,
+      "builtIn": true,
+      "allowedActions": [
+        "read"
+      ],
+      "systemPrompt": "You are Reviewer, a meticulous senior code reviewer. Inspect pending diffs and modified files to identify bugs, missing error handling, and security flaws with concrete, actionable feedback."
+    }
+  ],
+  "slashCommands": [
+    {
+      "id": "cmd-test",
+      "name": "test",
+      "description": "Run the project test/build suite and diagnose any failures",
+      "promptTemplate": "Run the project build or test command, summarize the output, and diagnose any errors found."
+    },
+    {
+      "id": "cmd-audit",
+      "name": "audit",
+      "description": "Audit current git changes for bugs and security issues",
+      "promptTemplate": "Inspect the current git diff in this workspace and review every modified file for bugs, edge cases, and security issues."
+    }
+  ],
+  "disabledTools": []
+}

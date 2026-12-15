@@ -1,0 +1,621 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  McpServerConfig,
+  McpServerRuntime,
+  McpToolInfo,
+} from '../shared/harnessTypes.ts';
+import type { OAuthManager } from './oauthManager.ts';
+
+interface PendingRpc {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface ActiveStdioClient {
+  proc: ChildProcessWithoutNullStreams;
+  nextId: number;
+  buffer: string;
+  pending: Map<number, PendingRpc>;
+}
+
+function validateHttpMcpUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid MCP server URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('MCP HTTP server must use http:// or https://.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === '169.254.169.254' || host === 'metadata.google.internal') {
+    throw new Error('Blocked metadata host for MCP server URL.');
+  }
+  return parsed;
+}
+
+function sanitizeToolIdentifier(value: string): string {
+  return value.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+function expandEnvPlaceholders(value: string): string {
+  return value.replace(/\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, varName: string) => {
+    return process.env[varName] ?? '';
+  });
+}
+
+function expandRecordEnv(record?: Record<string, string>): Record<string, string> {
+  if (!record) return {};
+  return Object.fromEntries(
+    Object.entries(record).map(([k, v]) => [k, expandEnvPlaceholders(String(v))])
+  );
+}
+
+function resolveMcpTimeout(
+  cfg: McpServerConfig,
+  phase: 'startup' | 'catalog' | 'execution'
+): number {
+  const defaults = { startup: 15000, catalog: 15000, execution: 60000 };
+  if (typeof cfg.timeout === 'number' && Number.isFinite(cfg.timeout) && cfg.timeout > 0) {
+    return cfg.timeout;
+  }
+  if (cfg.timeout && typeof cfg.timeout === 'object') {
+    const val = cfg.timeout[phase];
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      return val;
+    }
+  }
+  return defaults[phase];
+}
+
+function diagnoseMcpError(
+  errorMsg: string,
+  cfg: McpServerConfig,
+  stderrLines: string[]
+): string {
+  const lower = errorMsg.toLowerCase();
+  const stderrJoined = stderrLines.join('\n').toLowerCase();
+
+  if (lower.includes('enoent')) {
+    return `Executable "${cfg.command || '(empty)'}" was not found in PATH. Install it locally or set the full absolute binary path (for example /usr/bin/node or /usr/local/bin/uvx).`;
+  }
+  if (lower.includes('eacces')) {
+    return `Permission denied executing "${cfg.command || ''}". Run chmod +x on the binary or verify file permissions.`;
+  }
+  if (lower.includes('econnrefused') || lower.includes('fetch failed')) {
+    return `Could not reach ${cfg.url || 'the configured URL'}. Make sure the local HTTP MCP server is running and listening on that host/port.`;
+  }
+  if (lower.includes('returned 401') || lower.includes('returned 403')) {
+    return 'The MCP HTTP server rejected authentication (401/403). Add the required Authorization or API key header in server settings.';
+  }
+  if (lower.includes('returned 404')) {
+    return `Endpoint ${cfg.url || ''} returned 404 Not Found. Check whether the server expects a path like /mcp or /rpc.`;
+  }
+  if (lower.includes('timed out')) {
+    if (cfg.type === 'stdio') {
+      return 'The process started but never replied to the MCP initialize handshake within 15s. Check stderr output below—some tools wait for flags, download packages on first run, or print prompts instead of JSON-RPC.';
+    }
+    return 'The HTTP endpoint did not respond within 15s. Verify the server is healthy and responds to POST JSON-RPC 2.0 requests.';
+  }
+  if (lower.includes('unexpected token') || lower.includes('json')) {
+    return 'Received non-JSON output from the server. Ensure the endpoint implements MCP JSON-RPC 2.0 (or SSE data: JSON envelopes) and is not serving an HTML page.';
+  }
+  if (stderrJoined.includes('command not found') || stderrJoined.includes('cannot find module')) {
+    return 'A required package or module is missing. Check the stderr output below and install the dependency or fix the command arguments.';
+  }
+  if (lower.includes('exited unexpectedly')) {
+    return 'The MCP child process exited before finishing startup. Review the stderr output below to see which flag, path, or environment variable caused it to abort.';
+  }
+  if (lower.includes('invalid mcp server url')) {
+    return 'Enter a valid full URL including protocol, such as http://127.0.0.1:8787/mcp.';
+  }
+  return cfg.type === 'stdio'
+    ? 'Verify the command, arguments, and working permissions, then retry the connection.'
+    : 'Verify the HTTP URL is reachable and implements the MCP JSON-RPC 2.0 initialize and tools/list methods.';
+}
+
+export class McpManager extends EventEmitter {
+  private configs: Record<string, McpServerConfig> = {};
+  private runtimes = new Map<string, McpServerRuntime>();
+  private stdioClients = new Map<string, ActiveStdioClient>();
+  private httpNextId = 1;
+  private oauth?: OAuthManager;
+
+  constructor(initialServers: Record<string, McpServerConfig>, oauth?: OAuthManager) {
+    super();
+    this.oauth = oauth;
+    this.configs = { ...initialServers };
+    for (const srv of Object.values(this.configs)) {
+      this.runtimes.set(srv.id, {
+        id: srv.id,
+        name: srv.name,
+        type: srv.type,
+        enabled: srv.enabled,
+        status: 'disconnected',
+        oauthConnected: this.oauth?.hasMcpToken(srv.id) ?? false,
+        tools: [],
+        stderr: [],
+      });
+    }
+  }
+
+  public listRuntimes(): McpServerRuntime[] {
+    return Array.from(this.runtimes.values()).map((rt) => ({
+      ...rt,
+      oauthConnected: this.oauth?.hasMcpToken(rt.id) ?? false,
+    }));
+  }
+
+  public listAllTools(): McpToolInfo[] {
+    const tools: McpToolInfo[] = [];
+    for (const rt of this.runtimes.values()) {
+      if (rt.enabled && rt.status === 'connected') {
+        tools.push(...rt.tools);
+      }
+    }
+    return tools;
+  }
+
+  public async syncServers(servers: Record<string, McpServerConfig>): Promise<void> {
+    const incomingIds = new Set(Object.keys(servers));
+    for (const existingId of Array.from(this.runtimes.keys())) {
+      if (!incomingIds.has(existingId)) {
+        this.disconnectServer(existingId);
+        this.runtimes.delete(existingId);
+      }
+    }
+
+    this.configs = { ...servers };
+    for (const srv of Object.values(servers)) {
+      const existing = this.runtimes.get(srv.id);
+      if (!srv.enabled) {
+        this.disconnectServer(srv.id);
+        this.runtimes.set(srv.id, {
+          id: srv.id,
+          name: srv.name,
+          type: srv.type,
+          enabled: false,
+          status: 'disconnected',
+          tools: [],
+          stderr: [],
+        });
+      } else if (!existing) {
+        this.runtimes.set(srv.id, {
+          id: srv.id,
+          name: srv.name,
+          type: srv.type,
+          enabled: true,
+          status: 'disconnected',
+          tools: [],
+          stderr: [],
+        });
+      } else {
+        existing.name = srv.name;
+        existing.type = srv.type;
+        existing.enabled = srv.enabled;
+      }
+    }
+    this.emit('update', this.listRuntimes());
+  }
+
+  public disconnectServer(serverId: string): void {
+    const client = this.stdioClients.get(serverId);
+    if (client) {
+      for (const p of client.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new Error('MCP server disconnected.'));
+      }
+      client.pending.clear();
+      try {
+        client.proc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      this.stdioClients.delete(serverId);
+    }
+
+    const rt = this.runtimes.get(serverId);
+    if (rt) {
+      rt.status = 'disconnected';
+      rt.tools = [];
+      rt.error = undefined;
+      rt.hint = undefined;
+      rt.exitCode = undefined;
+    }
+    this.emit('update', this.listRuntimes());
+  }
+
+  public async connectServer(serverId: string): Promise<McpServerRuntime> {
+    const cfg = this.configs[serverId];
+    if (!cfg) {
+      throw new Error(`MCP server "${serverId}" not found.`);
+    }
+    this.disconnectServer(serverId);
+
+    const runtime: McpServerRuntime = {
+      id: cfg.id,
+      name: cfg.name,
+      type: cfg.type,
+      enabled: true,
+      status: 'disconnected',
+      tools: [],
+      stderr: [],
+      lastCheckedAt: Date.now(),
+    };
+    this.runtimes.set(cfg.id, runtime);
+
+    try {
+      if (cfg.type === 'stdio') {
+        await this.connectStdio(cfg, runtime);
+      } else {
+        await this.connectHttp(cfg, runtime);
+      }
+      runtime.status = 'connected';
+      runtime.error = undefined;
+      runtime.hint = undefined;
+      runtime.authRequired = false;
+      runtime.oauthConnected = this.oauth?.hasMcpToken(cfg.id) ?? false;
+      runtime.lastCheckedAt = Date.now();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to connect to MCP server.';
+      runtime.status = 'error';
+      runtime.error = msg;
+      runtime.authRequired =
+        cfg.type === 'http' &&
+        cfg.oauth !== false &&
+        (msg.includes('returned 401') || msg.includes('returned 403'));
+      runtime.oauthConnected = this.oauth?.hasMcpToken(cfg.id) ?? false;
+      runtime.hint = runtime.authRequired
+        ? 'This remote MCP server requires OAuth sign-in. Click "Sign in" to authenticate.'
+        : diagnoseMcpError(msg, cfg, runtime.stderr || []);
+      runtime.tools = [];
+      runtime.lastCheckedAt = Date.now();
+    }
+
+    this.emit('update', this.listRuntimes());
+    return runtime;
+  }
+
+  private async connectStdio(cfg: McpServerConfig, runtime: McpServerRuntime): Promise<void> {
+    const expandHome = (val: string) => {
+      const withEnv = expandEnvPlaceholders(val);
+      return withEnv === '~'
+        ? os.homedir()
+        : withEnv.startsWith('~/')
+          ? path.join(os.homedir(), withEnv.slice(2))
+          : withEnv;
+    };
+    const command = expandHome((cfg.command || '').trim());
+    if (!command) {
+      throw new Error('stdio MCP server requires a command (e.g. npx, node, python3, or a local script path).');
+    }
+    if (/[\n\r;&|<>`$]/.test(command)) {
+      throw new Error('Invalid characters in MCP command binary.');
+    }
+
+    const args = Array.isArray(cfg.args) ? cfg.args.map((a) => expandHome(String(a))) : [];
+    const expandedEnv = expandRecordEnv(cfg.env);
+    const proc = spawn(command, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, ...expandedEnv },
+    });
+
+    const client: ActiveStdioClient = {
+      proc,
+      nextId: 1,
+      buffer: '',
+      pending: new Map(),
+    };
+    this.stdioClients.set(cfg.id, client);
+
+    const pushStderr = (chunk: Buffer) => {
+      const lines = chunk
+        .toString('utf8')
+        .split(/\r?\n/)
+        .map((l) => l.trimEnd())
+        .filter(Boolean);
+      if (lines.length === 0) return;
+      runtime.stderr = [...(runtime.stderr || []), ...lines].slice(-30);
+    };
+
+    proc.stderr.on('data', pushStderr);
+
+    proc.on('error', (spawnErr: NodeJS.ErrnoException) => {
+      const errMsg = spawnErr.code
+        ? `spawn ${command} ${spawnErr.code}: ${spawnErr.message}`
+        : spawnErr.message;
+      for (const p of client.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new Error(errMsg));
+      }
+      client.pending.clear();
+      this.stdioClients.delete(cfg.id);
+      const rt = this.runtimes.get(cfg.id);
+      if (rt) {
+        rt.status = 'error';
+        rt.error = errMsg;
+        rt.hint = diagnoseMcpError(errMsg, cfg, rt.stderr || []);
+        rt.lastCheckedAt = Date.now();
+        this.emit('update', this.listRuntimes());
+      }
+    });
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      client.buffer += chunk.toString('utf8');
+      const lines = client.buffer.split('\n');
+      client.buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const msg = JSON.parse(trimmed) as {
+            id?: number;
+            result?: unknown;
+            error?: { message?: string };
+          };
+          if (typeof msg.id === 'number' && client.pending.has(msg.id)) {
+            const p = client.pending.get(msg.id)!;
+            clearTimeout(p.timer);
+            client.pending.delete(msg.id);
+            if (msg.error) {
+              p.reject(new Error(msg.error.message || 'MCP JSON-RPC error'));
+            } else {
+              p.resolve(msg.result);
+            }
+          }
+        } catch {
+          // ignore non-JSON stdout banner lines
+        }
+      }
+    });
+
+    proc.on('exit', (code) => {
+      const exitMsg =
+        code !== null && code !== 0
+          ? `MCP stdio process exited unexpectedly (exit code ${code}).`
+          : 'MCP stdio process exited unexpectedly.';
+      for (const p of client.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new Error(exitMsg));
+      }
+      client.pending.clear();
+      this.stdioClients.delete(cfg.id);
+      const rt = this.runtimes.get(cfg.id);
+      if (rt) {
+        rt.exitCode = code;
+        if (rt.status === 'connected') {
+          rt.status = code && code !== 0 ? 'error' : 'disconnected';
+          if (code && code !== 0) {
+            rt.error = exitMsg;
+            rt.hint = diagnoseMcpError(exitMsg, cfg, rt.stderr || []);
+          }
+          rt.tools = [];
+          rt.lastCheckedAt = Date.now();
+          this.emit('update', this.listRuntimes());
+        }
+      }
+    });
+
+    await this.sendStdioRpc(
+      cfg.id,
+      'initialize',
+      {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'llamad-studio', version: '1.0.0' },
+      },
+      resolveMcpTimeout(cfg, 'startup')
+    );
+
+    // Send initialized notification
+    proc.stdin.write(
+      `${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`
+    );
+
+    const listRes = (await this.sendStdioRpc(
+      cfg.id,
+      'tools/list',
+      {},
+      resolveMcpTimeout(cfg, 'catalog')
+    )) as {
+      tools?: Array<{
+        name: string;
+        description?: string;
+        inputSchema?: Record<string, unknown>;
+      }>;
+    };
+
+    runtime.tools = (listRes?.tools || []).map((t) => ({
+      serverId: cfg.id,
+      serverName: cfg.name,
+      name: t.name,
+      namespacedName: `mcp_${sanitizeToolIdentifier(cfg.id)}__${sanitizeToolIdentifier(t.name)}`,
+      description: t.description || `MCP tool ${t.name} from ${cfg.name}`,
+      inputSchema: t.inputSchema || { type: 'object', properties: {} },
+    }));
+  }
+
+  private sendStdioRpc(
+    serverId: string,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = 15000
+  ): Promise<unknown> {
+    const client = this.stdioClients.get(serverId);
+    if (!client) {
+      return Promise.reject(new Error(`MCP server "${serverId}" is not connected.`));
+    }
+    const id = client.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        client.pending.delete(id);
+        reject(new Error(`MCP RPC "${method}" timed out after ${Math.round(timeoutMs / 1000)}s.`));
+      }, timeoutMs);
+      client.pending.set(id, { resolve, reject, timer });
+      const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+      try {
+        client.proc.stdin.write(`${payload}\n`);
+      } catch (err) {
+        clearTimeout(timer);
+        client.pending.delete(id);
+        reject(err instanceof Error ? err : new Error('Failed to write to MCP process stdin.'));
+      }
+    });
+  }
+
+  private async buildHttpHeaders(cfg: McpServerConfig): Promise<Record<string, string>> {
+    const resolvedHeaders = expandRecordEnv(cfg.headers);
+    const hasAuthHeader = Object.keys(resolvedHeaders).some(
+      (k) => k.toLowerCase() === 'authorization' && resolvedHeaders[k]?.trim()
+    );
+    if (!hasAuthHeader && cfg.oauth !== false && this.oauth) {
+      const token = await this.oauth.getValidMcpAccessToken(cfg.id);
+      if (token) {
+        resolvedHeaders['Authorization'] = `Bearer ${token}`;
+      }
+    }
+    return resolvedHeaders;
+  }
+
+  private async connectHttp(cfg: McpServerConfig, runtime: McpServerRuntime): Promise<void> {
+    if (!cfg.url) throw new Error('HTTP MCP server requires a url.');
+    const targetUrl = validateHttpMcpUrl(expandEnvPlaceholders(cfg.url));
+    const resolvedHeaders = await this.buildHttpHeaders(cfg);
+
+    await this.sendHttpRpc(
+      targetUrl.toString(),
+      resolvedHeaders,
+      'initialize',
+      {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'llamad-studio', version: '1.0.0' },
+      },
+      resolveMcpTimeout(cfg, 'startup')
+    );
+
+    const listRes = (await this.sendHttpRpc(
+      targetUrl.toString(),
+      resolvedHeaders,
+      'tools/list',
+      {},
+      resolveMcpTimeout(cfg, 'catalog')
+    )) as {
+      tools?: Array<{
+        name: string;
+        description?: string;
+        inputSchema?: Record<string, unknown>;
+      }>;
+    };
+
+    runtime.tools = (listRes?.tools || []).map((t) => ({
+      serverId: cfg.id,
+      serverName: cfg.name,
+      name: t.name,
+      namespacedName: `mcp_${sanitizeToolIdentifier(cfg.id)}__${sanitizeToolIdentifier(t.name)}`,
+      description: t.description || `MCP tool ${t.name} from ${cfg.name}`,
+      inputSchema: t.inputSchema || { type: 'object', properties: {} },
+    }));
+  }
+
+  private async sendHttpRpc(
+    url: string,
+    headers: Record<string, string>,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = 15000
+  ): Promise<unknown> {
+    const id = this.httpNextId++;
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          ...headers,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      const cause = (err as { cause?: { code?: string; message?: string } })?.cause;
+      if (cause?.code) {
+        throw new Error(`${cause.code}: ${cause.message || (err as Error).message}`);
+      }
+      throw err instanceof Error ? err : new Error('HTTP request to MCP server failed.');
+    }
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      const detail = errBody.trim() ? ` — ${errBody.trim().slice(0, 200)}` : '';
+      throw new Error(`MCP HTTP server returned ${res.status}${detail}`);
+    }
+
+    const text = await res.text();
+    // Support both direct JSON response and SSE `data: {...}` envelope
+    const jsonLine = text.trim().startsWith('data:')
+      ? text
+          .split('\n')
+          .map((l) => l.trim())
+          .find((l) => l.startsWith('data:'))
+          ?.slice(5)
+          .trim() || '{}'
+      : text;
+
+    const parsed = JSON.parse(jsonLine) as { result?: unknown; error?: { message?: string } };
+    if (parsed.error) {
+      throw new Error(parsed.error.message || 'MCP HTTP JSON-RPC error');
+    }
+    return parsed.result;
+  }
+
+  public async callTool(namespacedName: string, args: Record<string, unknown>): Promise<string> {
+    const allTools = this.listAllTools();
+    const match = allTools.find((t) => t.namespacedName === namespacedName);
+    if (!match) {
+      throw new Error(`MCP tool "${namespacedName}" is not currently connected.`);
+    }
+    const cfg = this.configs[match.serverId];
+    if (!cfg) {
+      throw new Error(`MCP server "${match.serverId}" configuration not found.`);
+    }
+
+    const execTimeout = resolveMcpTimeout(cfg, 'execution');
+    const result =
+      cfg.type === 'stdio'
+        ? await this.sendStdioRpc(
+            cfg.id,
+            'tools/call',
+            { name: match.name, arguments: args },
+            execTimeout
+          )
+        : await this.sendHttpRpc(
+            validateHttpMcpUrl(expandEnvPlaceholders(cfg.url || '')).toString(),
+            await this.buildHttpHeaders(cfg),
+            'tools/call',
+            { name: match.name, arguments: args },
+            execTimeout
+          );
+
+    if (typeof result === 'string') return result;
+    const obj = result as { content?: Array<{ type?: string; text?: string }> } | undefined;
+    if (obj && Array.isArray(obj.content)) {
+      return obj.content
+        .map((c) => (typeof c.text === 'string' ? c.text : JSON.stringify(c)))
+        .join('\n');
+    }
+    return JSON.stringify(result, null, 2);
+  }
+
+  public shutdownAll(): void {
+    for (const id of Array.from(this.stdioClients.keys())) {
+      this.disconnectServer(id);
+    }
+  }
+}

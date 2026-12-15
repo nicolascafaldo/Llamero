@@ -1,0 +1,603 @@
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  DaemonConfig,
+  DaemonLogEntry,
+  HostEnvironmentInfo,
+  LogLevel,
+  ModelEntry,
+  ProcessState,
+  RuntimeStatus,
+} from '../shared/types.ts';
+import { buildLlamaServerCommand, formatShellPreview, resolveLocalModelPath } from './configStore.ts';
+
+const MAX_LOG_ENTRIES = 400;
+const MOCK_CHILD_SCRIPT = path.resolve(process.cwd(), 'server', 'mockLlamaChild.mjs');
+
+function findBinary(binName: string): string | null {
+  const cleaned = binName.trim();
+  if (!cleaned) return null;
+
+  // Direct absolute/relative path check
+  if (cleaned.includes('/') || cleaned.includes('\\')) {
+    const resolved = path.resolve(cleaned);
+    if (fs.existsSync(resolved)) {
+      return resolved;
+    }
+  }
+
+  try {
+    const cmd = process.platform === 'win32' ? 'where' : 'which';
+    const result = spawnSync(cmd, [cleaned], {
+      encoding: 'utf8',
+      timeout: 2000,
+      shell: false,
+    });
+    if (result.status === 0 && result.stdout) {
+      const firstLine = result.stdout.trim().split(/\r?\n/)[0]?.trim();
+      if (firstLine) return firstLine;
+    }
+  } catch {
+    // ignore
+  }
+
+  // Fallback for desktop menu launches where ~/.local/bin may not be in PATH
+  const localCandidate = path.join(os.homedir(), '.local', 'bin', path.basename(cleaned));
+  if (fs.existsSync(localCandidate)) {
+    return localCandidate;
+  }
+
+  return null;
+}
+
+export function detectHostEnvironment(llamaBin: string): HostEnvironmentInfo {
+  const llamaServerPath = findBinary(llamaBin);
+  const hfCliPath = findBinary('huggingface-cli') || findBinary('hf');
+  const numactlPath = findBinary('numactl');
+  const tasksetPath = findBinary('taskset');
+
+  return {
+    llamaServerFound: Boolean(llamaServerPath),
+    llamaServerPath,
+    hfCliFound: Boolean(hfCliPath),
+    hfCliPath,
+    numactlFound: Boolean(numactlPath),
+    tasksetFound: Boolean(tasksetPath),
+    totalMemGb: Number((os.totalmem() / (1024 ** 3)).toFixed(1)),
+    freeMemGb: Number((os.freemem() / (1024 ** 3)).toFixed(1)),
+    cpuCount: os.cpus().length,
+    platform: os.platform(),
+    arch: os.arch(),
+    hfTokenConfigured: Boolean(process.env.HF_TOKEN?.trim()),
+  };
+}
+
+export class LlamaLifecycleManager extends EventEmitter {
+  private config: DaemonConfig;
+  private hostInfo: HostEnvironmentInfo;
+  private child: ChildProcess | null = null;
+  private state: ProcessState = 'idle';
+  private activeAlias: string | null = null;
+  private targetAlias: string | null = null;
+  private startedAt: number | null = null;
+  private readyAt: number | null = null;
+  private lastRequestCompletedAt: number | null = null;
+  private inFlightRequests = 0;
+  private totalSwaps = 0;
+  private totalRequests = 0;
+  private lastSwapDurationMs: number | null = null;
+  private lastCommand: string[] | null = null;
+  private lastError: string | null = null;
+  private logs: DaemonLogEntry[] = [];
+  private logSeq = 0;
+  private transitionPromise: Promise<void> | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
+
+  constructor(initialConfig: DaemonConfig) {
+    super();
+    this.config = initialConfig;
+    this.hostInfo = detectHostEnvironment(initialConfig.llamaServerBin);
+
+    this.addLog(
+      'lifecycle',
+      'daemon',
+      `Initialized Llamad registry (${Object.keys(initialConfig.models).length} models). ` +
+        `Host llama-server: ${this.hostInfo.llamaServerFound ? this.hostInfo.llamaServerPath : 'not on PATH (using local subprocess harness)'}.`
+    );
+
+    this.idleTimer = setInterval(() => this.checkIdleTimeout(), 1000);
+    this.idleTimer.unref();
+  }
+
+  public getConfig(): DaemonConfig {
+    return this.config;
+  }
+
+  public updateConfig(next: DaemonConfig): void {
+    const binChanged = next.llamaServerBin !== this.config.llamaServerBin;
+    this.config = next;
+    if (binChanged) {
+      this.hostInfo = detectHostEnvironment(next.llamaServerBin);
+    }
+    this.emitStatus();
+    this.emit('config', next);
+  }
+
+  public getEffectiveMode(): 'live' | 'harness' {
+    if (this.config.executionMode === 'live') return 'live';
+    if (this.config.executionMode === 'harness') return 'harness';
+    return this.hostInfo.llamaServerFound ? 'live' : 'harness';
+  }
+
+  public getLogs(): DaemonLogEntry[] {
+    return this.logs;
+  }
+
+  public clearLogs(): void {
+    this.logs = [];
+    this.emit('logs-cleared');
+  }
+
+  public addLog(level: LogLevel, source: string, message: string): void {
+    const entry: DaemonLogEntry = {
+      id: `${Date.now()}-${++this.logSeq}`,
+      timestamp: Date.now(),
+      level,
+      source,
+      message,
+    };
+    this.logs.push(entry);
+    if (this.logs.length > MAX_LOG_ENTRIES) {
+      this.logs.splice(0, this.logs.length - MAX_LOG_ENTRIES);
+    }
+    this.emit('log', entry);
+  }
+
+  private getActiveKeepAliveSec(): number | null {
+    if (!this.activeAlias) return null;
+    const model = this.config.models[this.activeAlias];
+    if (!model) return this.config.defaultKeepAliveSec;
+    return model.keepAliveSec;
+  }
+
+  public getStatus(): RuntimeStatus {
+    const keepAliveSec = this.getActiveKeepAliveSec();
+    let idleRemainingSec: number | null = null;
+
+    if (
+      this.state === 'running' &&
+      keepAliveSec !== null &&
+      keepAliveSec >= 0 &&
+      this.inFlightRequests === 0 &&
+      this.lastRequestCompletedAt !== null
+    ) {
+      const elapsedSec = (Date.now() - this.lastRequestCompletedAt) / 1000;
+      idleRemainingSec = Math.max(0, Math.ceil(keepAliveSec - elapsedSec));
+    }
+
+    return {
+      state: this.state,
+      activeAlias: this.activeAlias,
+      targetAlias: this.targetAlias,
+      pid: this.child?.pid ?? null,
+      upstreamPort: this.config.upstreamPort,
+      startedAt: this.startedAt,
+      readyAt: this.readyAt,
+      lastRequestCompletedAt: this.lastRequestCompletedAt,
+      inFlightRequests: this.inFlightRequests,
+      keepAliveSec,
+      idleRemainingSec,
+      totalSwaps: this.totalSwaps,
+      totalRequests: this.totalRequests,
+      lastSwapDurationMs: this.lastSwapDurationMs,
+      effectiveMode: this.getEffectiveMode(),
+      lastCommand: this.lastCommand,
+      lastError: this.lastError,
+      hostInfo: this.hostInfo,
+    };
+  }
+
+  private emitStatus(): void {
+    this.emit('status', this.getStatus());
+  }
+
+  public beginRequest(): void {
+    this.inFlightRequests += 1;
+    this.totalRequests += 1;
+    this.emitStatus();
+  }
+
+  public endRequest(): void {
+    this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
+    this.lastRequestCompletedAt = Date.now();
+    this.emitStatus();
+  }
+
+  private checkIdleTimeout(): void {
+    if (this.state !== 'running' || !this.activeAlias || this.transitionPromise) {
+      return;
+    }
+    if (this.inFlightRequests > 0) {
+      return;
+    }
+
+    const keepAliveSec = this.getActiveKeepAliveSec();
+    if (keepAliveSec === null || keepAliveSec < 0) {
+      return;
+    }
+
+    const anchor = this.lastRequestCompletedAt ?? this.readyAt ?? this.startedAt;
+    if (!anchor) return;
+
+    const idleMs = Date.now() - anchor;
+    if (idleMs >= keepAliveSec * 1000) {
+      this.addLog(
+        'lifecycle',
+        'watchdog',
+        `Idle timeout (${keepAliveSec}s) reached for "${this.activeAlias}" — sending SIGTERM to free VRAM/RAM.`
+      );
+      void this.unloadActive('idle_timeout');
+    } else {
+      // Emit periodic countdown ticks while running
+      this.emitStatus();
+    }
+  }
+
+  /**
+   * Ensures the requested model alias is spawned and passing /health.
+   * Tears down any different running model first with SIGTERM.
+   */
+  public async ensureModelReady(
+    alias: string,
+    reason = 'on_demand_proxy'
+  ): Promise<{ upstreamBaseUrl: string; swapped: boolean }> {
+    const model = this.config.models[alias];
+    if (!model) {
+      throw new Error(`Model alias "${alias}" is not registered in models.yaml.`);
+    }
+
+    // Wait for any in-progress transition first
+    if (this.transitionPromise) {
+      await this.transitionPromise;
+    }
+
+    if (this.state === 'running' && this.activeAlias === alias && this.child && !this.child.killed) {
+      this.lastRequestCompletedAt = Date.now();
+      return {
+        upstreamBaseUrl: `http://127.0.0.1:${this.config.upstreamPort}`,
+        swapped: false,
+      };
+    }
+
+    const previousAlias = this.activeAlias;
+    const swapStart = Date.now();
+    const runTransition = async () => {
+      if (this.child) {
+        await this.stopChildProcess('model_swap');
+      }
+      await this.spawnAndAwaitHealth(model);
+      this.totalSwaps += 1;
+      this.lastSwapDurationMs = Date.now() - swapStart;
+      this.lastRequestCompletedAt = Date.now();
+      this.emit('swap-event', {
+        fromAlias: previousAlias,
+        toAlias: model.alias,
+        reason,
+        durationMs: this.lastSwapDurationMs,
+      });
+      this.emitStatus();
+    };
+
+    this.transitionPromise = runTransition();
+    try {
+      await this.transitionPromise;
+    } finally {
+      this.transitionPromise = null;
+    }
+
+    return {
+      upstreamBaseUrl: `http://127.0.0.1:${this.config.upstreamPort}`,
+      swapped: true,
+    };
+  }
+
+  public async unloadActive(reason = 'manual'): Promise<void> {
+    if (this.transitionPromise) {
+      await this.transitionPromise;
+    }
+    if (!this.child) {
+      this.state = 'idle';
+      this.activeAlias = null;
+      this.targetAlias = null;
+      this.emitStatus();
+      return;
+    }
+
+    const previousAlias = this.activeAlias;
+    const stopStart = Date.now();
+    this.transitionPromise = this.stopChildProcess(reason);
+    try {
+      await this.transitionPromise;
+      this.emit('swap-event', {
+        fromAlias: previousAlias,
+        toAlias: null,
+        reason,
+        durationMs: Date.now() - stopStart,
+      });
+    } finally {
+      this.transitionPromise = null;
+    }
+  }
+
+  private async stopChildProcess(reason: string): Promise<void> {
+    const proc = this.child;
+    if (!proc) return;
+
+    const stoppingAlias = this.activeAlias || this.targetAlias || 'unknown';
+    this.state = 'stopping';
+    this.emitStatus();
+
+    this.addLog(
+      'lifecycle',
+      'lifecycle',
+      `Sending SIGTERM to "${stoppingAlias}" (pid=${proc.pid ?? 'n/a'}, reason=${reason}).`
+    );
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
+        resolve();
+      };
+
+      proc.once('exit', (code, signal) => {
+        this.addLog(
+          'lifecycle',
+          'lifecycle',
+          `Process "${stoppingAlias}" exited (code=${code ?? 'null'}, signal=${signal ?? 'null'}). VRAM/RAM released.`
+        );
+        finish();
+      });
+
+      const killTimer = setTimeout(() => {
+        if (!settled && proc.pid) {
+          this.addLog(
+            'warn',
+            'lifecycle',
+            `Graceful stop exceeded ${this.config.gracefulStopTimeoutMs}ms for "${stoppingAlias}" — escalating to SIGKILL.`
+          );
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // already dead
+          }
+        }
+      }, this.config.gracefulStopTimeoutMs);
+
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        finish();
+      }
+    });
+
+    this.child = null;
+    this.activeAlias = null;
+    this.targetAlias = null;
+    this.startedAt = null;
+    this.readyAt = null;
+    this.lastRequestCompletedAt = null;
+    this.state = 'idle';
+    this.emitStatus();
+  }
+
+  private async spawnAndAwaitHealth(model: ModelEntry): Promise<void> {
+    const mode = this.getEffectiveMode();
+    const effectiveConfig: DaemonConfig =
+      mode === 'live' && this.hostInfo.llamaServerPath && !this.config.llamaServerBin.includes('/')
+        ? { ...this.config, llamaServerBin: this.hostInfo.llamaServerPath }
+        : this.config;
+    const built = buildLlamaServerCommand(effectiveConfig, model, this.config.upstreamPort);
+
+    this.state = 'starting';
+    this.targetAlias = model.alias;
+    this.activeAlias = null;
+    this.startedAt = Date.now();
+    this.readyAt = null;
+    this.lastError = null;
+    this.lastCommand = built.fullArgv;
+    this.emitStatus();
+
+    // Pre-validate local GGUF paths in live mode so missing files give an immediate, actionable error
+    if (mode === 'live') {
+      if (model.source === 'local' && model.ggufPath) {
+        const resolvedModel = resolveLocalModelPath(model.ggufPath, this.config.modelsDir);
+        const absCheck = path.isAbsolute(resolvedModel) ? resolvedModel : path.resolve(process.cwd(), resolvedModel);
+        if (!fs.existsSync(absCheck)) {
+          this.state = 'error';
+          this.lastError = `Local GGUF file not found: ${absCheck}. Place the .gguf file in ${this.config.modelsDir}, use an absolute/~/ path, scan local GGUFs, or pull a model from Hugging Face.`;
+          this.addLog('error', 'spawn', this.lastError);
+          this.emitStatus();
+          throw new Error(this.lastError);
+        }
+      }
+      if (model.llamaArgs.draftModelPath) {
+        const resolvedDraft = resolveLocalModelPath(model.llamaArgs.draftModelPath, this.config.modelsDir);
+        const absDraft = path.isAbsolute(resolvedDraft) ? resolvedDraft : path.resolve(process.cwd(), resolvedDraft);
+        if (!fs.existsSync(absDraft)) {
+          this.state = 'error';
+          this.lastError = `Speculative draft GGUF file not found: ${absDraft}. Clear the draft model path in Model Config or download the draft GGUF.`;
+          this.addLog('error', 'spawn', this.lastError);
+          this.emitStatus();
+          throw new Error(this.lastError);
+        }
+      }
+    }
+
+    const commandPreview = formatShellPreview(built.fullArgv);
+    this.addLog(
+      'lifecycle',
+      'spawn',
+      `Spawning "${model.alias}" (${mode === 'live' ? 'live binary' : 'local subprocess harness'}): ${commandPreview}`
+    );
+
+    let child: ChildProcess;
+    if (mode === 'live') {
+      child = spawn(built.bin, built.args, {
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+        },
+      });
+    } else {
+      // Spawn the real local HTTP harness process with the exact llama-server flags
+      const llamaOnlyArgs = built.fullArgv.slice(
+        built.fullArgv.findIndex((tok) => tok.endsWith('llama-server') || tok.endsWith('llama-server.exe')) + 1
+      );
+      child = spawn(process.execPath, [MOCK_CHILD_SCRIPT, ...llamaOnlyArgs], {
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    }
+
+    this.child = child;
+    this.emitStatus();
+
+    const startupStderr: string[] = [];
+    const startupStdout: string[] = [];
+    const childStatus: { spawnError: Error | null; exitedEarly: boolean; closed: boolean; exitInfo: string } = {
+      spawnError: null,
+      exitedEarly: false,
+      closed: false,
+      exitInfo: '',
+    };
+
+    child.on('error', (err) => {
+      childStatus.spawnError = err;
+      this.addLog('error', 'spawn', `Failed to spawn process for "${model.alias}": ${err.message}`);
+    });
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const lines = chunk.toString('utf8').split(/\r?\n/).filter((l) => l.trim().length > 0);
+      for (const line of lines) {
+        if (startupStdout.length < 40) startupStdout.push(line);
+        else {
+          startupStdout.shift();
+          startupStdout.push(line);
+        }
+        this.addLog('stdout', model.alias, line);
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const lines = chunk.toString('utf8').split(/\r?\n/).filter((l) => l.trim().length > 0);
+      for (const line of lines) {
+        if (startupStderr.length < 40) startupStderr.push(line);
+        else {
+          startupStderr.shift();
+          startupStderr.push(line);
+        }
+        this.addLog('stderr', model.alias, line);
+      }
+    });
+
+    child.on('exit', (code, signal) => {
+      if (this.child === child) {
+        childStatus.exitedEarly = true;
+        childStatus.exitInfo = `code=${code ?? 'null'}, signal=${signal ?? 'null'}`;
+        if (this.state === 'running') {
+          this.addLog('warn', 'lifecycle', `Active model "${model.alias}" exited unexpectedly (${childStatus.exitInfo}).`);
+          this.child = null;
+          this.activeAlias = null;
+          this.state = 'idle';
+          this.emitStatus();
+        }
+      }
+    });
+
+    child.on('close', () => {
+      childStatus.closed = true;
+    });
+
+    // Poll /health until HTTP 200 {"status":"ok"}
+    const healthUrl = `http://127.0.0.1:${this.config.upstreamPort}/health`;
+    const deadline = Date.now() + this.config.healthCheckTimeoutMs;
+    let pollAttempts = 0;
+
+    while (Date.now() < deadline) {
+      if (childStatus.spawnError) {
+        this.child = null;
+        this.state = 'error';
+        this.lastError = `Process spawn error: ${childStatus.spawnError.message}`;
+        this.emitStatus();
+        throw childStatus.spawnError;
+      }
+      if (childStatus.exitedEarly) {
+        // Allow stderr/stdout pipes a brief moment to flush final diagnostic lines
+        if (!childStatus.closed) {
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        const diagLines = startupStderr.length > 0 ? startupStderr : startupStdout;
+        const errorLine =
+          [...diagLines]
+            .reverse()
+            .find((l) => /error|invalid|failed|cannot|no such file|out of memory|oom|unknown|unrecognized/i.test(l)) ||
+          diagLines.slice(-3).join(' | ');
+        this.child = null;
+        this.state = 'error';
+        this.lastError = errorLine
+          ? `Process exited before /health became ready (${childStatus.exitInfo}): ${errorLine}`
+          : `Process exited before /health became ready (${childStatus.exitInfo}). Check Settings -> Logs for full llama-server output.`;
+        this.emitStatus();
+        throw new Error(this.lastError);
+      }
+
+      pollAttempts += 1;
+      try {
+        const res = await fetch(healthUrl, { signal: AbortSignal.timeout(1500) });
+        if (res.ok) {
+          this.state = 'running';
+          this.activeAlias = model.alias;
+          this.targetAlias = null;
+          this.readyAt = Date.now();
+          this.lastRequestCompletedAt = Date.now();
+          this.addLog(
+            'lifecycle',
+            'health',
+            `GET /health -> 200 OK after ${pollAttempts} poll(s) (${this.readyAt - (this.startedAt ?? this.readyAt)}ms). Model "${model.alias}" ready.`
+          );
+          this.emitStatus();
+          return;
+        }
+        if (pollAttempts === 1 || pollAttempts % 4 === 0) {
+          this.addLog('lifecycle', 'health', `GET /health -> HTTP ${res.status} (loading weights, poll #${pollAttempts})`);
+        }
+      } catch {
+        // Socket still binding
+      }
+
+      await new Promise((r) => setTimeout(r, this.config.healthPollIntervalMs));
+    }
+
+    // Timeout reached
+    await this.stopChildProcess('health_timeout');
+    this.state = 'error';
+    this.lastError = `Timed out waiting for /health on port ${this.config.upstreamPort} after ${this.config.healthCheckTimeoutMs}ms.`;
+    this.emitStatus();
+    throw new Error(this.lastError);
+  }
+
+  public async shutdown(): Promise<void> {
+    if (this.idleTimer) {
+      clearInterval(this.idleTimer);
+      this.idleTimer = null;
+    }
+    await this.unloadActive('daemon_shutdown');
+  }
+}

@@ -1,0 +1,314 @@
+export type AgentMode = 'plan' | 'build';
+export type PlanReviewPolicy = 'request_review' | 'agent_decides' | 'always_proceed';
+export type TerminalPolicy = 'off' | 'auto' | 'turbo';
+export type PermissionAction = 'read' | 'edit' | 'shell' | 'mcp';
+export type PermissionEffect = 'allow' | 'ask' | 'deny';
+
+export interface PermissionRule {
+  id: string;
+  action: PermissionAction;
+  resource: string;
+  effect: PermissionEffect;
+}
+
+export interface McpServerTimeout {
+  startup?: number;
+  catalog?: number;
+  execution?: number;
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  type: 'stdio' | 'http';
+  enabled: boolean;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  timeout?: number | McpServerTimeout;
+  oauth?:
+    | boolean
+    | {
+        clientId?: string;
+        clientSecret?: string;
+        scope?: string;
+        authorizationUrl?: string;
+        tokenUrl?: string;
+      };
+}
+
+export interface McpToolInfo {
+  serverId: string;
+  serverName: string;
+  name: string;
+  namespacedName: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpServerRuntime {
+  id: string;
+  name: string;
+  type: 'stdio' | 'http';
+  enabled: boolean;
+  status: 'disconnected' | 'connected' | 'error';
+  error?: string;
+  hint?: string;
+  authRequired?: boolean;
+  oauthConnected?: boolean;
+  stderr?: string[];
+  exitCode?: number | null;
+  lastCheckedAt?: number;
+  tools: McpToolInfo[];
+}
+
+export interface BuiltinToolCatalogItem {
+  name: string;
+  category: 'Workspace Read & Search' | 'File Editing & Shell' | 'Planning & Artifacts';
+  description: string;
+  modes: ('plan' | 'build')[];
+  permissionAction: PermissionAction | 'none';
+}
+
+export const BUILTIN_TOOL_CATALOG: BuiltinToolCatalogItem[] = [
+  {
+    name: 'list_files',
+    category: 'Workspace Read & Search',
+    description: 'List files and directory structure in the active workspace.',
+    modes: ['plan', 'build'],
+    permissionAction: 'read',
+  },
+  {
+    name: 'read_file',
+    category: 'Workspace Read & Search',
+    description: 'Read contents of any non-restricted file inside the workspace.',
+    modes: ['plan', 'build'],
+    permissionAction: 'read',
+  },
+  {
+    name: 'search_files',
+    category: 'Workspace Read & Search',
+    description: 'Search text substrings across workspace source files.',
+    modes: ['plan', 'build'],
+    permissionAction: 'read',
+  },
+  {
+    name: 'write_file',
+    category: 'File Editing & Shell',
+    description: 'Create or overwrite a file in the active workspace with diff preview.',
+    modes: ['build'],
+    permissionAction: 'edit',
+  },
+  {
+    name: 'patch_file',
+    category: 'File Editing & Shell',
+    description: 'Apply an exact snippet replacement inside an existing file.',
+    modes: ['build'],
+    permissionAction: 'edit',
+  },
+  {
+    name: 'run_command',
+    category: 'File Editing & Shell',
+    description: 'Execute a shell command in the workspace subject to terminal & permission policies.',
+    modes: ['build'],
+    permissionAction: 'shell',
+  },
+  {
+    name: 'update_task_list',
+    category: 'Planning & Artifacts',
+    description: 'Maintain the structured task checklist in the right-hand Tasks tab.',
+    modes: ['plan', 'build'],
+    permissionAction: 'none',
+  },
+  {
+    name: 'save_implementation_plan',
+    category: 'Planning & Artifacts',
+    description: 'Publish or update the Implementation Plan artifact for review.',
+    modes: ['plan', 'build'],
+    permissionAction: 'none',
+  },
+  {
+    name: 'save_walkthrough',
+    category: 'Planning & Artifacts',
+    description: 'Publish or update the Summary walkthrough after completing work.',
+    modes: ['plan', 'build'],
+    permissionAction: 'none',
+  },
+];
+
+export interface ExtensionsPaths {
+  configFile: string;
+  rootDir: string;
+  mcpsDir: string;
+  toolsDir: string;
+  pluginsDir: string;
+}
+
+export interface CustomToolDefinition {
+  id: string;
+  name: string;
+  description: string;
+  filePath: string;
+  absPath: string;
+  runtime: 'bash' | 'python3' | 'node' | 'binary' | 'manifest';
+  command: string;
+  args: string[];
+  source: 'file' | 'manifest';
+}
+
+export interface AgentProfile {
+  id: string;
+  name: string;
+  description: string;
+  mode: AgentMode;
+  modelAlias: string | null;
+  systemPrompt: string;
+  builtIn?: boolean;
+  allowedActions: PermissionAction[];
+}
+
+export interface CustomSlashCommand {
+  id: string;
+  name: string;
+  description: string;
+  promptTemplate: string;
+}
+
+export interface HarnessConfig {
+  activeWorkspace: string;
+  recentWorkspaces: string[];
+  planReviewPolicy: PlanReviewPolicy;
+  terminalPolicy: TerminalPolicy;
+  permissions: PermissionRule[];
+  mcpServers: Record<string, McpServerConfig>;
+  agents: AgentProfile[];
+  slashCommands: CustomSlashCommand[];
+  disabledTools: string[];
+  /** Unified single-source-of-truth directory paths (extensions/{mcps,tools,plugins}) */
+  extensionsPaths?: ExtensionsPaths;
+  /** Custom executable tools discovered inside extensions/tools/ */
+  customTools?: CustomToolDefinition[];
+}
+
+export interface WorkspaceEntry {
+  name: string;
+  relativePath: string;
+  type: 'file' | 'dir';
+  sizeBytes?: number;
+  children?: WorkspaceEntry[];
+}
+
+export interface GitChangeFile {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  diff: string;
+}
+
+export type ArtifactType = 'task' | 'plan' | 'walkthrough';
+
+export interface TaskChecklistItem {
+  id: string;
+  label: string;
+  status: 'pending' | 'in_progress' | 'done';
+}
+
+export interface ReviewComment {
+  id: string;
+  artifactType: ArtifactType | 'diff';
+  sectionRef: string;
+  selectedText?: string;
+  body: string;
+  resolved: boolean;
+  createdAt: number;
+}
+
+export interface SessionArtifacts {
+  taskItems: TaskChecklistItem[];
+  planMarkdown: string;
+  planUpdatedAt: number | null;
+  walkthroughMarkdown: string;
+  walkthroughUpdatedAt: number | null;
+  comments: ReviewComment[];
+}
+
+export interface ToolCallRecord {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  status: 'pending_approval' | 'running' | 'completed' | 'denied' | 'error';
+  output?: string;
+  diffPreview?: string;
+  durationMs?: number;
+  approvalId?: string;
+  approvalReason?: string;
+  matchedRule?: string;
+}
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  source: 'exact' | 'estimated';
+}
+
+export interface SessionTokenUsage {
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  contextTokens: number;
+  lastTurnInputTokens: number;
+  lastTurnOutputTokens: number;
+  exact: boolean;
+}
+
+export interface AgentMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  attachments?: string[];
+  toolCalls?: ToolCallRecord[];
+  usage?: TokenUsage;
+  timestamp: number;
+  compacted?: boolean;
+}
+
+export type SessionStatus =
+  | 'idle'
+  | 'queued'
+  | 'running'
+  | 'awaiting_approval'
+  | 'awaiting_plan_review'
+  | 'error';
+
+export interface AgentSession {
+  id: string;
+  title: string;
+  workspacePath: string;
+  agentId: string;
+  mode: AgentMode;
+  modelAlias: string;
+  status: SessionStatus;
+  messages: AgentMessage[];
+  artifacts: SessionArtifacts;
+  tokenEstimate: number;
+  usage: SessionTokenUsage;
+  touchedFiles: string[];
+  error?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PendingApproval {
+  id: string;
+  sessionId: string;
+  toolCallId: string;
+  toolName: string;
+  action: PermissionAction;
+  resource: string;
+  args: Record<string, unknown>;
+  reason: string;
+  matchedRule: string;
+}

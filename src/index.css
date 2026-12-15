@@ -1,0 +1,340 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@import "@fontsource/bricolage-grotesque/500.css";
+@import "@fontsource/bricolage-grotesque/600.css";
+@import "@fontsource/bricolage-grotesque/700.css";
+@import "@fontsource/plus-jakarta-sans/400.css";
+@import "@fontsource/plus-jakarta-sans/500.css";
+@import "@fontsource/plus-jakarta-sans/600.css";
+@import "@fontsource/plus-jakarta-sans/700.css";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/500.css";
+@import "@fontsource/jetbrains-mono/600.css";
+
+@theme {
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-elevated: var(--bg-elevated);
+  --color-muted: var(--bg-muted);
+  --color-code-bg: var(--bg-code);
+  --color-border-subtle: var(--border-subtle);
+  --color-border-strong: var(--border-strong);
+  --color-ink: var(--text-primary);
+  --color-ink-secondary: var(--text-secondary);
+  --color-ink-muted: var(--text-muted);
+  --color-accent: var(--accent-primary);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-subtle);
+  --color-accent-ink: var(--accent-ink);
+  --color-accent-blue: var(--accent-secondary);
+  --color-status-ok: var(--status-ok);
+  --color-status-warn: var(--status-warn);
+  --color-status-err: var(--status-err);
+}
+
+/* 1. free-intelligence (Main Theme — Dark Charcoal Grey + Red, White & Blue) */
+:root,
+[data-theme="free-intelligence"] {
+  color-scheme: dark;
+  --bg-canvas: #101215;
+  --bg-surface: #171A1F;
+  --bg-elevated: #20242B;
+  --bg-muted: #292E37;
+  --bg-code: #0B0D10;
+  --border-subtle: #272C35;
+  --border-strong: #3B4250;
+  --text-primary: #F8FAFC;
+  --text-secondary: #CBD5E1;
+  --text-muted: #8B95A5;
+  --accent-primary: #E63946;
+  --accent-hover: #CF2E3B;
+  --accent-subtle: rgba(230, 57, 70, 0.14);
+  --accent-ink: #FFFFFF;
+  --accent-secondary: #3B82F6;
+  --slash-1: #E63946;
+  --slash-2: #F8FAFC;
+  --slash-3: #3B82F6;
+  --status-ok: #4ADE80;
+  --status-warn: #FBBF24;
+  --status-err: #F87171;
+}
+
+/* 2. Llamero Light */
+[data-theme="llamad-light"] {
+  color-scheme: light;
+  --bg-canvas: #FAFAFB;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #F4F5F7;
+  --bg-muted: #EEF0F4;
+  --bg-code: #0F172A;
+  --border-subtle: #E5E7EB;
+  --border-strong: #CBD5E1;
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --text-muted: #64748B;
+  --accent-primary: #1D4ED8;
+  --accent-hover: #1E40AF;
+  --accent-subtle: rgba(29, 78, 216, 0.08);
+  --accent-ink: #FFFFFF;
+  --accent-secondary: color-mix(in srgb, var(--accent-primary) 55%, transparent);
+  --slash-1: var(--accent-primary);
+  --slash-2: color-mix(in srgb, var(--accent-primary) 50%, transparent);
+  --slash-3: color-mix(in srgb, var(--accent-primary) 24%, transparent);
+  --status-ok: #15803D;
+  --status-warn: #B45309;
+  --status-err: #B91C1C;
+}
+
+/* 2. OpenCode Dark */
+[data-theme="opencode-dark"] {
+  color-scheme: dark;
+  --bg-canvas: #0E0E10;
+  --bg-surface: #16161A;
+  --bg-elevated: #1E1E24;
+  --bg-muted: #26262E;
+  --bg-code: #0A0A0D;
+  --border-subtle: #27272F;
+  --border-strong: #3A3A46;
+  --text-primary: #F4F4F5;
+  --text-secondary: #B4B4C0;
+  --text-muted: #848494;
+  --accent-primary: #E5A93C;
+  --accent-hover: #D49729;
+  --accent-subtle: rgba(229, 169, 60, 0.14);
+  --accent-ink: #111114;
+  --status-ok: #4ADE80;
+  --status-warn: #FBBF24;
+  --status-err: #F87171;
+}
+
+/* 3. Antigravity Obsidian */
+[data-theme="antigravity-obsidian"] {
+  color-scheme: dark;
+  --bg-canvas: #0B0F17;
+  --bg-surface: #111824;
+  --bg-elevated: #172131;
+  --bg-muted: #1E2B3E;
+  --bg-code: #070A10;
+  --border-subtle: #1E293B;
+  --border-strong: #334155;
+  --text-primary: #E6EDF7;
+  --text-secondary: #9FB0C8;
+  --text-muted: #70829C;
+  --accent-primary: #38BDF8;
+  --accent-hover: #0EA5E9;
+  --accent-subtle: rgba(56, 189, 248, 0.13);
+  --accent-ink: #07131D;
+  --status-ok: #34D399;
+  --status-warn: #FBBF24;
+  --status-err: #FB7185;
+}
+
+/* 4. Catppuccin Mocha */
+[data-theme="catppuccin-mocha"] {
+  color-scheme: dark;
+  --bg-canvas: #181825;
+  --bg-surface: #1E1E2E;
+  --bg-elevated: #26263A;
+  --bg-muted: #313244;
+  --bg-code: #11111B;
+  --border-subtle: #313244;
+  --border-strong: #45475A;
+  --text-primary: #CDD6F4;
+  --text-secondary: #A6ADC8;
+  --text-muted: #7F849C;
+  --accent-primary: #89B4FA;
+  --accent-hover: #74A3F7;
+  --accent-subtle: rgba(137, 180, 250, 0.14);
+  --accent-ink: #11111B;
+  --status-ok: #A6E3A1;
+  --status-warn: #F9E2AF;
+  --status-err: #F38BA8;
+}
+
+/* 5. Tokyo Night */
+[data-theme="tokyo-night"] {
+  color-scheme: dark;
+  --bg-canvas: #16161E;
+  --bg-surface: #1A1B26;
+  --bg-elevated: #24283B;
+  --bg-muted: #292E42;
+  --bg-code: #12131A;
+  --border-subtle: #292E42;
+  --border-strong: #3B4261;
+  --text-primary: #C0CAF5;
+  --text-secondary: #9AA5CE;
+  --text-muted: #6E78A3;
+  --accent-primary: #7AA2F7;
+  --accent-hover: #648FF2;
+  --accent-subtle: rgba(122, 162, 247, 0.14);
+  --accent-ink: #111420;
+  --status-ok: #9ECE6A;
+  --status-warn: #E0AF68;
+  --status-err: #F7768E;
+}
+
+/* 6. Gruvbox Dark */
+[data-theme="gruvbox-dark"] {
+  color-scheme: dark;
+  --bg-canvas: #1D2021;
+  --bg-surface: #282828;
+  --bg-elevated: #32302F;
+  --bg-muted: #3C3836;
+  --bg-code: #141617;
+  --border-subtle: #3C3836;
+  --border-strong: #504945;
+  --text-primary: #EBDBB2;
+  --text-secondary: #D5C4A1;
+  --text-muted: #A89984;
+  --accent-primary: #FABD2F;
+  --accent-hover: #E5A820;
+  --accent-subtle: rgba(250, 189, 47, 0.14);
+  --accent-ink: #1D2021;
+  --status-ok: #B8BB26;
+  --status-warn: #FE8019;
+  --status-err: #FB4934;
+}
+
+/* Monochrome accent-slash harmony for alternate themes */
+[data-theme="opencode-dark"],
+[data-theme="antigravity-obsidian"],
+[data-theme="catppuccin-mocha"],
+[data-theme="tokyo-night"],
+[data-theme="gruvbox-dark"] {
+  --accent-secondary: color-mix(in srgb, var(--accent-primary) 55%, transparent);
+  --slash-1: var(--accent-primary);
+  --slash-2: color-mix(in srgb, var(--accent-primary) 50%, transparent);
+  --slash-3: color-mix(in srgb, var(--accent-primary) 24%, transparent);
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+      color 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .dark body {
+    letter-spacing: 0.008em;
+  }
+
+  /* Smooth dark-mode adaptation for existing utility classes without brittle !important overrides */
+  .dark input,
+  .dark select,
+  .dark textarea {
+    color-scheme: dark;
+  }
+
+  code,
+  pre,
+  kbd,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Kinetic Slash Design System Utilities */
+.kinetic-btn {
+  clip-path: polygon(
+    0 0,
+    calc(100% - 6px) 0,
+    100% 6px,
+    100% 100%,
+    6px 100%,
+    0 calc(100% - 6px)
+  );
+  transition: background-color 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.kinetic-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.kinetic-card {
+  position: relative;
+  transition: border-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.kinetic-card::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+  background: linear-gradient(
+    225deg,
+    var(--border-strong) 0%,
+    var(--border-strong) 48%,
+    transparent 50%
+  );
+  opacity: 0.45;
+  transition: opacity 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    background 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.kinetic-card:hover::after {
+  background: linear-gradient(
+    225deg,
+    var(--accent-primary) 0%,
+    var(--accent-primary) 48%,
+    transparent 50%
+  );
+  opacity: 0.9;
+}
+
+.kinetic-canvas-bg {
+  background-image: repeating-linear-gradient(
+    -72deg,
+    transparent,
+    transparent 64px,
+    color-mix(in srgb, var(--border-subtle) 22%, transparent) 64px,
+    color-mix(in srgb, var(--border-subtle) 22%, transparent) 65px
+  );
+}
+
+.kinetic-meter-fill {
+  background-image: repeating-linear-gradient(
+    -68deg,
+    var(--accent-primary),
+    var(--accent-primary) 7px,
+    color-mix(in srgb, var(--accent-primary) 78%, var(--accent-ink)) 7px,
+    color-mix(in srgb, var(--accent-primary) 78%, var(--accent-ink)) 10px
+  );
+}
+
+[data-theme="free-intelligence"] .kinetic-meter-fill {
+  background-image: repeating-linear-gradient(
+    -68deg,
+    var(--accent-primary),
+    var(--accent-primary) 8px,
+    var(--accent-secondary) 8px,
+    var(--accent-secondary) 13px
+  );
+}
+
+.kinetic-heading {
+  font-family: var(--font-display);
+  font-style: italic;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+

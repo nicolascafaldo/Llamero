@@ -1,0 +1,6 @@
+{
+  "name": "Llamad",
+  "description": "Config-driven llama.cpp wrapper with Hugging Face GGUF pulling, on-demand model swapping, idle VRAM unloading, and OpenAI-compatible API proxying.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

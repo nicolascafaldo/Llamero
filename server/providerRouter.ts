@@ -1,0 +1,197 @@
+import type { Response } from 'express';
+import type { ModelProviderId } from '../shared/oauthTypes.ts';
+import { MODEL_PROVIDER_CATALOG, type OAuthManager } from './oauthManager.ts';
+
+const VALID_PROVIDER_IDS = new Set<string>(MODEL_PROVIDER_CATALOG.map((p) => p.id));
+
+export function parseProviderModelAlias(
+  modelAlias: string
+): { providerId: ModelProviderId; remoteModelId: string } | null {
+  const slashIdx = modelAlias.indexOf('/');
+  if (slashIdx <= 0) return null;
+  const prefix = modelAlias.slice(0, slashIdx).toLowerCase();
+  if (!VALID_PROVIDER_IDS.has(prefix)) return null;
+  const remoteModelId = modelAlias.slice(slashIdx + 1).trim();
+  if (!remoteModelId) return null;
+  return {
+    providerId: prefix as ModelProviderId,
+    remoteModelId,
+  };
+}
+
+/**
+ * Forward OpenAI-compatible /v1/chat/completions requests to a signed-in external model provider.
+ * Supports OpenRouter, GitHub Models, Hugging Face, OpenAI, Google Gemini (OpenAI endpoint),
+ * and Anthropic (translated to OpenAI format).
+ */
+export async function proxyRemoteProviderChat(
+  oauth: OAuthManager,
+  providerId: ModelProviderId,
+  remoteModelId: string,
+  body: Record<string, unknown>,
+  res: Response
+): Promise<void> {
+  const cred = oauth.getProviderCredential(providerId);
+  if (!cred) {
+    res.status(401).json({
+      error: {
+        message: `Provider "${providerId}" is not signed in. Connect it under Settings -> Providers.`,
+        type: 'authentication_error',
+      },
+    });
+    return;
+  }
+
+  if (providerId === 'anthropic') {
+    await proxyAnthropicAsOpenAI(cred.token, remoteModelId, body, res);
+    return;
+  }
+
+  const endpoint = `${cred.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${cred.token}`,
+  };
+  if (providerId === 'openrouter') {
+    headers['HTTP-Referer'] = 'https://llamero.local';
+    headers['X-Title'] = 'Llamero';
+  }
+
+  const upstreamBody: Record<string, unknown> = {
+    ...body,
+    model: remoteModelId,
+  };
+  // Some providers (e.g. GitHub Models) reject stream_options on non-streaming or older APIs
+  if (!upstreamBody.stream) {
+    delete upstreamBody.stream_options;
+  }
+
+  const upstreamRes = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(upstreamBody),
+  });
+
+  const contentType = upstreamRes.headers.get('content-type') || 'application/json';
+  res.status(upstreamRes.status);
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('X-Llamad-Provider', providerId);
+
+  if (contentType.includes('text/event-stream')) {
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+  }
+
+  if (!upstreamRes.body) {
+    const text = await upstreamRes.text();
+    res.send(text);
+    return;
+  }
+
+  const reader = upstreamRes.body.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!res.writableEnded) {
+        res.write(Buffer.from(value));
+      }
+    }
+  } finally {
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
+}
+
+async function proxyAnthropicAsOpenAI(
+  apiKey: string,
+  model: string,
+  body: Record<string, unknown>,
+  res: Response
+): Promise<void> {
+  const rawMessages = Array.isArray(body.messages)
+    ? (body.messages as Array<{ role: string; content?: string | null }>)
+    : [];
+  const systemParts: string[] = [];
+  const anthropicMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+
+  for (const m of rawMessages) {
+    const text = typeof m.content === 'string' ? m.content : '';
+    if (m.role === 'system') {
+      if (text) systemParts.push(text);
+    } else if (m.role === 'assistant') {
+      anthropicMessages.push({ role: 'assistant', content: text || '...' });
+    } else {
+      anthropicMessages.push({ role: 'user', content: text || '...' });
+    }
+  }
+
+  const upstreamRes = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model,
+      max_tokens: typeof body.max_tokens === 'number' ? body.max_tokens : 4096,
+      ...(systemParts.length > 0 ? { system: systemParts.join('\n\n') } : {}),
+      messages: anthropicMessages,
+    }),
+  });
+
+  const data = (await upstreamRes.json().catch(() => ({}))) as {
+    id?: string;
+    content?: Array<{ type: string; text?: string }>;
+    usage?: { input_tokens?: number; output_tokens?: number };
+    error?: { message?: string };
+  };
+
+  if (!upstreamRes.ok) {
+    res.status(upstreamRes.status).json({
+      error: { message: data.error?.message || `Anthropic HTTP ${upstreamRes.status}` },
+    });
+    return;
+  }
+
+  const content = (data.content || [])
+    .filter((c) => c.type === 'text' && typeof c.text === 'string')
+    .map((c) => c.text)
+    .join('');
+
+  const usage = {
+    prompt_tokens: data.usage?.input_tokens ?? 0,
+    completion_tokens: data.usage?.output_tokens ?? 0,
+    total_tokens: (data.usage?.input_tokens ?? 0) + (data.usage?.output_tokens ?? 0),
+  };
+
+  if (body.stream) {
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    const chunk = {
+      id: data.id || `chatcmpl-${Date.now()}`,
+      object: 'chat.completion.chunk',
+      created: Math.floor(Date.now() / 1000),
+      model,
+      choices: [{ index: 0, delta: { role: 'assistant', content }, finish_reason: 'stop' }],
+      usage,
+    };
+    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    res.write('data: [DONE]\n\n');
+    res.end();
+    return;
+  }
+
+  res.status(200).json({
+    id: data.id || `chatcmpl-${Date.now()}`,
+    object: 'chat.completion',
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+    usage,
+  });
+}
