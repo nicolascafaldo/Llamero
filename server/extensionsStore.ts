@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import YAML from 'yaml';
 import {
   BUILTIN_TOOL_CATALOG,
   type CustomSlashCommand,
@@ -118,10 +119,13 @@ export function writeLlameroJsonc(
 
   const pluginsBlock: Record<string, { description: string; promptTemplate: string }> = {};
   for (const cmd of data.plugins) {
-    pluginsBlock[cmd.name] = {
-      description: cmd.description,
-      promptTemplate: cmd.promptTemplate,
-    };
+    // Only inline short user-defined plugins; large SKILL.md directories live in extensions/plugins/
+    if (cmd.promptTemplate.length <= 1200) {
+      pluginsBlock[cmd.name] = {
+        description: cmd.description,
+        promptTemplate: cmd.promptTemplate,
+      };
+    }
   }
 
   const body = JSON.stringify(
@@ -251,7 +255,9 @@ function parseMcpServerEntries(
           ? (obj.environment as Record<string, unknown>)
           : null);
       const env = rawEnv
-        ? Object.fromEntries(Object.entries(rawEnv).map(([k, v]) => [k, String(v)]))
+        ? Object.fromEntries(
+            Object.entries(rawEnv).map(([k, v]) => [k, resolveRelativeTo(baseDir, String(v))])
+          )
         : undefined;
       results.push({
         id,
@@ -533,31 +539,49 @@ export function syncMcpServersToDir(
 // 2. Slash Command Plugins (extensions/plugins/)
 // ---------------------------------------------------------------------------
 
-function parseMarkdownPlugin(filePath: string): CustomSlashCommand | null {
+function parseMarkdownPlugin(filePath: string, fallbackName?: string): CustomSlashCommand | null {
   let raw: string;
   try {
     raw = fs.readFileSync(filePath, 'utf8');
   } catch {
     return null;
   }
-  const stem = path.basename(filePath, '.md').trim();
+  const stem = (fallbackName || path.basename(filePath, '.md')).trim();
   if (!stem) return null;
 
   let name = stem.toLowerCase().replace(/\s+/g, '-');
   let description = `Run /${name} plugin`;
   let body = raw.trim();
 
-  // Optional YAML-style frontmatter: ---\ndescription: ...\n---
+  // Optional YAML frontmatter (supports single-line and multiline >-/| descriptions)
   const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
   if (fmMatch) {
-    const fmLines = fmMatch[1].split(/\r?\n/);
-    for (const line of fmLines) {
-      const m = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/);
-      if (!m) continue;
-      const key = m[1].toLowerCase();
-      const val = m[2].trim().replace(/^["']|["']$/g, '');
-      if (key === 'name' && val) name = val.replace(/^\/+/, '').replace(/\s+/g, '-');
-      if (key === 'description' && val) description = val;
+    let parsedFm: Record<string, unknown> | null = null;
+    try {
+      const y = YAML.parse(fmMatch[1]);
+      if (y && typeof y === 'object' && !Array.isArray(y)) {
+        parsedFm = y as Record<string, unknown>;
+      }
+    } catch {
+      // Fallback to simple line parser if YAML has unquoted colons
+    }
+    if (parsedFm) {
+      if (typeof parsedFm.name === 'string' && parsedFm.name.trim()) {
+        name = parsedFm.name.trim().replace(/^\/+/, '').replace(/\s+/g, '-');
+      }
+      if (typeof parsedFm.description === 'string' && parsedFm.description.trim()) {
+        description = parsedFm.description.replace(/\s+/g, ' ').trim();
+      }
+    } else {
+      const fmLines = fmMatch[1].split(/\r?\n/);
+      for (const line of fmLines) {
+        const m = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/);
+        if (!m) continue;
+        const key = m[1].toLowerCase();
+        const val = m[2].trim().replace(/^["']|["']$/g, '');
+        if (key === 'name' && val) name = val.replace(/^\/+/, '').replace(/\s+/g, '-');
+        if (key === 'description' && val && val !== '>-' && val !== '|') description = val;
+      }
     }
     body = fmMatch[2].trim();
   } else {
@@ -570,6 +594,14 @@ function parseMarkdownPlugin(filePath: string): CustomSlashCommand | null {
   }
 
   if (!body) return null;
+
+  // If this is a directory skill with supporting references/, append a compact pointer
+  const skillDir = path.dirname(filePath);
+  const refsDir = path.join(skillDir, 'references');
+  if (fallbackName && fs.existsSync(refsDir) && fs.statSync(refsDir).isDirectory()) {
+    body = `${body}\n\n[Supporting references directory: ${refsDir}]`;
+  }
+
   return {
     id: `plugin-${sanitizeId(name, 'cmd')}`,
     name,
@@ -605,13 +637,20 @@ export function scanSlashPluginsFromDir(pluginsDir: string): CustomSlashCommand[
   );
 
   for (const entry of entries) {
-    if (!entry.isFile() || entry.name.startsWith('.')) continue;
+    if (entry.name.startsWith('.')) continue;
     const full = path.join(pluginsDir, entry.name);
     let cmd: CustomSlashCommand | null = null;
-    if (entry.name.endsWith('.md')) {
-      cmd = parseMarkdownPlugin(full);
-    } else if (entry.name.endsWith('.json')) {
-      cmd = parseJsonPlugin(full);
+    if (entry.isFile()) {
+      if (entry.name.endsWith('.md')) {
+        cmd = parseMarkdownPlugin(full);
+      } else if (entry.name.endsWith('.json')) {
+        cmd = parseJsonPlugin(full);
+      }
+    } else if (entry.isDirectory()) {
+      const skillMd = path.join(full, 'SKILL.md');
+      if (fs.existsSync(skillMd)) {
+        cmd = parseMarkdownPlugin(skillMd, entry.name);
+      }
     }
     if (cmd && !seen.has(cmd.name.toLowerCase())) {
       seen.add(cmd.name.toLowerCase());
@@ -627,11 +666,27 @@ export function syncSlashPluginsToDir(
 ): void {
   fs.mkdirSync(pluginsDir, { recursive: true });
   const keepNames = new Set(commands.map((c) => c.name.trim().toLowerCase()));
+  const dirSkillNames = new Set<string>();
 
-  // Remove deleted plugin files
+  // Track directory-based <dir>/SKILL.md plugins and remove deleted flat plugin files
   for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
-    if (!entry.isFile() || entry.name.startsWith('.')) continue;
+    if (entry.name.startsWith('.')) continue;
     const full = path.join(pluginsDir, entry.name);
+    if (entry.isDirectory()) {
+      const skillMd = path.join(full, 'SKILL.md');
+      if (fs.existsSync(skillMd)) {
+        const parsed = parseMarkdownPlugin(skillMd, entry.name);
+        if (parsed) {
+          if (!keepNames.has(parsed.name.toLowerCase())) {
+            fs.rmSync(full, { recursive: true, force: true });
+          } else {
+            dirSkillNames.add(parsed.name.toLowerCase());
+          }
+        }
+      }
+      continue;
+    }
+    if (!entry.isFile()) continue;
     if (entry.name.endsWith('.md')) {
       const parsed = parseMarkdownPlugin(full);
       if (parsed && !keepNames.has(parsed.name.toLowerCase())) {
@@ -646,6 +701,8 @@ export function syncSlashPluginsToDir(
   }
 
   for (const cmd of commands) {
+    // Do not duplicate directory-based <dir>/SKILL.md plugins as flat .md files
+    if (dirSkillNames.has(cmd.name.trim().toLowerCase())) continue;
     const cleanName = sanitizeId(cmd.name.replace(/^\/+/, ''), 'cmd');
     const mdPath = path.join(pluginsDir, `${cleanName}.md`);
     const content = [

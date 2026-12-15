@@ -1,0 +1,12 @@
+{
+  "name": "opencode-code-safety-scan",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "files": ["index.ts"],
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  }
+}

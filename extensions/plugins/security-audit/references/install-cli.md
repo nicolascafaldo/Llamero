@@ -1,0 +1,1 @@
+Run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/cli.py" --install` as one Bash command. Show its output as printed. Do nothing else. If OpenCode does not allow the call, say so, and that nothing was installed.

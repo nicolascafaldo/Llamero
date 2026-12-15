@@ -1,0 +1,182 @@
+{
+  "prompt": {
+    "1": {
+      "inputs": {
+        "ckpt_name": "noobai_xl.safetensors"
+      },
+      "class_type": "CheckpointLoaderSimple",
+      "_meta": {
+        "title": "Load Checkpoint"
+      }
+    },
+    "2": {
+      "inputs": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      },
+      "class_type": "EmptyLatentImage",
+      "_meta": {
+        "title": "Empty Latent Image"
+      }
+    },
+    "3": {
+      "inputs": {
+        "text": "masterpiece, best quality, amazing quality, highres, absurdres, 1girl, solo, cynthia, pokemon champion, adult woman, blonde hair, very long hair, black hair cones, grey eyes, gentle smile, lying on back, flower bed, flower field, pastel blue flowers, pastel yellow flowers, pink flowers, flower petals, surrounded by flowers, pastel floral bikini, barefoot, soft daylight, looking at viewer, full body, shaymin, playing nearby",
+        "clip": [
+          "1",
+          1
+        ]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "CLIP Text Encode (Prompt)"
+      }
+    },
+    "4": {
+      "inputs": {
+        "seed": 0,
+        "steps": 30,
+        "cfg": 6.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "23",
+          0
+        ],
+        "positive": [
+          "3",
+          0
+        ],
+        "negative": [
+          "10",
+          0
+        ],
+        "latent_image": [
+          "2",
+          0
+        ]
+      },
+      "class_type": "KSampler",
+      "_meta": {
+        "title": "KSampler"
+      }
+    },
+    "5": {
+      "inputs": {
+        "samples": [
+          "4",
+          0
+        ],
+        "vae": [
+          "1",
+          2
+        ]
+      },
+      "class_type": "VAEDecode",
+      "_meta": {
+        "title": "VAE Decode"
+      }
+    },
+    "8": {
+      "inputs": {
+        "images": [
+          "5",
+          0
+        ]
+      },
+      "class_type": "PreviewImage",
+      "_meta": {
+        "title": "Preview Image"
+      }
+    },
+    "9": {
+      "inputs": {
+        "filename_prefix": "ipadapter_refined_test",
+        "format": "png",
+        "format.bit_depth": "8-bit",
+        "format.input_color_space": "sRGB",
+        "format.channels": "auto",
+        "images": [
+          "5",
+          0
+        ]
+      },
+      "class_type": "SaveImageAdvanced",
+      "_meta": {
+        "title": "Save Image (Advanced)"
+      }
+    },
+    "10": {
+      "inputs": {
+        "text": "worst quality, low quality, lowres, bad anatomy, bad hands, missing fingers, extra fingers, fewer fingers, extra digits, missing digits, extra limbs, missing limbs, deformed, blurry, jpeg artifacts, watermark, text, logo, signature, cropped head, out of frame, multiple girls, duplicate character, extra head, blue hair, aqua hair, brown eyes, short hair, indoors, bedroom, bed, black coat, pants, high heels",
+        "clip": [
+          "1",
+          1
+        ]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "CLIP Text Encode (Prompt)"
+      }
+    },
+    "20": {
+      "class_type": "IPAdapterModelLoader",
+      "inputs": {
+        "ipadapter_file": "ip-adapter-plus_sdxl_vit-h.safetensors"
+      }
+    },
+    "21": {
+      "class_type": "CLIPVisionLoader",
+      "inputs": {
+        "clip_name": "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors"
+      }
+    },
+    "22": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "cynthia.jpg"
+      }
+    },
+    "23": {
+      "class_type": "IPAdapterAdvanced",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "ipadapter": [
+          "20",
+          0
+        ],
+        "image": [
+          "24",
+          0
+        ],
+        "clip_vision": [
+          "21",
+          0
+        ],
+        "weight": 0.45,
+        "weight_type": "linear",
+        "combine_embeds": "concat",
+        "start_at": 0.0,
+        "end_at": 0.75,
+        "embeds_scaling": "V only"
+      }
+    },
+    "24": {
+      "class_type": "PrepImageForClipVision",
+      "inputs": {
+        "image": [
+          "22",
+          0
+        ],
+        "interpolation": "LANCZOS",
+        "crop_position": "top",
+        "sharpening": 0.15
+      }
+    }
+  }
+}
