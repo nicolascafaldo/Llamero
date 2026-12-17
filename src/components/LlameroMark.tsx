@@ -286,49 +286,6 @@ function BedrockLlamaSvg({ className }: { className: string }) {
   );
 }
 
-function CatawampusCatLlamaSvg({ className }: { className: string }) {
-  const cwClass = `${stripWidthUtilities(className)} w-auto llamero-mark-cw`;
-  return (
-    <svg
-      viewBox="0 0 42 40"
-      className={cwClass}
-      fill="none"
-      aria-hidden="true"
-    >
-      {/* 1. Curved ~ Cat Tail Replacing the Speed Slash */}
-      <path
-        d="M12.4 30.8 C6.8 32.0, 4.4 27.6, 7.6 23.0 C10.6 18.8, 4.8 15.8, 8.0 11.8"
-        stroke="#CBA6F7"
-        strokeWidth="3.2"
-        strokeLinecap="round"
-        fill="none"
-      />
-
-      {/* 2. Base Llamero Llama Silhouette (Both Original Llama Ears Intact) */}
-      <path
-        d="M13 32 L17.5 15 L20.5 7 L22.5 13 L26 7 L27 13.5 L35.5 15.8 L33 21.2 H25 L22.2 32 Z"
-        fill="#89B4FA"
-      />
-
-      {/* 3. Cat-Ear Headband Perched Around the Llama's Own Ears */}
-      <path
-        d="M17.2 15.0 Q22.8 12.2 28.4 14.3"
-        stroke="#CBA6F7"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        fill="none"
-      />
-      <path d="M17.5 14.5 L13.6 8.8 L19.6 12.2 Z" fill="#CBA6F7" />
-      <path d="M17.5 13.5 L15.2 10.3 L18.6 12.3 Z" fill="#F38BA8" />
-      <path d="M26.9 13.4 L32.2 9.0 L30.0 14.8 Z" fill="#CBA6F7" />
-      <path d="M27.8 13.4 L30.8 10.6 L29.5 14.0 Z" fill="#F38BA8" />
-
-      {/* 4. Classic Base Llamero Eye */}
-      <circle cx="27.8" cy="16.5" r="1.2" fill="#181825" />
-    </svg>
-  );
-}
-
 export function LlameroIcon({
   className = 'h-9 w-9',
   monochrome = false,
@@ -360,7 +317,6 @@ export function LlameroIcon({
       <ClusterAmberMiniPcSvg className={className} />
       <AcidwaveLiquidLlamaSvg className={className} />
       <BedrockLlamaSvg className={className} />
-      <CatawampusCatLlamaSvg className={className} />
     </>
   );
 }

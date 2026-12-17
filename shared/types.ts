@@ -1,10 +1,50 @@
 export type ModelSourceType = 'local' | 'huggingface';
 export type WrapperPrefixType = 'none' | 'numactl-interleave' | 'taskset';
 export type RopeScalingMode = 'none' | 'linear' | 'yarn';
-export type KvCacheType = 'f16' | 'q8_0' | 'q4_0';
+export type KvCacheType =
+  | 'f32'
+  | 'f16'
+  | 'bf16'
+  | 'q8_0'
+  | 'q4_0'
+  | 'q4_1'
+  | 'iq4_nl'
+  | 'q5_0'
+  | 'q5_1';
+export type LoadModeType = 'auto' | 'none' | 'mmap' | 'mlock' | 'mmap+mlock' | 'dio';
+export type LazyModeType = 'on' | 'auto' | 'off';
+export type FlashAttnMode = 'auto' | 'on' | 'off';
+export type ComputeBackendId = 'vulkan' | 'rocm' | 'cuda' | 'sycl' | 'metal' | 'cpu';
 export type ModelCapability = 'chat' | 'tools' | 'embeddings' | 'vision' | 'reasoning';
 export type ExecutionMode = 'auto' | 'live' | 'harness';
 export type ProcessState = 'idle' | 'starting' | 'running' | 'stopping' | 'error';
+
+export interface BackendToolchainInfo {
+  id: ComputeBackendId;
+  label: string;
+  description: string;
+  available: boolean;
+  detectedDetails: string;
+  cmakeFlags: string[];
+  recommended?: boolean;
+}
+
+export interface BackendBuildState {
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  activeBackend: ComputeBackendId | 'unknown';
+  preferredBackend: ComputeBackendId | null;
+  targetBackend: ComputeBackendId | null;
+  llamaServerBin: string;
+  llamaCppDir: string;
+  detectedVersion: string | null;
+  detectedGpus: string[];
+  toolchains: BackendToolchainInfo[];
+  startedAt: number | null;
+  completedAt: number | null;
+  logs: string[];
+  error: string | null;
+  restartRequired: boolean;
+}
 
 export interface ModelWrapperConfig {
   type: WrapperPrefixType;
@@ -12,26 +52,38 @@ export interface ModelWrapperConfig {
 }
 
 export interface LlamaServerArgs {
-  ngl: number;
+  ngl: number | 'auto' | 'all';
   ctxSize: number;
   batchSize: number;
   ubatchSize: number;
   parallel: number;
   threads: number | null;
-  flashAttn: boolean;
+  flashAttn: boolean | FlashAttnMode;
   cacheTypeK: KvCacheType;
   cacheTypeV: KvCacheType;
   jinja: boolean;
   embeddings: boolean;
   overrideTensors: string[];
   ropeScaling: RopeScalingMode;
+  ropeScale?: number | null;
   ropeFreqBase: number | null;
   ropeFreqScale: number | null;
   yarnOrigCtx: number | null;
+  yarnExtFactor?: number | null;
+  yarnAttnFactor?: number | null;
+  yarnBetaSlow?: number | null;
+  yarnBetaFast?: number | null;
+  loadMode?: LoadModeType;
+  lazyMode?: LazyModeType;
+  fit?: 'on' | 'off';
+  fitCtx?: number | null;
+  fitTarget?: string;
   draftModelPath: string;
   draftMax: number | null;
   draftMin: number | null;
   draftNgl: number | null;
+  /** Structured map of any additional llama.cpp flags keyed by LlamaFlagSpec.key */
+  flags?: Record<string, string | number | boolean | string[]>;
   extraArgs: string[];
 }
 
@@ -62,6 +114,7 @@ export interface DaemonConfig {
   healthPollIntervalMs: number;
   gracefulStopTimeoutMs: number;
   executionMode: ExecutionMode;
+  ggufSecurityScan: boolean;
   models: Record<string, ModelEntry>;
 }
 
@@ -135,6 +188,54 @@ export interface HfGgufFile {
   downloadUrl: string;
 }
 
+export type GgufSecurityVerdict = 'clean' | 'warning' | 'blocked';
+export type GgufFindingSeverity = 'info' | 'warning' | 'critical';
+export type GgufInspectionRegion =
+  | 'head'
+  | 'metadata'
+  | 'padding'
+  | 'tensors'
+  | 'tail'
+  | 'structure';
+
+export interface GgufSecurityFinding {
+  id: string;
+  region: GgufInspectionRegion;
+  severity: GgufFindingSeverity;
+  title: string;
+  detail: string;
+  offset?: number;
+  length?: number;
+  evidence?: string;
+}
+
+export interface GgufSecurityReport {
+  filename: string;
+  filePath: string;
+  fileSizeBytes: number;
+  scannedAt: number;
+  scanDurationMs: number;
+  verdict: GgufSecurityVerdict;
+  magicHex: string;
+  magicValid: boolean;
+  ggufVersion: number | null;
+  architecture: string | null;
+  tensorCount: number | null;
+  metadataKvCount: number | null;
+  alignment: number;
+  headerEndOffset: number | null;
+  tensorDataStartOffset: number | null;
+  expectedTensorEndOffset: number | null;
+  trailingBytes: number | null;
+  trailingNonZeroBytes: number | null;
+  headInspectedBytes: number;
+  tailInspectedBytes: number;
+  headPreviewHex: string;
+  tailPreviewHex: string;
+  chatTemplatePresent: boolean;
+  findings: GgufSecurityFinding[];
+}
+
 export type PullMethod = 'hf-flag' | 'direct-http' | 'huggingface-cli';
 export type PullStatus = 'queued' | 'downloading' | 'completed' | 'failed' | 'cancelled';
 
@@ -153,6 +254,7 @@ export interface PullJob {
   startedAt: number;
   completedAt: number | null;
   error: string | null;
+  securityScan?: GgufSecurityReport | null;
 }
 
 export interface GpuDeviceInfo {
@@ -208,4 +310,5 @@ export interface LocalGgufFile {
   suggestedAlias: string;
   registeredAliases: string[];
   modifiedAt: number;
+  securityScan?: GgufSecurityReport;
 }

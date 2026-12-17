@@ -7,6 +7,11 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Play,
+  ShieldCheck,
+  ShieldAlert,
+  AlertTriangle,
+  Zap,
+  Check,
 } from 'lucide-react';
 import type {
   DaemonConfig,
@@ -19,6 +24,8 @@ import type {
 } from '../../shared/types';
 import { formatBytes, formatCount } from '../utils/format';
 import { KineticSlashes } from './LlameroMark';
+import { GgufScanToggle } from './GgufScanToggle';
+import { PillSwitch } from './ui/PillSwitch';
 
 interface HfFileWithAlias extends HfGgufFile {
   suggestedAlias: string;
@@ -35,14 +42,16 @@ interface HuggingFaceViewProps {
     alias: string;
     method: PullMethod;
     sizeBytes: number;
+    scanAfterPull?: boolean;
   }) => Promise<void>;
   onCancelPull: (id: string) => Promise<void>;
+  onToggleGgufScan: (enabled: boolean) => Promise<void>;
   onEditModel: (model: ModelEntry) => void;
   onLoadModel: (alias: string) => Promise<void>;
   onOpenRegistry: () => void;
 }
 
-const QUICK_SEARCHES = ['Qwen3', 'DeepSeek-R1', 'Gemma 3', 'Llama 3.3', 'Mistral Small'];
+type PullChoice = 'download' | 'hf-flag';
 
 export function HuggingFaceView({
   config,
@@ -50,6 +59,7 @@ export function HuggingFaceView({
   hostInfo,
   onStartPull,
   onCancelPull,
+  onToggleGgufScan,
   onEditModel,
   onLoadModel,
   onOpenRegistry,
@@ -66,9 +76,12 @@ export function HuggingFaceView({
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [filesError, setFilesError] = useState<string | null>(null);
 
-  const [pullMethod, setPullMethod] = useState<PullMethod>('hf-flag');
-  const [aliasOverrides, setAliasOverrides] = useState<Record<string, string>>({});
-  const [submittingPath, setSubmittingPath] = useState<string | null>(null);
+  // Pull modal state
+  const [pullModalFile, setPullModalFile] = useState<HfFileWithAlias | null>(null);
+  const [pullAlias, setPullAlias] = useState('');
+  const [pullChoice, setPullChoice] = useState<PullChoice>('download');
+  const [useHfCli, setUseHfCli] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
   const runSearch = async (q: string, s: 'downloads' | 'likes' | 'lastModified') => {
     setSearching(true);
@@ -102,11 +115,6 @@ export function HuggingFaceView({
       if (!res.ok) throw new Error(data.error || 'Could not inspect repo files');
       const nextFiles = (data.files || []) as HfFileWithAlias[];
       setFiles(nextFiles);
-      const nextAliases: Record<string, string> = {};
-      for (const f of nextFiles) {
-        nextAliases[f.path] = f.suggestedAlias;
-      }
-      setAliasOverrides(nextAliases);
     } catch (err) {
       setFilesError(err instanceof Error ? err.message : 'Could not load GGUF files.');
     } finally {
@@ -119,172 +127,128 @@ export function HuggingFaceView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handlePull = async (file: HfFileWithAlias) => {
-    if (!selectedRepo) return;
-    setSubmittingPath(file.path);
+  useEffect(() => {
+    if (!pullModalFile) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) {
+        setPullModalFile(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pullModalFile, submitting]);
+
+  const openPullModal = (file: HfFileWithAlias) => {
+    setPullModalFile(file);
+    setPullAlias(file.suggestedAlias);
+  };
+
+  const handleConfirmPull = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedRepo || !pullModalFile) return;
+    const method: PullMethod =
+      pullChoice === 'hf-flag'
+        ? 'hf-flag'
+        : useHfCli && hostInfo.hfCliFound
+          ? 'huggingface-cli'
+          : 'direct-http';
+    setSubmitting(true);
     try {
       await onStartPull({
         repoId: selectedRepo,
-        filePath: file.path,
-        quant: file.quant,
-        alias: aliasOverrides[file.path] || file.suggestedAlias,
-        method: pullMethod,
-        sizeBytes: file.sizeBytes,
+        filePath: pullModalFile.path,
+        quant: pullModalFile.quant,
+        alias: pullAlias.trim() || pullModalFile.suggestedAlias,
+        method,
+        sizeBytes: pullModalFile.sizeBytes,
+        scanAfterPull: method === 'hf-flag' ? false : Boolean(config.ggufSecurityScan),
       });
+      setPullModalFile(null);
     } finally {
-      setSubmittingPath(null);
+      setSubmitting(false);
     }
   };
 
   return (
     <div className="space-y-6">
-      {/* Clean Search & Strategy Bar */}
-      <section className="space-y-3">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void runSearch(query, sort);
-            }}
-            className="flex flex-1 gap-2 max-w-2xl"
-          >
-            <div className="relative flex-1">
-              <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-ink-muted" />
-              <input
-                type="text"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search GGUF models on Hugging Face..."
-                className="w-full rounded-sm border border-border-subtle bg-surface pl-9 pr-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
-              />
-            </div>
-
-            <select
-              value={sort}
-              onChange={(e) => {
-                const next = e.target.value as 'downloads' | 'likes' | 'lastModified';
-                setSort(next);
-                void runSearch(query, next);
-              }}
-              className="rounded-sm border border-border-subtle bg-surface px-2.5 py-1.5 text-xs text-ink-secondary focus:border-accent focus:outline-none"
-            >
-              <option value="downloads">Downloads</option>
-              <option value="likes">Likes</option>
-              <option value="lastModified">Updated</option>
-            </select>
-
-            <button
-              type="submit"
-              disabled={searching}
-              className="kinetic-btn bg-accent px-4 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 whitespace-nowrap shrink-0"
-            >
-              {searching ? 'Searching...' : 'Search'}
-            </button>
-          </form>
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (directRepoInput.trim()) void inspectRepo(directRepoInput);
-            }}
-            className="flex items-center gap-2"
-          >
+      {/* Search & Direct Repo Inspect Bar */}
+      <section className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void runSearch(query, sort);
+          }}
+          className="flex flex-1 gap-2 max-w-2xl"
+        >
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-ink-muted" />
             <input
               type="text"
-              value={directRepoInput}
-              onChange={(e) => setDirectRepoInput(e.target.value)}
-              placeholder="owner/repo"
-              className="w-44 rounded-sm border border-border-subtle bg-surface px-3 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search GGUF models on Hugging Face..."
+              className="w-full rounded-sm border border-border-strong bg-canvas pl-9 pr-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
             />
-            <button
-              type="submit"
-              className="rounded-sm border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors whitespace-nowrap"
-            >
-              Inspect
-            </button>
-          </form>
-        </div>
-
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2.5 flex-wrap">
-            {QUICK_SEARCHES.map((term, idx) => (
-              <React.Fragment key={term}>
-                {idx > 0 && <span aria-hidden="true" className="text-accent/45 font-mono text-[10px]">/</span>}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQuery(term);
-                    void runSearch(term, sort);
-                  }}
-                  className="text-ink-muted hover:text-accent transition-colors whitespace-nowrap"
-                >
-                  {term}
-                </button>
-              </React.Fragment>
-            ))}
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className="text-[11px] text-ink-muted whitespace-nowrap">Method</span>
-            <div className="inline-flex rounded-sm border border-border-subtle bg-surface p-0.5">
-              <button
-                type="button"
-                onClick={() => setPullMethod('hf-flag')}
-                title="Registers immediately; llama-server downloads on first run"
-                className={`px-2.5 py-0.5 rounded-xs text-[11px] transition-colors whitespace-nowrap ${
-                  pullMethod === 'hf-flag'
-                    ? 'bg-accent text-accent-ink font-semibold'
-                    : 'text-ink-muted hover:text-ink'
-                }`}
-              >
-                -hf Instant
-              </button>
-              <button
-                type="button"
-                onClick={() => setPullMethod('direct-http')}
-                title={`Downloads .gguf straight into ${config.modelsDir}`}
-                className={`px-2.5 py-0.5 rounded-xs text-[11px] transition-colors whitespace-nowrap ${
-                  pullMethod === 'direct-http'
-                    ? 'bg-accent text-accent-ink font-semibold'
-                    : 'text-ink-muted hover:text-ink'
-                }`}
-              >
-                Download GGUF
-              </button>
-              <button
-                type="button"
-                disabled={!hostInfo.hfCliFound}
-                onClick={() => setPullMethod('huggingface-cli')}
-                title={
-                  hostInfo.hfCliFound
-                    ? `Uses ${hostInfo.hfCliPath}`
-                    : 'Install huggingface-cli on host to enable'
-                }
-                className={`px-2.5 py-0.5 rounded-xs text-[11px] transition-colors whitespace-nowrap disabled:opacity-35 ${
-                  pullMethod === 'huggingface-cli'
-                    ? 'bg-accent text-accent-ink font-semibold'
-                    : 'text-ink-muted hover:text-ink'
-                }`}
-              >
-                hf-cli
-              </button>
-            </div>
-          </div>
-        </div>
+          <select
+            value={sort}
+            onChange={(e) => {
+              const next = e.target.value as 'downloads' | 'likes' | 'lastModified';
+              setSort(next);
+              void runSearch(query, next);
+            }}
+            className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+          >
+            <option value="downloads">Downloads</option>
+            <option value="likes">Likes</option>
+            <option value="lastModified">Updated</option>
+          </select>
+
+          <button
+            type="submit"
+            disabled={searching}
+            className="kinetic-btn bg-accent px-4 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {searching ? 'Searching...' : 'Search'}
+          </button>
+        </form>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (directRepoInput.trim()) void inspectRepo(directRepoInput);
+          }}
+          className="flex items-center gap-2"
+        >
+          <input
+            type="text"
+            value={directRepoInput}
+            onChange={(e) => setDirectRepoInput(e.target.value)}
+            placeholder="owner/repo"
+            className="w-44 rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
+          />
+          <button
+            type="submit"
+            className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors whitespace-nowrap cursor-pointer"
+          >
+            Inspect
+          </button>
+        </form>
       </section>
 
-      {/* Active & Recent Downloads (Hidden when empty) */}
+      {/* Active & Recent Pulls (Hidden when empty) */}
       {pulls.length > 0 && (
         <section className="kinetic-card rounded-sm border border-border-subtle bg-surface overflow-hidden">
           <div className="flex items-center justify-between border-b border-border-subtle px-4 py-2.5">
             <span className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
-              <span>Downloads</span>
+              <span>Downloads &amp; Pulls</span>
               <KineticSlashes size="xs" />
             </span>
             <button
               type="button"
               onClick={onOpenRegistry}
-              className="inline-flex items-center gap-1 text-xs text-ink-muted hover:text-ink"
+              className="inline-flex items-center gap-1 text-xs text-ink-muted hover:text-ink cursor-pointer"
             >
               Model Config
               <ArrowRight className="h-3 w-3" />
@@ -304,7 +268,7 @@ export function HuggingFaceView({
                   className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
                       <span className="font-mono font-semibold text-ink">{job.alias}</span>
                       <span aria-hidden="true" className="text-border-strong">·</span>
                       <span
@@ -327,7 +291,36 @@ export function HuggingFaceView({
                               : 'Failed'}
                       </span>
                       <span aria-hidden="true" className="text-border-strong">·</span>
-                      <span className="font-mono text-[11px] text-ink-muted">{job.method}</span>
+                      <span className="font-mono text-[11px] text-ink-muted">
+                        {job.method === 'hf-flag' ? '-hf instant' : job.method}
+                      </span>
+                      {job.securityScan && (
+                        <>
+                          <span aria-hidden="true" className="text-border-strong">·</span>
+                          <span
+                            className={`inline-flex items-center gap-1 text-[11px] font-medium ${
+                              job.securityScan.verdict === 'blocked'
+                                ? 'text-status-err'
+                                : job.securityScan.verdict === 'warning'
+                                  ? 'text-status-warn'
+                                  : 'text-status-ok'
+                            }`}
+                          >
+                            {job.securityScan.verdict === 'blocked' ? (
+                              <ShieldAlert className="h-3 w-3" />
+                            ) : job.securityScan.verdict === 'warning' ? (
+                              <AlertTriangle className="h-3 w-3" />
+                            ) : (
+                              <ShieldCheck className="h-3 w-3" />
+                            )}
+                            {job.securityScan.verdict === 'blocked'
+                              ? 'GGUF Blocked'
+                              : job.securityScan.verdict === 'warning'
+                                ? 'GGUF Warning'
+                                : 'GGUF Verified'}
+                          </span>
+                        </>
+                      )}
                     </div>
 
                     <div className="mt-0.5 font-mono text-[11px] text-ink-muted truncate">
@@ -355,7 +348,7 @@ export function HuggingFaceView({
                     <button
                       type="button"
                       onClick={() => void onCancelPull(job.id)}
-                      className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-canvas px-2.5 py-1 text-xs text-ink-secondary hover:border-status-err hover:text-status-err whitespace-nowrap"
+                      className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-xs font-medium text-ink-secondary hover:border-status-err hover:text-status-err transition-colors whitespace-nowrap cursor-pointer"
                     >
                       <X className="h-3 w-3" />
                       Cancel
@@ -367,7 +360,7 @@ export function HuggingFaceView({
                       <button
                         type="button"
                         onClick={() => onEditModel(config.models[job.alias])}
-                        className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:text-ink whitespace-nowrap"
+                        className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors whitespace-nowrap cursor-pointer"
                       >
                         <SlidersHorizontal className="h-3 w-3" />
                         Configure
@@ -375,7 +368,7 @@ export function HuggingFaceView({
                       <button
                         type="button"
                         onClick={() => void onLoadModel(job.alias)}
-                        className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-ink hover:bg-accent-hover whitespace-nowrap"
+                        className="kinetic-btn inline-flex items-center gap-1 bg-accent px-2.5 py-1 text-[11px] font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap cursor-pointer"
                       >
                         <Play className="h-3 w-3" />
                         Load
@@ -389,13 +382,16 @@ export function HuggingFaceView({
         </section>
       )}
 
-      {/* Clean 2-Pane Split: Repositories + Quantizations */}
-      <section className="rounded-xl border border-border-subtle bg-surface overflow-hidden grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-border-subtle">
+      {/* Clean 2-Pane Split: Repositories + Quantizations (Pixel-Aligned Headers & Rows) */}
+      <section className="kinetic-card rounded-sm border border-border-subtle bg-surface overflow-hidden grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-border-subtle">
         {/* Left: Repositories */}
-        <div className="lg:col-span-5 flex flex-col">
-          <div className="px-4 py-2.5 border-b border-border-subtle flex items-center justify-between text-xs">
-            <span className="font-medium text-ink">Repositories</span>
-            <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+        <div className="lg:col-span-5 flex flex-col min-w-0">
+          <div className="h-10 px-4 border-b border-border-subtle flex items-center justify-between gap-3 text-xs shrink-0">
+            <span className="kinetic-heading text-xs leading-none text-ink flex items-center gap-1.5">
+              <span>Repositories</span>
+              <KineticSlashes size="xs" />
+            </span>
+            <span className="font-mono text-[11px] leading-none text-ink-muted tabular-nums">
               {results.length}
             </span>
           </div>
@@ -403,9 +399,12 @@ export function HuggingFaceView({
           {searchError ? (
             <div className="p-5 text-xs text-status-err">{searchError}</div>
           ) : searching && results.length === 0 ? (
-            <div className="divide-y divide-border-subtle">
+            <div className="max-h-[576px] overflow-y-auto">
               {[1, 2, 3, 4, 5].map((i) => (
-                <div key={i} className="p-4 animate-pulse space-y-2">
+                <div
+                  key={i}
+                  className="h-16 px-4 border-b border-border-subtle flex flex-col justify-center gap-1.5 animate-pulse"
+                >
                   <div className="h-3.5 w-3/4 rounded bg-elevated" />
                   <div className="h-3 w-1/2 rounded bg-elevated" />
                 </div>
@@ -416,7 +415,7 @@ export function HuggingFaceView({
               No matching GGUF repositories found.
             </div>
           ) : (
-            <div className="divide-y divide-border-subtle max-h-[580px] overflow-y-auto">
+            <div className="max-h-[576px] overflow-y-auto">
               {results.map((repo) => {
                 const active = selectedRepo === repo.id;
                 return (
@@ -424,23 +423,25 @@ export function HuggingFaceView({
                     key={repo.id}
                     type="button"
                     onClick={() => void inspectRepo(repo.id)}
-                    className={`w-full text-left px-4 py-3 transition-colors ${
+                    className={`w-full h-16 px-4 border-b border-border-subtle flex flex-col justify-center gap-1 text-left transition-colors cursor-pointer ${
                       active ? 'bg-accent-soft/60' : 'hover:bg-elevated/50'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="w-full flex items-center justify-between gap-2 min-w-0">
                       <span
-                        className={`font-mono text-xs font-medium truncate ${
+                        className={`font-mono text-xs leading-4 font-medium truncate ${
                           active ? 'text-accent' : 'text-ink'
                         }`}
                       >
                         {repo.id}
                       </span>
                       {repo.gated && (
-                        <span className="text-[11px] text-status-warn shrink-0">Gated</span>
+                        <span className="text-[11px] leading-4 text-status-warn shrink-0">
+                          Gated
+                        </span>
                       )}
                     </div>
-                    <div className="mt-1 flex items-center gap-2 text-[11px] text-ink-muted font-mono tabular-nums">
+                    <div className="w-full flex items-center gap-2 text-[11px] leading-4 text-ink-muted font-mono tabular-nums truncate">
                       <span>{formatCount(repo.downloads)} pulls</span>
                       <span aria-hidden="true">·</span>
                       <span>{formatCount(repo.likes)} likes</span>
@@ -453,16 +454,16 @@ export function HuggingFaceView({
         </div>
 
         {/* Right: Quantizations */}
-        <div className="lg:col-span-7 flex flex-col">
-          <div className="px-4 py-2.5 border-b border-border-subtle flex items-center justify-between gap-3 text-xs">
-            <span className="font-mono font-medium text-ink truncate">
+        <div className="lg:col-span-7 flex flex-col min-w-0">
+          <div className="h-10 px-4 border-b border-border-subtle flex items-center justify-between gap-3 text-xs shrink-0">
+            <span className="font-mono text-xs leading-none font-medium text-ink truncate">
               {selectedRepo || 'Select a repository'}
             </span>
             {selectedRepo && (
               <button
                 type="button"
                 onClick={() => void inspectRepo(selectedRepo)}
-                className="inline-flex items-center gap-1 text-[11px] text-ink-muted hover:text-ink shrink-0"
+                className="inline-flex items-center gap-1 text-[11px] leading-none text-ink-muted hover:text-ink shrink-0 cursor-pointer"
               >
                 <RefreshCw className={`h-3 w-3 ${loadingFiles ? 'animate-spin' : ''}`} />
                 Refresh
@@ -475,8 +476,19 @@ export function HuggingFaceView({
               Select a repository to inspect GGUF quantizations and estimated VRAM.
             </div>
           ) : loadingFiles ? (
-            <div className="p-10 text-center text-xs text-ink-muted">
-              Loading GGUF files from Hugging Face...
+            <div className="max-h-[576px] overflow-y-auto">
+              {[1, 2, 3, 4, 5].map((i) => (
+                <div
+                  key={i}
+                  className="h-16 px-4 border-b border-border-subtle flex items-center justify-between gap-4 animate-pulse"
+                >
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="h-3.5 w-1/2 rounded bg-elevated" />
+                    <div className="h-3 w-2/3 rounded bg-elevated" />
+                  </div>
+                  <div className="h-7 w-16 rounded-sm bg-elevated shrink-0" />
+                </div>
+              ))}
             </div>
           ) : filesError ? (
             <div className="p-5 text-xs text-status-err">{filesError}</div>
@@ -485,82 +497,233 @@ export function HuggingFaceView({
               No <code className="font-mono">.gguf</code> files found in this repository.
             </div>
           ) : (
-            <div className="overflow-x-auto max-h-[580px] overflow-y-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-border-subtle text-[11px] font-medium text-ink-muted bg-surface sticky top-0">
-                    <th className="py-2.5 pl-4 pr-3">Quant & File</th>
-                    <th className="py-2.5 px-3 text-right">Size</th>
-                    <th className="py-2.5 px-3 text-right">Est. VRAM</th>
-                    <th className="py-2.5 px-3">Alias</th>
-                    <th className="py-2.5 pl-3 pr-4 text-right">Pull</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border-subtle text-xs">
-                  {files.map((file) => {
-                    const isBusy = submittingPath === file.path;
-                    return (
-                      <tr key={file.path} className="hover:bg-elevated/40">
-                        <td className="py-2.5 pl-4 pr-3">
-                          <div className="font-mono font-medium text-ink">
-                            {file.quant}
-                            {file.isSplit && file.splitPart && file.splitTotal ? (
-                              <span className="ml-1.5 font-normal text-ink-muted">
-                                {file.splitPart}/{file.splitTotal}
-                              </span>
-                            ) : null}
-                          </div>
-                          <div
-                            className="font-mono text-[11px] text-ink-muted truncate max-w-[190px]"
-                            title={file.path}
-                          >
-                            {file.filename}
-                          </div>
-                        </td>
+            <div className="max-h-[576px] overflow-y-auto">
+              {files.map((file) => (
+                <div
+                  key={file.path}
+                  className="h-16 px-4 border-b border-border-subtle flex items-center justify-between gap-4 hover:bg-elevated/40 transition-colors"
+                >
+                  <div className="min-w-0 flex-1 flex flex-col justify-center gap-1">
+                    <div className="flex items-center gap-2 text-xs leading-4 whitespace-nowrap overflow-hidden">
+                      <span className="font-mono font-semibold text-ink shrink-0">
+                        {file.quant}
+                        {file.isSplit && file.splitPart && file.splitTotal ? (
+                          <span className="ml-1.5 font-normal text-ink-muted">
+                            {file.splitPart}/{file.splitTotal}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span aria-hidden="true" className="text-border-strong shrink-0">·</span>
+                      <span className="font-mono text-[11px] leading-4 text-ink-secondary tabular-nums shrink-0">
+                        {formatBytes(file.sizeBytes)}
+                      </span>
+                      {file.estimatedVramGb > 0 && (
+                        <>
+                          <span aria-hidden="true" className="text-border-strong shrink-0">·</span>
+                          <span className="font-mono text-[11px] leading-4 text-ink-muted tabular-nums truncate">
+                            ~{file.estimatedVramGb} GB VRAM
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <div
+                      className="font-mono text-[11px] leading-4 text-ink-muted truncate"
+                      title={file.path}
+                    >
+                      {file.filename}
+                    </div>
+                  </div>
 
-                        <td className="py-2.5 px-3 text-right font-mono text-[11px] text-ink-secondary tabular-nums whitespace-nowrap">
-                          {formatBytes(file.sizeBytes)}
-                        </td>
-
-                        <td className="py-2.5 px-3 text-right font-mono text-[11px] text-ink-secondary tabular-nums whitespace-nowrap">
-                          {file.estimatedVramGb > 0 ? `~${file.estimatedVramGb} GB` : '—'}
-                        </td>
-
-                        <td className="py-2.5 px-3">
-                          <input
-                            type="text"
-                            value={aliasOverrides[file.path] ?? file.suggestedAlias}
-                            onChange={(e) =>
-                              setAliasOverrides((prev) => ({ ...prev, [file.path]: e.target.value }))
-                            }
-                            className="w-36 rounded border border-border-subtle bg-canvas px-2 py-1 font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
-                          />
-                        </td>
-
-                        <td className="py-2.5 pl-3 pr-4 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handlePull(file)}
-                            className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-45 transition-colors"
-                          >
-                            <Download className="h-3 w-3" />
-                            {isBusy
-                              ? 'Starting...'
-                              : pullMethod === 'hf-flag'
-                                ? 'Register'
-                                : 'Download'}
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                  <button
+                    type="button"
+                    onClick={() => openPullModal(file)}
+                    className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Pull
+                  </button>
+                </div>
+              ))}
             </div>
           )}
         </div>
       </section>
+
+      {/* Pull Options Modal */}
+      {pullModalFile && selectedRepo && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pull-modal-title"
+        >
+          <div
+            className="fixed inset-0 bg-black/55 backdrop-blur-[1px]"
+            onClick={() => {
+              if (!submitting) setPullModalFile(null);
+            }}
+          />
+          <form
+            onSubmit={handleConfirmPull}
+            className="relative z-10 w-full max-w-lg kinetic-card rounded-sm border border-border-strong bg-surface overflow-hidden shadow-2xl"
+          >
+            {/* Header */}
+            <div className="px-5 py-4 border-b border-border-subtle flex items-start justify-between gap-4">
+              <div className="min-w-0">
+                <h2
+                  id="pull-modal-title"
+                  className="kinetic-heading text-sm text-ink flex items-center gap-2"
+                >
+                  <KineticSlashes size="xs" />
+                  Pull Model
+                </h2>
+                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-ink-muted tabular-nums">
+                  <span className="truncate max-w-[260px]" title={selectedRepo}>
+                    {selectedRepo}
+                  </span>
+                  <span aria-hidden="true" className="text-border-strong">·</span>
+                  <span className="text-ink-secondary">{pullModalFile.quant}</span>
+                  <span aria-hidden="true" className="text-border-strong">·</span>
+                  <span>{formatBytes(pullModalFile.sizeBytes)}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setPullModalFile(null)}
+                aria-label="Close pull dialog"
+                className="p-1 rounded-sm text-ink-muted hover:text-ink hover:bg-elevated transition-colors cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="p-5 space-y-4">
+              <div>
+                <label className="block text-[11px] font-medium text-ink-muted mb-1">
+                  Model Alias
+                </label>
+                <input
+                  type="text"
+                  value={pullAlias}
+                  onChange={(e) => setPullAlias(e.target.value)}
+                  placeholder={pullModalFile.suggestedAlias}
+                  className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <span className="block text-[11px] font-medium text-ink-muted">
+                  How would you like to obtain this model?
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setPullChoice('download')}
+                    className={`kinetic-card text-left rounded-sm border p-3.5 space-y-1.5 transition-colors cursor-pointer ${
+                      pullChoice === 'download'
+                        ? 'border-accent bg-accent-soft/50'
+                        : 'border-border-subtle bg-canvas/50 hover:border-accent'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
+                        <Download className="h-3.5 w-3.5 text-accent" />
+                        Download GGUF
+                      </span>
+                      {pullChoice === 'download' && (
+                        <Check className="h-3.5 w-3.5 text-accent shrink-0" />
+                      )}
+                    </div>
+                    <p className="text-[11px] text-ink-muted leading-relaxed">
+                      Saves the <code className="font-mono">.gguf</code> directly into{' '}
+                      <code className="font-mono">{config.modelsDir}</code> for offline launches and GGUF security scanning.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setPullChoice('hf-flag')}
+                    className={`kinetic-card text-left rounded-sm border p-3.5 space-y-1.5 transition-colors cursor-pointer ${
+                      pullChoice === 'hf-flag'
+                        ? 'border-accent bg-accent-soft/50'
+                        : 'border-border-subtle bg-canvas/50 hover:border-accent'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
+                        <Zap className="h-3.5 w-3.5 text-accent" />
+                        -hf Instant
+                      </span>
+                      {pullChoice === 'hf-flag' && (
+                        <Check className="h-3.5 w-3.5 text-accent shrink-0" />
+                      )}
+                    </div>
+                    <p className="text-[11px] text-ink-muted leading-relaxed">
+                      Registers <code className="font-mono">llama-server -hf</code> immediately; weights download on first load into llama.cpp&apos;s cache.
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              {pullChoice === 'download' ? (
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <GgufScanToggle
+                    enabled={Boolean(config.ggufSecurityScan)}
+                    onChange={(next) => void onToggleGgufScan(next)}
+                    compact
+                    label="Scan GGUF"
+                    title="Verify head, metadata, Jinja template, and tail before registering into models.yaml"
+                  />
+                  {hostInfo.hfCliFound && (
+                    <PillSwitch
+                      variant="pill"
+                      compact
+                      checked={useHfCli}
+                      onChange={setUseHfCli}
+                      label="Use hf-cli"
+                      title={`Download via ${hostInfo.hfCliPath} instead of direct HTTP`}
+                    />
+                  )}
+                </div>
+              ) : (
+                <p className="text-[11px] text-ink-muted leading-relaxed">
+                  Note: Pre-load GGUF security scanning is skipped for <code className="font-mono">-hf</code> entries because <code className="font-mono">llama-server</code> fetches and opens the weights directly at launch.
+                </p>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="px-5 py-3.5 border-t border-border-subtle bg-canvas/50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setPullModalFile(null)}
+                className="rounded-sm border border-border-strong bg-canvas px-3.5 py-1.5 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors disabled:opacity-45 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-4 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 whitespace-nowrap cursor-pointer"
+              >
+                {pullChoice === 'download' ? (
+                  <Download className="h-3.5 w-3.5" />
+                ) : (
+                  <Zap className="h-3.5 w-3.5" />
+                )}
+                {submitting
+                  ? 'Starting...'
+                  : pullChoice === 'download'
+                    ? 'Download GGUF'
+                    : 'Register -hf'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

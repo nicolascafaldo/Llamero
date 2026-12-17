@@ -379,18 +379,17 @@ export function ensureExtensionsDirs(): ExtensionsPaths {
     });
   }
 
-  const readmePath = path.join(paths.rootDir, 'README.txt');
+  const readmePath = path.join(paths.rootDir, 'README.md');
   if (!fs.existsSync(readmePath)) {
     fs.writeFileSync(
       readmePath,
       [
-        'Llamero Extensions',
-        '==================',
+        '# Llamero Extensions',
         '',
-        'Main config : ../llamero.jsonc',
-        'MCP servers : ./mcps/',
-        'Custom tools: ./tools/',
-        'Plugins     : ./plugins/',
+        '- **Main config**: `../llamero.jsonc`',
+        '- **MCP servers**: `./mcps/`',
+        '- **Custom tools**: `./tools/`',
+        '- **Plugins**: `./plugins/` (one `<name>/SKILL.md` folder per slash command)',
         '',
       ].join('\n'),
       'utf8'
@@ -758,7 +757,12 @@ export function scanCustomToolsFromDir(toolsDir: string): CustomToolDefinition[]
   );
 
   for (const entry of entries) {
-    if (!entry.isFile() || entry.name.startsWith('.') || entry.name.toLowerCase() === 'readme.txt') {
+    if (
+      !entry.isFile() ||
+      entry.name.startsWith('.') ||
+      entry.name.toLowerCase() === 'readme.txt' ||
+      entry.name.toLowerCase() === 'readme.md'
+    ) {
       continue;
     }
     const absPath = path.join(toolsDir, entry.name);

@@ -13,9 +13,13 @@ import {
   RefreshCw,
   CloudDownload,
   Plus,
+  ShieldCheck,
+  ShieldAlert,
+  AlertTriangle,
 } from 'lucide-react';
 import type {
   DaemonConfig,
+  GgufSecurityReport,
   HostTelemetrySnapshot,
   LocalGgufFile,
   ModelEntry,
@@ -33,6 +37,8 @@ import {
 } from '../utils/format';
 import { formatCliArgv } from '../../shared/cliArgs';
 import { KineticSlashes } from './LlameroMark';
+import { GgufSecurityPanel } from './GgufSecurityPanel';
+import { GgufScanToggle } from './GgufScanToggle';
 
 interface ModelConfigViewProps {
   config: DaemonConfig;
@@ -41,6 +47,7 @@ interface ModelConfigViewProps {
   localScan: LocalScanResult | null;
   onRescanLocal: () => Promise<void>;
   onUpdateModelsDir: (dir: string) => Promise<void>;
+  onToggleGgufScan: (enabled: boolean) => Promise<void>;
   onRegisterLocalFile: (file: LocalGgufFile) => void;
   onEditModel: (model: ModelEntry) => void;
   onDuplicateModel: (model: ModelEntry) => void;
@@ -92,6 +99,7 @@ export function ModelConfigView({
   localScan,
   onRescanLocal,
   onUpdateModelsDir,
+  onToggleGgufScan,
   onRegisterLocalFile,
   onEditModel,
   onDuplicateModel,
@@ -101,7 +109,10 @@ export function ModelConfigView({
   onUnloadActive,
   onOpenHuggingFace,
 }: ModelConfigViewProps) {
-  const [activeTab, setActiveTab] = useState<'models' | 'local' | 'swaps'>('models');
+  const [activeTab, setActiveTab] = useState<'models' | 'local' | 'security' | 'swaps'>('models');
+  const [focusedSecurityPath, setFocusedSecurityPath] = useState<string | null>(null);
+  const [scanningSinglePath, setScanningSinglePath] = useState<string | null>(null);
+  const [togglingScan, setTogglingScan] = useState(false);
   const [search, setSearch] = useState('');
   const [copiedAlias, setCopiedAlias] = useState<string | null>(null);
   const [expandedAlias, setExpandedAlias] = useState<string | null>(null);
@@ -117,8 +128,34 @@ export function ModelConfigView({
   const models = useMemo(() => Object.values(config.models), [config.models]);
   const aliases = useMemo(() => Object.keys(config.models), [config.models]);
   const localFiles = localScan?.files || [];
+  const localSecurityReports = useMemo(
+    () =>
+      localFiles
+        .map((f) => f.securityScan)
+        .filter((r): r is GgufSecurityReport => Boolean(r)),
+    [localFiles]
+  );
+  const securityByAlias = useMemo(() => {
+    const map = new Map<string, GgufSecurityReport>();
+    for (const file of localFiles) {
+      if (!file.securityScan) continue;
+      for (const alias of file.registeredAliases) {
+        map.set(alias, file.securityScan);
+      }
+    }
+    return map;
+  }, [localFiles]);
+  const flaggedSecurityCount = useMemo(
+    () => localSecurityReports.filter((r) => r.verdict !== 'clean').length,
+    [localSecurityReports]
+  );
   const activeModel = status.activeAlias ? config.models[status.activeAlias] : null;
   const activeCmdText = status.lastCommand ? formatCliArgv(status.lastCommand) : null;
+
+  const openSecurityForFile = (filePath: string) => {
+    setFocusedSecurityPath(filePath);
+    setActiveTab('security');
+  };
 
   const [quickSwapAlias, setQuickSwapAlias] = useState(aliases[0] || '');
   const resolvedSwapAlias = aliases.includes(quickSwapAlias) ? quickSwapAlias : aliases[0] || '';
@@ -200,6 +237,31 @@ export function ModelConfigView({
     }
   };
 
+  const handleToggleScanSetting = async (next: boolean) => {
+    setTogglingScan(true);
+    try {
+      await onToggleGgufScan(next);
+    } finally {
+      setTogglingScan(false);
+    }
+  };
+
+  const handleScanSingleLocalFile = async (file: LocalGgufFile) => {
+    setScanningSinglePath(file.relativePath);
+    try {
+      const res = await fetch('/api/security/gguf-scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filePath: file.relativePath, force: true }),
+      });
+      if (res.ok) {
+        await onRescanLocal();
+      }
+    } finally {
+      setScanningSinglePath(null);
+    }
+  };
+
   const stateLabel =
     status.state === 'running'
       ? 'Running'
@@ -278,6 +340,15 @@ export function ModelConfigView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <GgufScanToggle
+                enabled={Boolean(config.ggufSecurityScan)}
+                disabled={togglingScan}
+                onChange={handleToggleScanSetting}
+                compact
+                label="Scan on Load"
+                title="When enabled, verifies local .gguf head, metadata, and tail before starting llama-server"
+              />
+
               {aliases.length > 0 && (
                 <>
                   <select
@@ -314,7 +385,7 @@ export function ModelConfigView({
                 <button
                   type="button"
                   onClick={() => onEditModel(activeModel)}
-                  className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink hover:bg-elevated transition-colors whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <SlidersHorizontal className="h-3 w-3" />
                   Configure
@@ -325,7 +396,7 @@ export function ModelConfigView({
                 <button
                   type="button"
                   onClick={() => void onUnloadActive()}
-                  className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:border-status-err hover:text-status-err transition-colors whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:border-status-err hover:text-status-err transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <Square className="h-3 w-3" />
                   Unload
@@ -449,11 +520,18 @@ export function ModelConfigView({
       {/* 2. Model Presets & Local Weights */}
       <section className="space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-border-subtle">
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 overflow-x-auto">
             {(
               [
                 { id: 'models', label: `Configured Models (${models.length})` },
                 { id: 'local', label: `Local .gguf Folder (${localFiles.length})` },
+                {
+                  id: 'security',
+                  label:
+                    flaggedSecurityCount > 0
+                      ? `GGUF Security (${flaggedSecurityCount} flagged)`
+                      : `GGUF Security (${localSecurityReports.length})`,
+                },
                 { id: 'swaps', label: `Swap History (${telemetry?.swapHistory.length || 0})` },
               ] as const
             ).map((tab) => {
@@ -463,10 +541,12 @@ export function ModelConfigView({
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`px-3 py-2 text-xs border-b-2 -mb-px transition-colors whitespace-nowrap ${
+                  className={`px-3.5 py-2 text-xs border-b-2 -mb-px transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
-                      ? 'border-accent text-ink font-medium'
-                      : 'border-transparent text-ink-muted hover:text-ink'
+                      ? 'border-accent text-ink font-semibold'
+                      : tab.id === 'security' && flaggedSecurityCount > 0
+                        ? 'border-transparent text-status-err hover:text-status-err'
+                        : 'border-transparent text-ink-muted hover:text-ink'
                   }`}
                 >
                   {tab.label}
@@ -476,66 +556,76 @@ export function ModelConfigView({
           </div>
 
           {activeTab === 'models' && (
-            <div className="relative w-full sm:w-64">
+            <div className="relative w-full sm:w-64 pb-1.5 sm:pb-1">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-ink-muted" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Filter models..."
-                className="w-full rounded-md border border-border-subtle bg-surface pl-8 pr-3 py-1 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                className="w-full rounded-sm border border-border-strong bg-canvas pl-8 pr-3 py-1 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
               />
             </div>
           )}
 
           {activeTab === 'local' && (
-            <form onSubmit={handleSaveAndScanDir} className="flex items-center gap-2">
-              <input
-                type="text"
-                value={dirInput}
-                onChange={(e) => setDirInput(e.target.value)}
-                placeholder="./models"
-                className="w-48 sm:w-56 rounded-md border border-border-subtle bg-surface px-2.5 py-1 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+            <div className="flex flex-wrap items-center gap-2 pb-1.5 sm:pb-1">
+              <GgufScanToggle
+                enabled={Boolean(config.ggufSecurityScan)}
+                disabled={togglingScan}
+                onChange={handleToggleScanSetting}
+                compact
+                label="Auto-scan GGUFs"
+                title="Automatically scan discovered .gguf files when browsing the local folder"
               />
-              {window.llamadDesktop?.isDesktop && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const picked = await window.llamadDesktop?.pickDirectory(dirInput);
-                    if (picked) {
-                      setDirInput(picked);
-                      setScanning(true);
-                      try {
-                        await onUpdateModelsDir(picked);
-                        await onRescanLocal();
-                      } finally {
-                        setScanning(false);
+              <form onSubmit={handleSaveAndScanDir} className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={dirInput}
+                  onChange={(e) => setDirInput(e.target.value)}
+                  placeholder="./models"
+                  className="w-44 sm:w-52 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                />
+                {window.llamadDesktop?.isDesktop && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const picked = await window.llamadDesktop?.pickDirectory(dirInput);
+                      if (picked) {
+                        setDirInput(picked);
+                        setScanning(true);
+                        try {
+                          await onUpdateModelsDir(picked);
+                          await onRescanLocal();
+                        } finally {
+                          setScanning(false);
+                        }
                       }
-                    }
-                  }}
-                  className="rounded-md border border-border-strong bg-surface px-2.5 py-1 text-xs text-ink-secondary hover:text-ink whitespace-nowrap"
+                    }}
+                    className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-xs font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    Browse
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={scanning}
+                  className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-xs font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors whitespace-nowrap cursor-pointer"
                 >
-                  Browse
+                  <RefreshCw className={`h-3 w-3 ${scanning ? 'animate-spin' : ''}`} />
+                  {dirInput.trim() !== config.modelsDir ? 'Set & Refresh' : 'Refresh'}
                 </button>
-              )}
-              <button
-                type="submit"
-                disabled={scanning}
-                className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 py-1 text-xs text-ink-secondary hover:text-ink whitespace-nowrap"
-              >
-                <RefreshCw className={`h-3 w-3 ${scanning ? 'animate-spin' : ''}`} />
-                {dirInput.trim() !== config.modelsDir ? 'Set & Scan' : 'Scan'}
-              </button>
-            </form>
+              </form>
+            </div>
           )}
         </div>
 
         {/* Tab 1: Configured Models */}
         {activeTab === 'models' && (
-          <div className="rounded-xl border border-border-subtle bg-surface overflow-hidden">
+          <div className="kinetic-card rounded-sm border border-border-subtle bg-surface overflow-hidden">
             {filteredModels.length === 0 ? (
               <div className="px-6 py-12 text-center space-y-2">
-                <p className="text-sm font-medium text-ink">No models configured</p>
+                <p className="kinetic-heading text-sm text-ink">No models configured</p>
                 <p className="text-xs text-ink-muted">
                   Add a model configuration or pull a GGUF from Hugging Face.
                 </p>
@@ -543,14 +633,14 @@ export function ModelConfigView({
                   <button
                     type="button"
                     onClick={onCreateModel}
-                    className="rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-accent-ink hover:bg-accent-hover"
+                    className="kinetic-btn bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap cursor-pointer"
                   >
                     Add Model
                   </button>
                   <button
                     type="button"
                     onClick={onOpenHuggingFace}
-                    className="rounded-md border border-border-strong bg-canvas px-3.5 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink"
+                    className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors whitespace-nowrap cursor-pointer"
                   >
                     Pull from Hugging Face
                   </button>
@@ -600,7 +690,7 @@ export function ModelConfigView({
                                   )}
                                 </button>
                                 <div className="min-w-0">
-                                  <div className="flex items-center gap-2">
+                                  <div className="flex items-center gap-2 flex-wrap">
                                     <span className="font-mono text-xs font-semibold text-ink">
                                       {model.alias}
                                     </span>
@@ -614,6 +704,37 @@ export function ModelConfigView({
                                         Starting...
                                       </span>
                                     )}
+                                    {(() => {
+                                      const sec = securityByAlias.get(model.alias);
+                                      if (!sec) return null;
+                                      return (
+                                        <button
+                                          type="button"
+                                          onClick={() => openSecurityForFile(sec.filePath)}
+                                          className={`inline-flex items-center gap-1 text-[11px] font-medium hover:underline ${
+                                            sec.verdict === 'blocked'
+                                              ? 'text-status-err'
+                                              : sec.verdict === 'warning'
+                                                ? 'text-status-warn'
+                                                : 'text-status-ok'
+                                          }`}
+                                          title="Open GGUF head/metadata/tail security report"
+                                        >
+                                          {sec.verdict === 'blocked' ? (
+                                            <ShieldAlert className="h-3 w-3" />
+                                          ) : sec.verdict === 'warning' ? (
+                                            <AlertTriangle className="h-3 w-3" />
+                                          ) : (
+                                            <ShieldCheck className="h-3 w-3" />
+                                          )}
+                                          {sec.verdict === 'blocked'
+                                            ? 'Blocked'
+                                            : sec.verdict === 'warning'
+                                              ? 'Warning'
+                                              : 'Verified'}
+                                        </button>
+                                      );
+                                    })()}
                                   </div>
                                   <div className="mt-0.5 font-mono text-[11px] text-ink-muted truncate max-w-[260px]">
                                     {model.source === 'huggingface'
@@ -653,7 +774,7 @@ export function ModelConfigView({
                                   <button
                                     type="button"
                                     onClick={() => void onUnloadActive()}
-                                    className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:border-status-err hover:text-status-err transition-colors"
+                                    className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:border-status-err hover:text-status-err transition-colors cursor-pointer"
                                   >
                                     <Square className="h-3 w-3" />
                                     Unload
@@ -663,7 +784,7 @@ export function ModelConfigView({
                                     type="button"
                                     disabled={isStarting}
                                     onClick={() => void handleLoad(model.alias)}
-                                    className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-45 transition-colors"
+                                    className="kinetic-btn inline-flex items-center gap-1 bg-accent px-2.5 py-1 text-[11px] font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
                                   >
                                     <Play className="h-3 w-3" />
                                     {status.activeAlias && status.activeAlias !== model.alias
@@ -675,7 +796,7 @@ export function ModelConfigView({
                                 <button
                                   type="button"
                                   onClick={() => onEditModel(model)}
-                                  className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:text-ink hover:bg-elevated transition-colors"
+                                  className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors cursor-pointer"
                                 >
                                   <SlidersHorizontal className="h-3 w-3" />
                                   Configure
@@ -688,7 +809,7 @@ export function ModelConfigView({
                                       setConfirmDelete(null);
                                       void onDeleteModel(model.alias);
                                     }}
-                                    className="rounded-md bg-status-err px-2 py-1 text-[11px] font-medium text-white"
+                                    className="rounded-sm bg-status-err px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 transition-opacity cursor-pointer"
                                   >
                                     Remove
                                   </button>
@@ -696,7 +817,7 @@ export function ModelConfigView({
                                   <button
                                     type="button"
                                     onClick={() => setConfirmDelete(model.alias)}
-                                    className="p-1 rounded-md text-ink-muted hover:text-status-err hover:bg-elevated"
+                                    className="p-1.5 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated transition-colors cursor-pointer"
                                     title="Delete model preset"
                                   >
                                     <Trash2 className="h-3.5 w-3.5" />
@@ -736,7 +857,7 @@ export function ModelConfigView({
                                     </button>
                                   </div>
                                 </div>
-                                <div className="font-mono text-[11px] text-ink bg-code-bg rounded-lg px-3 py-2 overflow-x-auto whitespace-pre-wrap break-all">
+                                <div className="font-mono text-[11px] text-ink bg-code-bg rounded-sm border border-border-subtle px-3 py-2 overflow-x-auto whitespace-pre-wrap break-all">
                                   {buildClientCommandPreview(config, model)}
                                 </div>
                               </td>
@@ -754,10 +875,10 @@ export function ModelConfigView({
 
         {/* Tab 2: Local GGUF Weights */}
         {activeTab === 'local' && (
-          <div className="rounded-xl border border-border-subtle bg-surface overflow-hidden">
+          <div className="kinetic-card rounded-sm border border-border-subtle bg-surface overflow-hidden">
             {localFiles.length === 0 ? (
               <div className="px-6 py-12 text-center space-y-2.5">
-                <div className="text-sm font-medium text-ink">
+                <div className="kinetic-heading text-sm text-ink">
                   No <code className="font-mono">.gguf</code> files in{' '}
                   <code className="font-mono text-ink-secondary">
                     {localScan?.resolvedDir || config.modelsDir}
@@ -769,7 +890,7 @@ export function ModelConfigView({
                 <button
                   type="button"
                   onClick={onOpenHuggingFace}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-accent-ink hover:bg-accent-hover"
+                  className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover cursor-pointer"
                 >
                   <CloudDownload className="h-3.5 w-3.5" />
                   Browse Hugging Face
@@ -784,6 +905,7 @@ export function ModelConfigView({
                       <th className="py-2.5 px-3 font-medium">Quant</th>
                       <th className="py-2.5 px-3 text-right font-medium">Weight Size</th>
                       <th className="py-2.5 px-3 text-right font-medium">Est. VRAM</th>
+                      <th className="py-2.5 px-3 font-medium">Security Scan</th>
                       <th className="py-2.5 px-3 font-medium">Preset</th>
                       <th className="py-2.5 pl-3 pr-4 text-right font-medium">Action</th>
                     </tr>
@@ -793,8 +915,13 @@ export function ModelConfigView({
                       const firstRegistered = file.registeredAliases[0]
                         ? config.models[file.registeredAliases[0]]
                         : null;
+                      const scan = file.securityScan;
+                      const isBlocked = scan?.verdict === 'blocked';
                       return (
-                        <tr key={file.absolutePath} className="hover:bg-elevated/40">
+                        <tr
+                          key={file.absolutePath}
+                          className={isBlocked ? 'bg-status-err/5 hover:bg-status-err/10' : 'hover:bg-elevated/40'}
+                        >
                           <td className="py-3 pl-4 pr-3">
                             <div className="font-mono font-medium text-ink">{file.filename}</div>
                             <div className="font-mono text-[11px] text-ink-muted">
@@ -811,6 +938,50 @@ export function ModelConfigView({
                             ~{file.estimatedVramGb} GB
                           </td>
                           <td className="py-3 px-3 whitespace-nowrap">
+                            {scan ? (
+                              <button
+                                type="button"
+                                onClick={() => openSecurityForFile(scan.filePath)}
+                                className={`inline-flex items-center gap-1.5 text-xs font-medium hover:underline ${
+                                  scan.verdict === 'blocked'
+                                    ? 'text-status-err'
+                                    : scan.verdict === 'warning'
+                                      ? 'text-status-warn'
+                                      : 'text-status-ok'
+                                }`}
+                                title="View head, metadata, and tail scan details"
+                              >
+                                {scan.verdict === 'blocked' ? (
+                                  <ShieldAlert className="h-3.5 w-3.5" />
+                                ) : scan.verdict === 'warning' ? (
+                                  <AlertTriangle className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ShieldCheck className="h-3.5 w-3.5" />
+                                )}
+                                {scan.verdict === 'blocked'
+                                  ? 'Blocked'
+                                  : scan.verdict === 'warning'
+                                    ? 'Warning'
+                                    : 'Clean'}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={scanningSinglePath === file.relativePath}
+                                onClick={() => void handleScanSingleLocalFile(file)}
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-ink-secondary hover:text-accent disabled:opacity-50"
+                                title="Scan this .gguf file's head, metadata, and tail on demand"
+                              >
+                                <RefreshCw
+                                  className={`h-3 w-3 ${
+                                    scanningSinglePath === file.relativePath ? 'animate-spin' : ''
+                                  }`}
+                                />
+                                {scanningSinglePath === file.relativePath ? 'Scanning...' : 'Scan file'}
+                              </button>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap">
                             {file.registeredAliases.length > 0 ? (
                               <span className="text-status-ok font-mono">
                                 {file.registeredAliases.join(', ')}
@@ -820,11 +991,20 @@ export function ModelConfigView({
                             )}
                           </td>
                           <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
-                            {firstRegistered ? (
+                            {isBlocked && scan ? (
+                              <button
+                                type="button"
+                                onClick={() => openSecurityForFile(scan.filePath)}
+                                className="inline-flex items-center gap-1 rounded-sm border border-status-err/55 bg-status-err/10 px-2.5 py-1 text-[11px] font-medium text-status-err hover:bg-status-err hover:text-white transition-colors cursor-pointer"
+                              >
+                                <ShieldAlert className="h-3 w-3" />
+                                Inspect
+                              </button>
+                            ) : firstRegistered ? (
                               <button
                                 type="button"
                                 onClick={() => onEditModel(firstRegistered)}
-                                className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:text-ink"
+                                className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors cursor-pointer"
                               >
                                 <SlidersHorizontal className="h-3 w-3" />
                                 Configure
@@ -833,7 +1013,7 @@ export function ModelConfigView({
                               <button
                                 type="button"
                                 onClick={() => onRegisterLocalFile(file)}
-                                className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-ink hover:bg-accent-hover"
+                                className="kinetic-btn inline-flex items-center gap-1 bg-accent px-2.5 py-1 text-[11px] font-semibold text-accent-ink hover:bg-accent-hover cursor-pointer"
                               >
                                 <Plus className="h-3 w-3" />
                                 Register
@@ -850,9 +1030,21 @@ export function ModelConfigView({
           </div>
         )}
 
-        {/* Tab 3: Swap History */}
+        {/* Tab 3: GGUF Binary Security Scanner */}
+        {activeTab === 'security' && (
+          <GgufSecurityPanel
+            modelsDir={config.modelsDir}
+            scanEnabled={Boolean(config.ggufSecurityScan)}
+            onToggleScan={handleToggleScanSetting}
+            initialReports={localSecurityReports}
+            focusedFilePath={focusedSecurityPath}
+            onRescanLocal={onRescanLocal}
+          />
+        )}
+
+        {/* Tab 4: Swap History */}
         {activeTab === 'swaps' && (
-          <div className="rounded-xl border border-border-subtle bg-surface overflow-hidden">
+          <div className="kinetic-card rounded-sm border border-border-subtle bg-surface overflow-hidden">
             {!telemetry || telemetry.swapHistory.length === 0 ? (
               <div className="px-6 py-12 text-center text-xs text-ink-muted">
                 No model switches recorded yet. Load a model above to inspect swap timings.

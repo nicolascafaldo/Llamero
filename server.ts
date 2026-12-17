@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import type { DaemonConfig, ModelEntry, PullMethod } from './shared/types.ts';
@@ -12,6 +14,7 @@ import {
   loadRawYamlFromDisk,
   normalizeModelEntry,
   parseAndSaveRawYaml,
+  resolveLocalModelPath,
   sanitizeAlias,
   saveConfigToDisk,
 } from './server/configStore.ts';
@@ -24,9 +27,16 @@ import {
 } from './server/hfService.ts';
 import { TelemetryCollector } from './server/telemetry.ts';
 import { scanLocalGgufFiles } from './server/localScanner.ts';
+import {
+  clearGgufScanCache,
+  getCachedGgufScan,
+  inspectGgufBuffers,
+  scanGgufFile,
+} from './server/ggufSecurityScanner.ts';
 import { McpManager } from './server/mcpManager.ts';
 import { AgentOrchestrator } from './server/agentOrchestrator.ts';
 import { loadHarnessConfig } from './server/harnessStore.ts';
+import { BackendBuilder, isValidComputeBackend } from './server/backendBuilder.ts';
 import {
   OAUTH_STATE_COOKIE,
   OAuthManager,
@@ -47,6 +57,11 @@ import {
   searchWorkspaceText,
   writeWorkspaceFile,
 } from './server/workspaceService.ts';
+import {
+  getBrowserEnvironmentInfo,
+  launchUrlInBrowser,
+} from './server/browserService.ts';
+import { NetworkManager } from './server/networkManager.ts';
 import type { AgentMode, ArtifactType, HarnessConfig } from './shared/harnessTypes.ts';
 import type { ModelProviderId } from './shared/oauthTypes.ts';
 
@@ -78,11 +93,21 @@ async function startServer() {
   const oauthManager = new OAuthManager(PORT);
   const mcpManager = new McpManager(initialHarnessCfg.mcpServers, oauthManager);
   const orchestrator = new AgentOrchestrator(lifecycle, mcpManager, PORT);
+  const backendBuilder = new BackendBuilder(
+    initialConfig.llamaServerBin,
+    initialHarnessCfg.computeBackend
+  );
+  const networkManager = new NetworkManager(PORT, (level, source, message) =>
+    lifecycle.addLog(level, source, message)
+  );
 
   lifecycle.on('status', (status) => broadcastSse('status', status));
   lifecycle.on('log', (entry) => broadcastSse('log', entry));
   lifecycle.on('logs-cleared', () => broadcastSse('logs-cleared', {}));
-  lifecycle.on('config', (cfg) => broadcastSse('config', { config: cfg, rawYaml: loadRawYamlFromDisk() }));
+  lifecycle.on('config', (cfg) => {
+    broadcastSse('config', { config: cfg, rawYaml: loadRawYamlFromDisk() });
+    backendBuilder.refresh(cfg.llamaServerBin, orchestrator.getConfig().computeBackend);
+  });
   lifecycle.on('swap-event', (evt: { fromAlias: string | null; toAlias: string | null; reason: string; durationMs: number }) => {
     telemetry.recordSwapEvent(evt);
     latestTelemetry = telemetry.sample(lifecycle.getStatus().pid);
@@ -94,11 +119,45 @@ async function startServer() {
   orchestrator.on('session-deleted', (payload) => broadcastSse('session-deleted', payload));
   orchestrator.on('harness-config', (cfg) => broadcastSse('harness-config', cfg));
   orchestrator.on('approvals-update', (list) => broadcastSse('approvals-update', list));
+  orchestrator.on('questions-update', (list) => broadcastSse('questions-update', list));
   mcpManager.on('update', (runtimes) => broadcastSse('mcp-update', runtimes));
+  backendBuilder.on('update', (state) => broadcastSse('backend-build', state));
+  networkManager.on('update', (snapshot) => broadcastSse('network-update', snapshot));
   oauthManager.on('update', (snapshot) => {
     broadcastSse('oauth-update', snapshot);
     broadcastSse('mcp-update', mcpManager.listRuntimes());
   });
+
+  // Remote-tunnel bearer token enforcement for OpenAI/Ollama inference endpoints (/v1/*, /api/tags, /api/ps)
+  app.use(['/v1', '/api/tags', '/api/ps'], (req, res, next) => {
+    const allowed = networkManager.verifyIncomingRequest(
+      req.socket.remoteAddress || req.ip,
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+      typeof req.headers['x-llamero-token'] === 'string'
+        ? req.headers['x-llamero-token']
+        : undefined
+    );
+    if (!allowed) {
+      res.status(401).json({
+        error: {
+          message: 'Remote tunnel authentication required. Provide Authorization: Bearer <token>.',
+          type: 'authentication_error',
+        },
+      });
+      return;
+    }
+    next();
+  });
+
+  // Auto-reconnect previously connected MCP servers in background on startup
+  const persistedMcps = initialHarnessCfg.connectedMcpIds || [];
+  if (persistedMcps.length > 0) {
+    void Promise.allSettled(
+      persistedMcps
+        .filter((id) => Boolean(initialHarnessCfg.mcpServers[id]?.enabled))
+        .map((id) => mcpManager.connectServer(id))
+    );
+  }
 
   const telemetryTimer = setInterval(() => {
     latestTelemetry = telemetry.sample(lifecycle.getStatus().pid);
@@ -390,6 +449,7 @@ async function startServer() {
     sseClients.add(res);
     res.write(`event: status\ndata: ${JSON.stringify(lifecycle.getStatus())}\n\n`);
     res.write(`event: telemetry\ndata: ${JSON.stringify(latestTelemetry)}\n\n`);
+    res.write(`event: backend-build\ndata: ${JSON.stringify(backendBuilder.getState())}\n\n`);
 
     const keepalive = setInterval(() => {
       if (!res.writableEnded) {
@@ -419,6 +479,223 @@ async function startServer() {
 
   app.get('/api/local-ggufs', (_req, res) => {
     res.json(scanLocalGgufFiles(lifecycle.getConfig()));
+  });
+
+  // =========================================================================
+  // 2b. Automated GGUF Binary Security Scanner API (/api/security/*)
+  // =========================================================================
+
+  const collectAllGgufSecurityReports = (cfg: DaemonConfig, force = false) => {
+    const verdictRank = { blocked: 0, warning: 1, clean: 2 } as const;
+    const seenRealPaths = new Set<string>();
+    const reports = [] as ReturnType<typeof scanGgufFile>[];
+    const allowActiveRead = force || cfg.ggufSecurityScan;
+
+    const localScan = scanLocalGgufFiles(cfg);
+    for (const file of localScan.files) {
+      try {
+        const real = fs.realpathSync(file.absolutePath);
+        if (seenRealPaths.has(real)) continue;
+        seenRealPaths.add(real);
+        const report = force
+          ? scanGgufFile(file.absolutePath, { force: true, displayPath: file.relativePath })
+          : allowActiveRead
+            ? file.securityScan || scanGgufFile(file.absolutePath, { displayPath: file.relativePath })
+            : file.securityScan || getCachedGgufScan(file.absolutePath);
+        if (report) {
+          reports.push(report);
+        }
+      } catch {
+        // skip unreadable file
+      }
+    }
+
+    for (const model of Object.values(cfg.models)) {
+      if (model.source !== 'local' || !model.ggufPath) continue;
+      try {
+        const resolved = resolveLocalModelPath(model.ggufPath, cfg.modelsDir);
+        const abs = path.isAbsolute(resolved) ? resolved : path.resolve(process.cwd(), resolved);
+        if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+        const real = fs.realpathSync(abs);
+        if (seenRealPaths.has(real)) continue;
+        seenRealPaths.add(real);
+        const report = allowActiveRead
+          ? scanGgufFile(abs, { force, displayPath: model.ggufPath })
+          : getCachedGgufScan(abs);
+        if (report) {
+          reports.push(report);
+        }
+      } catch {
+        // skip missing or unreadable file
+      }
+    }
+
+    reports.sort((a, b) => {
+      const rankDiff = verdictRank[a.verdict] - verdictRank[b.verdict];
+      if (rankDiff !== 0) return rankDiff;
+      return a.filename.localeCompare(b.filename);
+    });
+
+    return {
+      modelsDir: cfg.modelsDir,
+      enabled: cfg.ggufSecurityScan,
+      reports,
+    };
+  };
+
+  app.get('/api/security/gguf-scans', (_req, res) => {
+    res.json(collectAllGgufSecurityReports(lifecycle.getConfig(), false));
+  });
+
+  app.post('/api/security/gguf-scan', (req, res) => {
+    try {
+      const cfg = lifecycle.getConfig();
+      const body = (req.body || {}) as { alias?: string; filePath?: string; force?: boolean };
+
+      if (typeof body.alias === 'string' && body.alias.trim()) {
+        const alias = sanitizeAlias(body.alias.trim());
+        const model = cfg.models[alias];
+        if (!model || model.source !== 'local' || !model.ggufPath) {
+          res.status(404).json({ error: `Local model "${alias}" not found in models.yaml.` });
+          return;
+        }
+        const resolved = resolveLocalModelPath(model.ggufPath, cfg.modelsDir);
+        const abs = path.isAbsolute(resolved) ? resolved : path.resolve(process.cwd(), resolved);
+        if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+          res.status(404).json({ error: `GGUF file for "${alias}" does not exist on disk: ${abs}` });
+          return;
+        }
+        const report = scanGgufFile(abs, { force: true, displayPath: model.ggufPath });
+        lifecycle.addLog(
+          report.verdict === 'blocked' ? 'error' : report.verdict === 'warning' ? 'warn' : 'info',
+          'gguf-security',
+          `Scanned "${report.filename}" (alias=${alias}) -> ${report.verdict.toUpperCase()} (${report.findings.length} finding(s), ${report.scanDurationMs}ms).`
+        );
+        res.json({ report });
+        return;
+      }
+
+      if (typeof body.filePath === 'string' && body.filePath.trim()) {
+        const rawTarget = body.filePath.trim();
+        const baseDir = path.resolve(process.cwd(), cfg.modelsDir || './models');
+        if (!fs.existsSync(baseDir)) {
+          res.status(404).json({ error: `Configured models directory does not exist: ${cfg.modelsDir}` });
+          return;
+        }
+        const realBaseDir = fs.realpathSync(baseDir);
+        const candidateAbs = path.isAbsolute(rawTarget)
+          ? path.resolve(rawTarget)
+          : path.resolve(process.cwd(), rawTarget);
+
+        if (!candidateAbs.toLowerCase().endsWith('.gguf') || !fs.existsSync(candidateAbs)) {
+          res.status(404).json({ error: 'Target .gguf file not found.' });
+          return;
+        }
+        const lstat = fs.lstatSync(candidateAbs);
+        if (lstat.isSymbolicLink() || !lstat.isFile()) {
+          res.status(403).json({ error: 'Symlinks and non-regular files are not permitted.' });
+          return;
+        }
+        const realTarget = fs.realpathSync(candidateAbs);
+        if (!realTarget.startsWith(realBaseDir + path.sep)) {
+          res.status(403).json({ error: 'Target file must reside inside the configured models directory.' });
+          return;
+        }
+
+        const relToCwd = path.relative(process.cwd(), realTarget);
+        const displayPath =
+          !relToCwd.startsWith('..') && !path.isAbsolute(relToCwd)
+            ? `./${relToCwd.split(path.sep).join('/')}`
+            : realTarget;
+        const report = scanGgufFile(realTarget, { force: true, displayPath });
+        lifecycle.addLog(
+          report.verdict === 'blocked' ? 'error' : report.verdict === 'warning' ? 'warn' : 'info',
+          'gguf-security',
+          `Scanned "${report.filename}" -> ${report.verdict.toUpperCase()} (${report.findings.length} finding(s), ${report.scanDurationMs}ms).`
+        );
+        res.json({ report });
+        return;
+      }
+
+      clearGgufScanCache();
+      const result = collectAllGgufSecurityReports(cfg, true);
+      lifecycle.addLog(
+        'info',
+        'gguf-security',
+        `Rescanned ${result.reports.length} local GGUF file(s) in ${cfg.modelsDir}.`
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'GGUF scan failed.' });
+    }
+  });
+
+  app.post('/api/security/gguf-inspect-slices', (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        filename?: unknown;
+        fileSizeBytes?: unknown;
+        headBase64?: unknown;
+        tailBase64?: unknown;
+        tailOffset?: unknown;
+      };
+
+      const rawName = typeof body.filename === 'string' ? body.filename.trim() : '';
+      const safeName = path.basename(rawName).slice(0, 255);
+      if (!safeName || !safeName.toLowerCase().endsWith('.gguf')) {
+        res.status(400).json({ error: 'Filename must be a valid .gguf file.' });
+        return;
+      }
+
+      const fileSizeBytes = typeof body.fileSizeBytes === 'number' ? Math.floor(body.fileSizeBytes) : -1;
+      const tailOffset = typeof body.tailOffset === 'number' ? Math.floor(body.tailOffset) : -1;
+      if (
+        !Number.isSafeInteger(fileSizeBytes) ||
+        fileSizeBytes < 0 ||
+        fileSizeBytes > 2_000_000_000_000 ||
+        !Number.isSafeInteger(tailOffset) ||
+        tailOffset < 0 ||
+        tailOffset > fileSizeBytes
+      ) {
+        res.status(400).json({ error: 'Invalid file size or tail offset.' });
+        return;
+      }
+
+      if (typeof body.headBase64 !== 'string' || typeof body.tailBase64 !== 'string') {
+        res.status(400).json({ error: 'headBase64 and tailBase64 buffers are required.' });
+        return;
+      }
+      if (body.headBase64.length > 6_000_000 || body.tailBase64.length > 400_000) {
+        res.status(413).json({ error: 'Inspection slice exceeds maximum allowed size (4 MiB head / 256 KiB tail).' });
+        return;
+      }
+
+      const headBuf = Buffer.from(body.headBase64, 'base64');
+      const tailBuf = Buffer.from(body.tailBase64, 'base64');
+      if (headBuf.length > 4 * 1024 * 1024 || tailBuf.length > 256 * 1024) {
+        res.status(413).json({ error: 'Decoded slice exceeds maximum allowed size.' });
+        return;
+      }
+
+      const report = inspectGgufBuffers({
+        filename: safeName,
+        filePath: `local-upload://${safeName}`,
+        fileSizeBytes,
+        headBuf,
+        tailBuf,
+        tailOffset,
+      });
+
+      lifecycle.addLog(
+        report.verdict === 'blocked' ? 'error' : report.verdict === 'warning' ? 'warn' : 'info',
+        'gguf-security',
+        `Inspected "${safeName}" (${(fileSizeBytes / (1024 * 1024)).toFixed(1)} MiB) -> ${report.verdict.toUpperCase()} (${report.findings.length} finding(s), ${report.scanDurationMs}ms).`
+      );
+
+      res.json({ report });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to inspect GGUF slices.' });
+    }
   });
 
   app.post('/api/models', (req, res) => {
@@ -529,6 +806,10 @@ async function startServer() {
           patch.executionMode === 'auto' || patch.executionMode === 'live' || patch.executionMode === 'harness'
             ? patch.executionMode
             : current.executionMode,
+        ggufSecurityScan:
+          typeof patch.ggufSecurityScan === 'boolean'
+            ? patch.ggufSecurityScan
+            : current.ggufSecurityScan,
       };
       const rawYaml = saveConfigToDisk(merged);
       const reloaded = loadConfigFromDisk();
@@ -536,7 +817,7 @@ async function startServer() {
       lifecycle.addLog(
         'info',
         'config',
-        `Updated daemon settings (mode=${reloaded.executionMode}, keep_alive=${reloaded.defaultKeepAliveSec}s, port=${reloaded.upstreamPort}).`
+        `Updated daemon settings (mode=${reloaded.executionMode}, keep_alive=${reloaded.defaultKeepAliveSec}s, port=${reloaded.upstreamPort}, gguf_scan=${reloaded.ggufSecurityScan ? 'on' : 'off'}).`
       );
       res.json({ config: reloaded, rawYaml, status: lifecycle.getStatus() });
     } catch (err) {
@@ -579,6 +860,7 @@ async function startServer() {
         return;
       }
       await lifecycle.ensureModelReady(alias, 'manual_load');
+      orchestrator.syncActiveModelAlias(alias);
       res.json({ status: lifecycle.getStatus() });
     } catch (err) {
       res.status(500).json({
@@ -589,8 +871,89 @@ async function startServer() {
   });
 
   app.post('/api/lifecycle/unload', async (_req, res) => {
+    orchestrator.handleModelUnloaded();
     await lifecycle.unloadActive('manual_unload');
     res.json({ status: lifecycle.getStatus() });
+  });
+
+  // Compute Backend Detection, Rebuild & Self-Restart
+  app.get('/api/runtime/backend', (_req, res) => {
+    const state = backendBuilder.refresh(
+      lifecycle.getConfig().llamaServerBin,
+      orchestrator.getConfig().computeBackend
+    );
+    res.json(state);
+  });
+
+  app.post('/api/runtime/backend/rebuild', (req, res) => {
+    const targetBackend = req.body?.backend;
+    const customSourceDir = typeof req.body?.sourceDir === 'string' ? req.body.sourceDir : undefined;
+    if (!isValidComputeBackend(targetBackend)) {
+      res.status(400).json({
+        error: 'Backend must be one of: vulkan, rocm, cuda, sycl, metal, cpu.',
+      });
+      return;
+    }
+    if (backendBuilder.getState().status === 'running') {
+      res.status(409).json({ error: 'A backend rebuild is already in progress.' });
+      return;
+    }
+
+    const currentCfg = lifecycle.getConfig();
+    void backendBuilder.rebuildBackend({
+      targetBackend,
+      currentLlamaBin: currentCfg.llamaServerBin,
+      customSourceDir,
+      onBeforeBuildUnload: async () => {
+        orchestrator.handleModelUnloaded();
+        await lifecycle.unloadActive('backend_rebuild');
+      },
+      onBuildSucceeded: (newBinaryPath, builtBackend) => {
+        const latest = lifecycle.getConfig();
+        const updated: DaemonConfig = {
+          ...latest,
+          llamaServerBin: newBinaryPath,
+        };
+        saveConfigToDisk(updated);
+        lifecycle.updateConfig(updated);
+        orchestrator.updateConfig({ computeBackend: builtBackend });
+        lifecycle.addLog(
+          'lifecycle',
+          'backend',
+          `Rebuilt llama-server for ${builtBackend.toUpperCase()} at ${newBinaryPath}`
+        );
+      },
+    });
+
+    res.json({ started: true, state: backendBuilder.getState() });
+  });
+
+  app.post('/api/runtime/backend/cancel', (_req, res) => {
+    backendBuilder.cancelBuild();
+    res.json({ state: backendBuilder.getState() });
+  });
+
+  app.post('/api/runtime/restart', (_req, res) => {
+    res.json({ restarting: true });
+    setTimeout(async () => {
+      try {
+        orchestrator.handleModelUnloaded();
+        mcpManager.shutdownAll();
+        await lifecycle.unloadActive('app_restart');
+        httpServer.close(() => {
+          const child = spawn(process.execPath, process.argv.slice(1), {
+            cwd: process.cwd(),
+            env: process.env,
+            detached: true,
+            stdio: 'ignore',
+          });
+          child.unref();
+          process.exit(0);
+        });
+      } catch {
+        process.exit(0);
+      }
+    }, 250);
   });
 
   app.delete('/api/logs', (_req, res) => {
@@ -641,6 +1004,7 @@ async function startServer() {
         alias?: string;
         method?: PullMethod;
         sizeBytes?: number;
+        scanAfterPull?: boolean;
       };
       const method: PullMethod =
         body.method === 'direct-http' || body.method === 'huggingface-cli' ? body.method : 'hf-flag';
@@ -654,6 +1018,7 @@ async function startServer() {
         method,
         sizeBytes: typeof body.sizeBytes === 'number' ? body.sizeBytes : 0,
         hfCliPath: lifecycle.getStatus().hostInfo.hfCliPath,
+        scanAfterPull: typeof body.scanAfterPull === 'boolean' ? body.scanAfterPull : undefined,
       });
 
       res.json({ job });
@@ -677,6 +1042,7 @@ async function startServer() {
       sessions: orchestrator.listSessions(),
       mcpRuntimes: mcpManager.listRuntimes(),
       pendingApprovals: orchestrator.listPendingApprovals(),
+      pendingQuestions: orchestrator.listPendingQuestions(),
       oauth: oauthManager.getSnapshot(),
     });
   });
@@ -709,8 +1075,8 @@ async function startServer() {
     const host = (req.headers.host || '').toLowerCase();
     const isLoopback = host.startsWith('127.0.0.1') || host.startsWith('localhost');
     const explicitDesktop = req.body?.desktop === true;
-    const noRemoteAppUrl = !process.env['APP_URL'] || process.env['APP_URL'] === 'MY_APP_URL';
-    return isLoopback && explicitDesktop && noRemoteAppUrl;
+    const noRemotePublicUrl = !process.env['LLAMERO_PUBLIC_URL']?.trim();
+    return isLoopback && explicitDesktop && noRemotePublicUrl;
   };
 
   app.get('/api/oauth/state', (_req, res) => {
@@ -741,6 +1107,7 @@ async function startServer() {
     if (!checkOAuthOrigin(req, res)) return;
     oauthManager.clearMcpAuth(req.params.id);
     mcpManager.disconnectServer(req.params.id);
+    orchestrator.setMcpConnectedPersisted(req.params.id, false);
     res.json({ ok: true, oauth: oauthManager.getSnapshot() });
   });
 
@@ -803,9 +1170,16 @@ async function startServer() {
       });
 
       if (result.kind === 'mcp') {
-        void mcpManager.connectServer(result.targetId).catch(() => {
-          // status/error surfaced via SSE
-        });
+        void mcpManager
+          .connectServer(result.targetId)
+          .then((rt) => {
+            if (rt.status === 'connected') {
+              orchestrator.setMcpConnectedPersisted(result.targetId, true);
+            }
+          })
+          .catch(() => {
+            // status/error surfaced via SSE
+          });
       }
 
       res
@@ -945,6 +1319,32 @@ async function startServer() {
     }
   });
 
+  app.get('/api/workspace/browser/info', (_req, res) => {
+    try {
+      res.json(getBrowserEnvironmentInfo());
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Could not detect system default browser.',
+      });
+    }
+  });
+
+  app.post('/api/workspace/browser/open', (req, res) => {
+    try {
+      const url = typeof req.body?.url === 'string' ? req.body.url : '';
+      const browserId =
+        typeof req.body?.browserId === 'string' && req.body.browserId.trim()
+          ? req.body.browserId.trim()
+          : 'system-default';
+      const result = launchUrlInBrowser(url, browserId);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Could not open URL in browser.',
+      });
+    }
+  });
+
   app.post('/api/sessions', (req, res) => {
     try {
       const body = req.body as {
@@ -1075,9 +1475,49 @@ async function startServer() {
     res.json({ ok });
   });
 
+  app.post('/api/questions/:id', (req, res) => {
+    const skipped = Boolean(req.body?.skipped);
+    const rawAnswers: unknown[] = Array.isArray(req.body?.answers) ? req.body.answers : [];
+    if (!skipped && !Array.isArray(req.body?.answers)) {
+      res.status(400).json({ error: 'Answers array is required unless skipped is true.' });
+      return;
+    }
+    const sanitizedAnswers = rawAnswers
+      .slice(0, 12)
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item) => ({
+        questionId: String(item.questionId || '').trim().slice(0, 64),
+        question: String(item.question || '').trim().slice(0, 400),
+        selectedOptions: Array.isArray(item.selectedOptions)
+          ? (item.selectedOptions as unknown[])
+              .slice(0, 10)
+              .filter((o): o is string => typeof o === 'string')
+              .map((o) => o.trim().slice(0, 200))
+              .filter(Boolean)
+          : [],
+        customAnswer:
+          typeof item.customAnswer === 'string' && item.customAnswer.trim()
+            ? item.customAnswer.trim().slice(0, 2000)
+            : undefined,
+      }));
+
+    const ok = orchestrator.resolveQuestion(req.params.id, {
+      answers: sanitizedAnswers,
+      skipped,
+    });
+    if (!ok) {
+      res.status(404).json({ error: 'Pending question not found or already resolved.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
   app.post('/api/mcp/:id/connect', async (req, res) => {
     try {
       const runtime = await mcpManager.connectServer(req.params.id);
+      if (runtime.status === 'connected') {
+        orchestrator.setMcpConnectedPersisted(req.params.id, true);
+      }
       res.json({ runtime, runtimes: mcpManager.listRuntimes() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'MCP connect failed.' });
@@ -1086,14 +1526,240 @@ async function startServer() {
 
   app.post('/api/mcp/:id/disconnect', (req, res) => {
     mcpManager.disconnectServer(req.params.id);
+    orchestrator.setMcpConnectedPersisted(req.params.id, false);
     res.json({ runtimes: mcpManager.listRuntimes() });
   });
+
+  // =========================================================================
+  // 4b. Network, WireGuard Tunnels, Tor Bridges & VPN Services
+  // =========================================================================
+
+  app.get('/api/network/state', (_req, res) => {
+    res.json(networkManager.getSnapshot());
+  });
+
+  app.post('/api/network/rescan', (_req, res) => {
+    res.json(networkManager.rescanHostTools());
+  });
+
+  app.patch('/api/network/wireguard/config', (req, res) => {
+    try {
+      res.json(networkManager.updateWireGuardConfig(req.body || {}));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid WireGuard config.' });
+    }
+  });
+
+  app.post('/api/network/wireguard/keys/regenerate', (_req, res) => {
+    try {
+      res.json(networkManager.regenerateWireGuardServerKeys());
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Key regeneration failed.' });
+    }
+  });
+
+  app.post('/api/network/wireguard/up', async (_req, res) => {
+    try {
+      res.json(await networkManager.bringWireGuardUp());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not start WireGuard tunnel.' });
+    }
+  });
+
+  app.post('/api/network/wireguard/down', async (_req, res) => {
+    try {
+      res.json(await networkManager.bringWireGuardDown());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not stop WireGuard tunnel.' });
+    }
+  });
+
+  app.post('/api/network/wireguard/peers', (req, res) => {
+    try {
+      const result = networkManager.addWireGuardPeer(req.body || {});
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not add WireGuard peer.' });
+    }
+  });
+
+  app.patch('/api/network/wireguard/peers/:id', (req, res) => {
+    try {
+      res.json(networkManager.updateWireGuardPeer(req.params.id, req.body || {}));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update peer.' });
+    }
+  });
+
+  app.delete('/api/network/wireguard/peers/:id', (req, res) => {
+    try {
+      res.json(networkManager.deleteWireGuardPeer(req.params.id));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not delete peer.' });
+    }
+  });
+
+  app.get('/api/network/wireguard/peers/:id/config', async (req, res) => {
+    try {
+      const bundle = await networkManager.buildPeerClientBundle(req.params.id);
+      res.json(bundle);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Peer not found.' });
+    }
+  });
+
+  app.get('/api/network/export/:kind', (req, res) => {
+    const kind = req.params.kind;
+    if (kind === 'wg-server') {
+      res.json({
+        filename: `${networkManager.getSnapshot().wireguard.config.interfaceName}.conf`,
+        content: networkManager.renderWireGuardServerConfig(true),
+      });
+      return;
+    }
+    if (kind === 'wg-systemd') {
+      res.json({
+        filename: 'llamero-wg.service',
+        content: networkManager.exportWireGuardSystemdUnit(),
+      });
+      return;
+    }
+    if (kind === 'torrc') {
+      res.json({
+        filename: 'torrc',
+        content: networkManager.renderTorrc(),
+      });
+      return;
+    }
+    res.status(404).json({ error: 'Unknown export target.' });
+  });
+
+  app.patch('/api/network/tor/config', (req, res) => {
+    try {
+      res.json(networkManager.updateTorConfig(req.body || {}));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid Tor configuration.' });
+    }
+  });
+
+  app.post('/api/network/tor/bridges', (req, res) => {
+    try {
+      const rawText = typeof req.body?.rawText === 'string' ? req.body.rawText : '';
+      const label = typeof req.body?.label === 'string' ? req.body.label : undefined;
+      res.json(networkManager.addTorBridges(rawText, label));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid Tor bridge line.' });
+    }
+  });
+
+  app.patch('/api/network/tor/bridges/:id', (req, res) => {
+    try {
+      const enabled = Boolean(req.body?.enabled);
+      res.json(networkManager.toggleTorBridge(req.params.id, enabled));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update Tor bridge.' });
+    }
+  });
+
+  app.delete('/api/network/tor/bridges/:id', (req, res) => {
+    try {
+      res.json(networkManager.deleteTorBridge(req.params.id));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not remove Tor bridge.' });
+    }
+  });
+
+  app.post('/api/network/tor/start', (_req, res) => {
+    try {
+      res.json(networkManager.startTor());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not start Tor.' });
+    }
+  });
+
+  app.post('/api/network/tor/stop', (_req, res) => {
+    res.json(networkManager.stopTor());
+  });
+
+  app.post('/api/network/tor/newnym', async (_req, res) => {
+    try {
+      res.json(await networkManager.requestTorNewCircuit());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not request new Tor circuit.' });
+    }
+  });
+
+  app.post('/api/network/vpn/profiles', (req, res) => {
+    try {
+      res.json(networkManager.createVpnProfile(req.body || {}));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not save VPN profile.' });
+    }
+  });
+
+  app.delete('/api/network/vpn/profiles/:id', (req, res) => {
+    try {
+      res.json(networkManager.deleteVpnProfile(req.params.id));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not delete VPN profile.' });
+    }
+  });
+
+  app.post('/api/network/vpn/profiles/:id/connect', async (req, res) => {
+    try {
+      res.json(await networkManager.connectVpn(req.params.id));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not connect VPN.' });
+    }
+  });
+
+  app.post('/api/network/vpn/disconnect', async (_req, res) => {
+    try {
+      res.json(await networkManager.disconnectVpn());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not disconnect VPN.' });
+    }
+  });
+
+  app.patch('/api/network/routing', (req, res) => {
+    try {
+      res.json(networkManager.updateRoutingPolicy(req.body || {}));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid routing policy.' });
+    }
+  });
+
+  app.post('/api/network/routing/token/generate', (_req, res) => {
+    try {
+      res.json(networkManager.generateRemoteAccessToken());
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not generate token.' });
+    }
+  });
+
+  app.delete('/api/network/routing/token', (_req, res) => {
+    res.json(networkManager.revokeRemoteAccessToken());
+  });
+
+  // =========================================================================
+  // 4c. Optional Hosted Public Website Routes (omitted in standalone app builds)
+  // =========================================================================
+  if (process.env.LLAMERO_STANDALONE_APP !== 'true') {
+    const { registerPublicWebsiteRoutes } = await import('./website/serverRoutes.ts');
+    registerPublicWebsiteRoutes(app, orchestrator, lifecycle);
+  }
 
   // =========================================================================
   // 5. Vite Dev Middleware / Static Production Assets
   // =========================================================================
 
-  if (!IS_PROD) {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const useStaticDist =
+    IS_PROD ||
+    (!fs.existsSync(path.resolve(process.cwd(), 'vite.config.ts')) &&
+      fs.existsSync(path.join(distDir, 'index.html')));
+
+  if (!useStaticDist) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1101,7 +1767,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
@@ -1113,6 +1778,7 @@ async function startServer() {
   });
 
   const handleExit = async () => {
+    networkManager.shutdown();
     mcpManager.shutdownAll();
     await lifecycle.shutdown();
     httpServer.close(() => process.exit(0));

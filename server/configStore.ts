@@ -7,6 +7,10 @@ import type {
   ModelEntry,
   LlamaServerArgs,
   ModelCapability,
+  KvCacheType,
+  LoadModeType,
+  LazyModeType,
+  FlashAttnMode,
 } from '../shared/types.ts';
 import {
   filterProxyManagedFlags,
@@ -14,6 +18,13 @@ import {
   hasExplicitFlag,
   tokenizeCliArgs,
 } from '../shared/cliArgs.ts';
+import {
+  KV_CACHE_TYPES,
+  LAZY_MODES,
+  LOAD_MODES,
+  migrateDeprecatedLlamaFlags,
+  serializeExtraFlagMap,
+} from '../shared/llamaFlags.ts';
 
 export const CONFIG_FILE_PATH = path.resolve(process.cwd(), 'models.yaml');
 
@@ -28,20 +39,31 @@ export function createDefaultLlamaArgs(overrides?: Partial<LlamaServerArgs>): Ll
     ubatchSize: 512,
     parallel: 1,
     threads: null,
-    flashAttn: true,
+    flashAttn: 'auto',
     cacheTypeK: 'q8_0',
     cacheTypeV: 'q8_0',
     jinja: true,
     embeddings: false,
     overrideTensors: [],
     ropeScaling: 'none',
+    ropeScale: null,
     ropeFreqBase: null,
     ropeFreqScale: null,
     yarnOrigCtx: null,
+    yarnExtFactor: null,
+    yarnAttnFactor: null,
+    yarnBetaSlow: null,
+    yarnBetaFast: null,
+    loadMode: 'auto',
+    lazyMode: 'auto',
+    fit: 'on',
+    fitCtx: null,
+    fitTarget: '',
     draftModelPath: '',
     draftMax: null,
     draftMin: null,
     draftNgl: null,
+    flags: {},
     extraArgs: [],
     ...overrides,
   };
@@ -62,6 +84,7 @@ export function createDefaultConfig(): DaemonConfig {
     healthPollIntervalMs: 250,
     gracefulStopTimeoutMs: 5000,
     executionMode: 'auto',
+    ggufSecurityScan: false,
     models: {},
   };
 }
@@ -112,11 +135,66 @@ export function normalizeModelEntry(aliasKey: string, raw: Partial<ModelEntry>):
   const overrideTensors = Array.isArray(rawArgs.overrideTensors)
     ? rawArgs.overrideTensors.map((t) => validateExtraArg(String(t))).filter(Boolean)
     : [];
-  const extraArgs = Array.isArray(rawArgs.extraArgs)
+  const rawExtraArgs = Array.isArray(rawArgs.extraArgs)
     ? rawArgs.extraArgs.map((a) => validateExtraArg(String(a))).filter(Boolean)
     : typeof (rawArgs.extraArgs as unknown) === 'string'
       ? tokenizeCliArgs(String(rawArgs.extraArgs)).map((a) => validateExtraArg(a)).filter(Boolean)
       : [];
+  const migrated = migrateDeprecatedLlamaFlags(rawExtraArgs);
+  const extraArgs = migrated.cleanedArgs;
+
+  const validKvSet = new Set<string>(KV_CACHE_TYPES);
+  const validLoadModes = new Set<string>(LOAD_MODES);
+  const validLazyModes = new Set<string>(LAZY_MODES);
+
+  const normalizeNgl = (val: unknown): number | 'auto' | 'all' => {
+    if (val === 'auto' || val === 'all') return val;
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return Math.max(0, Math.min(999, Math.round(val)));
+    }
+    if (typeof val === 'string') {
+      const trimmed = val.trim().toLowerCase();
+      if (trimmed === 'auto' || trimmed === 'all') return trimmed;
+      const n = Number(trimmed);
+      if (Number.isFinite(n)) return Math.max(0, Math.min(999, Math.round(n)));
+    }
+    return 99;
+  };
+
+  const normalizeFlashAttn = (val: unknown): FlashAttnMode => {
+    if (val === 'on' || val === true) return 'on';
+    if (val === 'off' || val === false) return 'off';
+    return 'auto';
+  };
+
+  const normalizeLoadMode = (val: unknown): LoadModeType => {
+    if (typeof val === 'string' && validLoadModes.has(val)) return val as LoadModeType;
+    if (migrated.inferredLoadMode) return migrated.inferredLoadMode;
+    return 'auto';
+  };
+
+  const normalizeLazyMode = (val: unknown): LazyModeType => {
+    if (typeof val === 'string' && validLazyModes.has(val)) return val as LazyModeType;
+    return 'auto';
+  };
+
+  const cleanFlags: Record<string, string | number | boolean | string[]> = {};
+  if (rawArgs.flags && typeof rawArgs.flags === 'object' && !Array.isArray(rawArgs.flags)) {
+    for (const [k, v] of Object.entries(rawArgs.flags)) {
+      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(k)) continue;
+      if (typeof v === 'boolean') {
+        if (v) cleanFlags[k] = true;
+      } else if (typeof v === 'number' && Number.isFinite(v)) {
+        cleanFlags[k] = v;
+      } else if (typeof v === 'string') {
+        const safe = validateExtraArg(v);
+        if (safe) cleanFlags[k] = safe;
+      } else if (Array.isArray(v)) {
+        const list = v.map((item) => validateExtraArg(String(item))).filter(Boolean);
+        if (list.length > 0) cleanFlags[k] = list;
+      }
+    }
+  }
 
   return {
     alias,
@@ -139,26 +217,37 @@ export function normalizeModelEntry(aliasKey: string, raw: Partial<ModelEntry>):
         : 300,
     wrapper: tasksetCores ? { type: wrapperType, tasksetCores } : { type: wrapperType },
     llamaArgs: createDefaultLlamaArgs({
-      ngl: typeof rawArgs.ngl === 'number' && Number.isFinite(rawArgs.ngl) ? Math.max(0, Math.min(999, Math.round(rawArgs.ngl))) : 99,
-      ctxSize: typeof rawArgs.ctxSize === 'number' && Number.isFinite(rawArgs.ctxSize) ? Math.max(512, Math.min(2097152, Math.round(rawArgs.ctxSize))) : 32768,
+      ngl: normalizeNgl(rawArgs.ngl),
+      ctxSize: typeof rawArgs.ctxSize === 'number' && Number.isFinite(rawArgs.ctxSize) ? Math.max(0, Math.min(2097152, Math.round(rawArgs.ctxSize))) : 32768,
       batchSize: typeof rawArgs.batchSize === 'number' && Number.isFinite(rawArgs.batchSize) ? Math.max(32, Math.min(65536, Math.round(rawArgs.batchSize))) : 2048,
       ubatchSize: typeof rawArgs.ubatchSize === 'number' && Number.isFinite(rawArgs.ubatchSize) ? Math.max(32, Math.min(65536, Math.round(rawArgs.ubatchSize))) : 512,
-      parallel: typeof rawArgs.parallel === 'number' && Number.isFinite(rawArgs.parallel) ? Math.max(1, Math.min(64, Math.round(rawArgs.parallel))) : 1,
-      threads: typeof rawArgs.threads === 'number' && Number.isFinite(rawArgs.threads) && rawArgs.threads > 0 ? Math.min(512, Math.round(rawArgs.threads)) : null,
-      flashAttn: Boolean(rawArgs.flashAttn),
-      cacheTypeK: rawArgs.cacheTypeK === 'f16' || rawArgs.cacheTypeK === 'q4_0' ? rawArgs.cacheTypeK : 'q8_0',
-      cacheTypeV: rawArgs.cacheTypeV === 'f16' || rawArgs.cacheTypeV === 'q4_0' ? rawArgs.cacheTypeV : 'q8_0',
+      parallel: typeof rawArgs.parallel === 'number' && Number.isFinite(rawArgs.parallel) ? Math.max(-1, Math.min(64, Math.round(rawArgs.parallel))) : 1,
+      threads: typeof rawArgs.threads === 'number' && Number.isFinite(rawArgs.threads) && rawArgs.threads !== 0 ? Math.max(-1, Math.min(512, Math.round(rawArgs.threads))) : null,
+      flashAttn: normalizeFlashAttn(rawArgs.flashAttn),
+      cacheTypeK: typeof rawArgs.cacheTypeK === 'string' && validKvSet.has(rawArgs.cacheTypeK) ? (rawArgs.cacheTypeK as KvCacheType) : 'q8_0',
+      cacheTypeV: typeof rawArgs.cacheTypeV === 'string' && validKvSet.has(rawArgs.cacheTypeV) ? (rawArgs.cacheTypeV as KvCacheType) : 'q8_0',
       jinja: rawArgs.jinja !== undefined ? Boolean(rawArgs.jinja) : true,
       embeddings: Boolean(rawArgs.embeddings),
       overrideTensors,
       ropeScaling: rawArgs.ropeScaling === 'linear' || rawArgs.ropeScaling === 'yarn' ? rawArgs.ropeScaling : 'none',
+      ropeScale: typeof rawArgs.ropeScale === 'number' && Number.isFinite(rawArgs.ropeScale) && rawArgs.ropeScale > 0 ? rawArgs.ropeScale : null,
       ropeFreqBase: typeof rawArgs.ropeFreqBase === 'number' && Number.isFinite(rawArgs.ropeFreqBase) && rawArgs.ropeFreqBase > 0 ? rawArgs.ropeFreqBase : null,
       ropeFreqScale: typeof rawArgs.ropeFreqScale === 'number' && Number.isFinite(rawArgs.ropeFreqScale) && rawArgs.ropeFreqScale > 0 ? rawArgs.ropeFreqScale : null,
       yarnOrigCtx: typeof rawArgs.yarnOrigCtx === 'number' && Number.isFinite(rawArgs.yarnOrigCtx) && rawArgs.yarnOrigCtx > 0 ? Math.round(rawArgs.yarnOrigCtx) : null,
+      yarnExtFactor: typeof rawArgs.yarnExtFactor === 'number' && Number.isFinite(rawArgs.yarnExtFactor) ? rawArgs.yarnExtFactor : null,
+      yarnAttnFactor: typeof rawArgs.yarnAttnFactor === 'number' && Number.isFinite(rawArgs.yarnAttnFactor) ? rawArgs.yarnAttnFactor : null,
+      yarnBetaSlow: typeof rawArgs.yarnBetaSlow === 'number' && Number.isFinite(rawArgs.yarnBetaSlow) ? rawArgs.yarnBetaSlow : null,
+      yarnBetaFast: typeof rawArgs.yarnBetaFast === 'number' && Number.isFinite(rawArgs.yarnBetaFast) ? rawArgs.yarnBetaFast : null,
+      loadMode: normalizeLoadMode(rawArgs.loadMode),
+      lazyMode: normalizeLazyMode(rawArgs.lazyMode),
+      fit: rawArgs.fit === 'off' ? 'off' : 'on',
+      fitCtx: typeof rawArgs.fitCtx === 'number' && Number.isFinite(rawArgs.fitCtx) && rawArgs.fitCtx > 0 ? Math.round(rawArgs.fitCtx) : null,
+      fitTarget: typeof rawArgs.fitTarget === 'string' ? validateExtraArg(rawArgs.fitTarget) : '',
       draftModelPath: typeof rawArgs.draftModelPath === 'string' ? rawArgs.draftModelPath.trim() : '',
       draftMax: typeof rawArgs.draftMax === 'number' && Number.isFinite(rawArgs.draftMax) && rawArgs.draftMax > 0 ? Math.round(rawArgs.draftMax) : null,
       draftMin: typeof rawArgs.draftMin === 'number' && Number.isFinite(rawArgs.draftMin) && rawArgs.draftMin >= 0 ? Math.round(rawArgs.draftMin) : null,
       draftNgl: typeof rawArgs.draftNgl === 'number' && Number.isFinite(rawArgs.draftNgl) && rawArgs.draftNgl >= 0 ? Math.round(rawArgs.draftNgl) : null,
+      flags: cleanFlags,
       extraArgs,
     }),
   };
@@ -216,6 +305,7 @@ export function normalizeConfig(parsed: Partial<DaemonConfig>): DaemonConfig {
         ? Math.max(1000, Math.min(60000, Math.round(parsed.gracefulStopTimeoutMs)))
         : defaults.gracefulStopTimeoutMs,
     executionMode,
+    ggufSecurityScan: Boolean(parsed.ggufSecurityScan),
     models,
   };
 }
@@ -314,7 +404,8 @@ export function buildLlamaServerCommand(
 ): { bin: string; args: string[]; fullArgv: string[] } {
   const port = portOverride ?? config.upstreamPort;
   const a = model.llamaArgs;
-  const passthrough = filterProxyManagedFlags(a.extraArgs);
+  const migrated = migrateDeprecatedLlamaFlags(a.extraArgs);
+  const passthrough = filterProxyManagedFlags(migrated.cleanedArgs);
   const llamaArgs: string[] = [];
 
   if (!hasExplicitFlag(passthrough, ['-m', '--model', '-hf', '--hf-repo', '-hfr'])) {
@@ -353,8 +444,30 @@ export function buildLlamaServerCommand(
     llamaArgs.push('-t', String(a.threads));
   }
 
-  if (a.flashAttn && !hasExplicitFlag(passthrough, ['-fa', '--flash-attn'])) {
-    llamaArgs.push('-fa', 'on');
+  const effectiveLoadMode = a.loadMode && a.loadMode !== 'auto' ? a.loadMode : migrated.inferredLoadMode;
+  if (effectiveLoadMode && !hasExplicitFlag(passthrough, ['-lm', '--load-mode'])) {
+    llamaArgs.push('--load-mode', effectiveLoadMode);
+  }
+  if (a.lazyMode && a.lazyMode !== 'auto' && !hasExplicitFlag(passthrough, ['-lzm', '--lazy-mode'])) {
+    llamaArgs.push('--lazy-mode', a.lazyMode);
+  }
+
+  if (a.fit === 'off' && !hasExplicitFlag(passthrough, ['-fit', '--fit'])) {
+    llamaArgs.push('--fit', 'off');
+  }
+  if (a.fitCtx !== null && a.fitCtx !== undefined && !hasExplicitFlag(passthrough, ['-fitc', '--fit-ctx'])) {
+    llamaArgs.push('--fit-ctx', String(a.fitCtx));
+  }
+  if (a.fitTarget && a.fitTarget.trim() && !hasExplicitFlag(passthrough, ['-fitt', '--fit-target'])) {
+    llamaArgs.push('--fit-target', a.fitTarget.trim());
+  }
+
+  if (!hasExplicitFlag(passthrough, ['-fa', '--flash-attn'])) {
+    if (a.flashAttn === true || a.flashAttn === 'on') {
+      llamaArgs.push('-fa', 'on');
+    } else if (a.flashAttn === false || a.flashAttn === 'off') {
+      llamaArgs.push('-fa', 'off');
+    }
   }
 
   if (a.cacheTypeK !== 'f16' && !hasExplicitFlag(passthrough, ['-ctk', '--cache-type-k'])) {
@@ -364,8 +477,12 @@ export function buildLlamaServerCommand(
     llamaArgs.push('-ctv', a.cacheTypeV);
   }
 
-  if (a.jinja && !hasExplicitFlag(passthrough, ['--jinja', '--no-jinja'])) {
-    llamaArgs.push('--jinja');
+  if (!hasExplicitFlag(passthrough, ['--jinja', '--no-jinja'])) {
+    if (a.jinja) {
+      llamaArgs.push('--jinja');
+    } else {
+      llamaArgs.push('--no-jinja');
+    }
   }
 
   if (a.embeddings && !hasExplicitFlag(passthrough, ['--embedding', '--embeddings'])) {
@@ -381,30 +498,88 @@ export function buildLlamaServerCommand(
   if (a.ropeScaling !== 'none' && !hasExplicitFlag(passthrough, ['--rope-scaling'])) {
     llamaArgs.push('--rope-scaling', a.ropeScaling);
   }
+  if (a.ropeScale !== null && a.ropeScale !== undefined && !hasExplicitFlag(passthrough, ['--rope-scale'])) {
+    llamaArgs.push('--rope-scale', String(a.ropeScale));
+  }
   if (a.ropeFreqBase !== null && !hasExplicitFlag(passthrough, ['--rope-freq-base'])) {
     llamaArgs.push('--rope-freq-base', String(a.ropeFreqBase));
   }
   if (a.ropeFreqScale !== null && !hasExplicitFlag(passthrough, ['--rope-freq-scale'])) {
     llamaArgs.push('--rope-freq-scale', String(a.ropeFreqScale));
   }
-  if (a.ropeScaling === 'yarn' && a.yarnOrigCtx !== null && !hasExplicitFlag(passthrough, ['--yarn-orig-ctx'])) {
+  if (a.yarnOrigCtx !== null && !hasExplicitFlag(passthrough, ['--yarn-orig-ctx'])) {
     llamaArgs.push('--yarn-orig-ctx', String(a.yarnOrigCtx));
+  }
+  if (a.yarnExtFactor !== null && a.yarnExtFactor !== undefined && !hasExplicitFlag(passthrough, ['--yarn-ext-factor'])) {
+    llamaArgs.push('--yarn-ext-factor', String(a.yarnExtFactor));
+  }
+  if (a.yarnAttnFactor !== null && a.yarnAttnFactor !== undefined && !hasExplicitFlag(passthrough, ['--yarn-attn-factor'])) {
+    llamaArgs.push('--yarn-attn-factor', String(a.yarnAttnFactor));
+  }
+  if (a.yarnBetaSlow !== null && a.yarnBetaSlow !== undefined && !hasExplicitFlag(passthrough, ['--yarn-beta-slow'])) {
+    llamaArgs.push('--yarn-beta-slow', String(a.yarnBetaSlow));
+  }
+  if (a.yarnBetaFast !== null && a.yarnBetaFast !== undefined && !hasExplicitFlag(passthrough, ['--yarn-beta-fast'])) {
+    llamaArgs.push('--yarn-beta-fast', String(a.yarnBetaFast));
   }
 
   if (a.draftModelPath && !hasExplicitFlag(passthrough, ['-md', '--model-draft'])) {
     llamaArgs.push('--model-draft', resolveLocalModelPath(a.draftModelPath, config.modelsDir));
-    if (a.draftMax !== null && !hasExplicitFlag(passthrough, ['--draft-max'])) {
-      llamaArgs.push('--draft-max', String(a.draftMax));
-    }
-    if (a.draftMin !== null && !hasExplicitFlag(passthrough, ['--draft-min'])) {
-      llamaArgs.push('--draft-min', String(a.draftMin));
-    }
-    if (a.draftNgl !== null && !hasExplicitFlag(passthrough, ['-ngld', '--n-gpu-layers-draft'])) {
-      llamaArgs.push('-ngld', String(a.draftNgl));
-    }
+  }
+  if (a.draftMax !== null && !hasExplicitFlag(passthrough, ['--draft-max'])) {
+    llamaArgs.push('--draft-max', String(a.draftMax));
+  }
+  if (a.draftMin !== null && !hasExplicitFlag(passthrough, ['--draft-min'])) {
+    llamaArgs.push('--draft-min', String(a.draftMin));
+  }
+  if (a.draftNgl !== null && !hasExplicitFlag(passthrough, ['-ngld', '--gpu-layers-draft', '--n-gpu-layers-draft'])) {
+    llamaArgs.push('-ngld', String(a.draftNgl));
   }
 
-  // Pass through every arbitrary llama.cpp flag verbatim (e.g. --n-cpu-moe, --cpu-moe, --fit, --reasoning-format, etc.)
+  // Serialize all additional structured catalog flags (sampling, prompting, hardware, server, logging, etc.)
+  const coreKeys = new Set([
+    'model',
+    'hfRepo',
+    'alias',
+    'host',
+    'port',
+    'ngl',
+    'ctxSize',
+    'batchSize',
+    'ubatchSize',
+    'parallel',
+    'threads',
+    'loadMode',
+    'lazyMode',
+    'fit',
+    'fitCtx',
+    'fitTarget',
+    'flashAttn',
+    'cacheTypeK',
+    'cacheTypeV',
+    'jinja',
+    'embeddings',
+    'overrideTensor',
+    'ropeScaling',
+    'ropeScale',
+    'ropeFreqBase',
+    'ropeFreqScale',
+    'yarnOrigCtx',
+    'yarnExtFactor',
+    'yarnAttnFactor',
+    'yarnBetaSlow',
+    'yarnBetaFast',
+    'draftModelPath',
+    'draftMax',
+    'draftMin',
+    'draftNgl',
+  ]);
+  const structuredExtraTokens = serializeExtraFlagMap(a.flags, passthrough, coreKeys);
+  for (const tok of structuredExtraTokens) {
+    llamaArgs.push(tok);
+  }
+
+  // Pass through every arbitrary llama.cpp flag verbatim
   for (const extra of passthrough) {
     llamaArgs.push(extra);
   }

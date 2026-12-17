@@ -1,12 +1,20 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Plus,
   Trash2,
   Terminal,
   Slash,
+  Cpu,
+  RefreshCw,
+  RotateCcw,
+  Square,
+  Hammer,
+  Loader2,
 } from 'lucide-react';
 import type {
+  BackendBuildState,
+  ComputeBackendId,
   DaemonConfig,
   HostEnvironmentInfo,
 } from '../../shared/types';
@@ -27,9 +35,19 @@ import { THEMES, type ThemeId } from '../themes/theme';
 import { YamlConfigView } from './YamlConfigView';
 import { KineticSlashes } from './LlameroMark';
 import { ProvidersPanel } from './ProvidersPanel';
+import { NetworkView } from './NetworkView';
+import { PillSwitch } from './ui/PillSwitch';
 import type { OAuthStateSnapshot } from '../../shared/oauthTypes';
+import type { NetworkStateSnapshot } from '../../shared/networkTypes';
 
-export type SettingsTabId = 'appearance' | 'providers' | 'policies' | 'agents' | 'daemon';
+export type SettingsTabId =
+  | 'appearance'
+  | 'backend'
+  | 'providers'
+  | 'network'
+  | 'policies'
+  | 'agents'
+  | 'daemon';
 
 interface SettingsViewProps {
   initialTab?: SettingsTabId;
@@ -40,7 +58,15 @@ interface SettingsViewProps {
   hostInfo: HostEnvironmentInfo;
   harnessConfig: HarnessConfig;
   oauthState?: OAuthStateSnapshot | null;
+  backendBuild?: BackendBuildState | null;
+  networkState?: NetworkStateSnapshot | null;
+  onUpdateNetworkState?: (next: NetworkStateSnapshot) => void;
+  onRefreshNetwork?: () => Promise<void>;
   onRefreshOAuth?: () => Promise<void>;
+  onRefreshBackend?: () => Promise<void>;
+  onRebuildBackend?: (backend: ComputeBackendId, sourceDir?: string) => Promise<void>;
+  onCancelBackendBuild?: () => Promise<void>;
+  onRestartApp?: () => Promise<void>;
   onSaveRawYaml: (yaml: string) => Promise<void>;
   onUpdateSettings: (patch: Partial<DaemonConfig>) => Promise<void>;
   onUpdateHarnessConfig: (patch: Partial<HarnessConfig>) => Promise<void>;
@@ -79,7 +105,7 @@ const TERMINAL_POLICIES: { id: TerminalPolicy; title: string; desc: string }[] =
   {
     id: 'turbo',
     title: 'Turbo',
-    desc: 'Auto-approve non-denied shell commands for autonomous local builds (deny rules still apply).',
+    desc: 'Auto-approve non-denied shell commands and skip clarifying question popups for autonomous builds (deny rules still apply).',
   },
 ];
 
@@ -92,17 +118,54 @@ export function SettingsView({
   hostInfo,
   harnessConfig,
   oauthState,
+  backendBuild,
+  networkState,
+  onUpdateNetworkState,
+  onRefreshNetwork,
   onRefreshOAuth,
+  onRefreshBackend,
+  onRebuildBackend,
+  onCancelBackendBuild,
+  onRestartApp,
   onSaveRawYaml,
   onUpdateSettings,
   onUpdateHarnessConfig,
   onToast,
 }: SettingsViewProps) {
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
+  const [selectedBackend, setSelectedBackend] = useState<ComputeBackendId>(
+    (backendBuild?.preferredBackend ||
+      (backendBuild?.activeBackend && backendBuild.activeBackend !== 'unknown'
+        ? backendBuild.activeBackend
+        : 'vulkan')) as ComputeBackendId
+  );
+  const [customSourceDir, setCustomSourceDir] = useState('');
+  const [restarting, setRestarting] = useState(false);
+  const buildLogBottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setActiveTab(initialTab);
   }, [initialTab]);
+
+  useEffect(() => {
+    if (activeTab === 'backend' && onRefreshBackend) {
+      void onRefreshBackend();
+    }
+  }, [activeTab, onRefreshBackend]);
+
+  useEffect(() => {
+    if (backendBuild?.targetBackend) {
+      setSelectedBackend(backendBuild.targetBackend);
+    } else if (backendBuild?.preferredBackend) {
+      setSelectedBackend(backendBuild.preferredBackend);
+    } else if (backendBuild?.activeBackend && backendBuild.activeBackend !== 'unknown') {
+      setSelectedBackend(backendBuild.activeBackend);
+    }
+  }, [backendBuild?.targetBackend, backendBuild?.preferredBackend, backendBuild?.activeBackend]);
+
+  useEffect(() => {
+    buildLogBottomRef.current?.scrollIntoView({ behavior: 'auto' });
+  }, [backendBuild?.logs?.length]);
 
   const modelAliases = useMemo(() => Object.keys(config.models), [config.models]);
 
@@ -229,7 +292,9 @@ export function SettingsView({
 
   const TABS: { id: SettingsTabId; label: string }[] = [
     { id: 'appearance', label: 'Appearance' },
+    { id: 'backend', label: 'Compute Backend' },
     { id: 'providers', label: 'Providers & Auth' },
+    { id: 'network', label: 'Network & Tunnels' },
     { id: 'policies', label: 'Policies & Rules' },
     { id: 'agents', label: 'Agents & Commands' },
     { id: 'daemon', label: 'Daemon & YAML' },
@@ -246,9 +311,9 @@ export function SettingsView({
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              className={`px-3.5 py-2 text-xs transition-colors border-b-2 -mb-px whitespace-nowrap shrink-0 ${
+              className={`px-3.5 py-2 text-xs transition-colors border-b-2 -mb-px whitespace-nowrap shrink-0 cursor-pointer ${
                 active
-                  ? 'border-accent text-ink font-medium'
+                  ? 'border-accent text-ink font-semibold'
                   : 'border-transparent text-ink-muted hover:text-ink'
               }`}
             >
@@ -258,12 +323,219 @@ export function SettingsView({
         })}
       </div>
 
+      {/* 0a. COMPUTE BACKEND SWITCHER, REBUILDER & SELF-RESTART */}
+      {activeTab === 'backend' && (
+        <div className="space-y-6 max-w-4xl">
+          <section className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+                  <Cpu className="h-4 w-4 text-accent" />
+                  <span>Active llama.cpp Compute Backend</span>
+                  <KineticSlashes size="xs" />
+                </h2>
+                <p className="text-xs text-ink-muted mt-0.5">
+                  Switch GPU/CPU compute backends (Vulkan, ROCm, CUDA, SYCL, Metal, CPU), rebuild llama-server locally, and restart Llamero automatically.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {onRefreshBackend && (
+                  <button
+                    type="button"
+                    onClick={() => void onRefreshBackend()}
+                    className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Re-scan
+                  </button>
+                )}
+                {onRestartApp && (
+                  <button
+                    type="button"
+                    disabled={restarting || backendBuild?.status === 'running'}
+                    onClick={async () => {
+                      setRestarting(true);
+                      try {
+                        await onRestartApp();
+                      } finally {
+                        setRestarting(false);
+                      }
+                    }}
+                    className={`kinetic-btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold disabled:opacity-50 ${
+                      backendBuild?.restartRequired
+                        ? 'bg-accent text-accent-ink hover:bg-accent-hover'
+                        : 'border border-border-strong bg-elevated text-ink hover:border-accent'
+                    }`}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    {restarting ? 'Restarting...' : 'Restart Application'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-border-subtle font-mono text-[11px]">
+              <div>
+                <div className="text-ink-muted">Detected Backend</div>
+                <div className="text-ink font-semibold mt-0.5 uppercase">
+                  {backendBuild?.activeBackend || 'unknown'}
+                </div>
+              </div>
+              <div>
+                <div className="text-ink-muted">llama-server Binary</div>
+                <div className="text-ink mt-0.5 truncate" title={backendBuild?.llamaServerBin || config.llamaServerBin}>
+                  {backendBuild?.llamaServerBin || config.llamaServerBin}
+                </div>
+              </div>
+              <div>
+                <div className="text-ink-muted">Detected Hardware</div>
+                <div className="text-ink mt-0.5 truncate" title={backendBuild?.detectedGpus?.join(', ') || 'CPU'}>
+                  {backendBuild?.detectedGpus && backendBuild.detectedGpus.length > 0
+                    ? backendBuild.detectedGpus.join(' · ')
+                    : 'CPU / No discrete GPU detected'}
+                </div>
+              </div>
+            </div>
+
+            {backendBuild?.restartRequired && (
+              <div className="rounded-sm border border-status-ok/40 bg-status-ok/10 px-3 py-2 text-xs text-status-ok flex items-center justify-between gap-3">
+                <span>
+                  Rebuild succeeded for <strong>{backendBuild.activeBackend.toUpperCase()}</strong>. Restart the application to run cleanly with the new backend binary.
+                </span>
+              </div>
+            )}
+          </section>
+
+          <section className="space-y-3">
+            <h3 className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
+              <span>Select Target Backend</span>
+              <KineticSlashes size="xs" />
+            </h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {(backendBuild?.toolchains || []).map((tc) => {
+                const isSelected = selectedBackend === tc.id;
+                const isActive = backendBuild?.activeBackend === tc.id;
+                return (
+                  <button
+                    key={tc.id}
+                    type="button"
+                    onClick={() => setSelectedBackend(tc.id)}
+                    className={`kinetic-card text-left rounded-sm border p-4 transition-colors ${
+                      isSelected
+                        ? 'border-accent bg-surface'
+                        : 'border-border-subtle bg-surface/60 hover:bg-surface hover:border-border-strong'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="kinetic-heading text-xs text-ink">{tc.label}</span>
+                      {isActive ? (
+                        <span className="font-mono text-[10px] font-semibold text-status-ok uppercase">Active</span>
+                      ) : isSelected ? (
+                        <Check className="h-3.5 w-3.5 text-accent shrink-0" />
+                      ) : null}
+                    </div>
+                    <p className="text-[11px] text-ink-muted mt-1 leading-relaxed">
+                      {tc.description}
+                    </p>
+                    <div className="mt-2.5 pt-2 border-t border-border-subtle/70 flex items-center justify-between gap-2 font-mono text-[10px]">
+                      <span className={tc.available ? 'text-status-ok' : 'text-status-warn'}>
+                        {tc.available ? 'Toolchain ready' : 'Missing SDK'}
+                      </span>
+                      {tc.recommended && (
+                        <span className="text-accent">Recommended</span>
+                      )}
+                    </div>
+                    <div className="mt-1 font-mono text-[10px] text-ink-muted truncate" title={tc.detectedDetails}>
+                      {tc.detectedDetails}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+              <div className="sm:col-span-8">
+                <label className="block text-[11px] font-medium text-ink-secondary mb-1">
+                  llama.cpp Source Directory (auto-cloned if missing)
+                </label>
+                <input
+                  type="text"
+                  value={customSourceDir}
+                  onChange={(e) => setCustomSourceDir(e.target.value)}
+                  placeholder={backendBuild?.llamaCppDir || '~/.llamero/llama.cpp'}
+                  className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                />
+              </div>
+              <div className="sm:col-span-4 flex items-center justify-end gap-2">
+                {backendBuild?.status === 'running' ? (
+                  <button
+                    type="button"
+                    onClick={() => void onCancelBackendBuild?.()}
+                    className="w-full inline-flex items-center justify-center gap-1.5 rounded-sm border border-status-err/55 bg-status-err/10 px-3 py-1.5 text-xs font-medium text-status-err hover:bg-status-err hover:text-white transition-colors cursor-pointer"
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                    Cancel Build
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void onRebuildBackend?.(selectedBackend, customSourceDir || undefined)}
+                    className="kinetic-btn w-full inline-flex items-center justify-center gap-1.5 bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover cursor-pointer"
+                  >
+                    <Hammer className="h-3.5 w-3.5" />
+                    Rebuild for {selectedBackend.toUpperCase()}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {backendBuild?.error && (
+              <div className="rounded-sm border border-status-err/40 bg-status-err/10 px-3 py-2 text-xs text-status-err">
+                {backendBuild.error}
+              </div>
+            )}
+
+            {(backendBuild?.logs?.length || 0) > 0 && (
+              <div className="rounded-sm border border-border-subtle bg-code-bg p-3 font-mono text-[11px] text-ink max-h-72 overflow-y-auto space-y-0.5">
+                <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-border-subtle text-[10px] text-ink-muted">
+                  <span className="flex items-center gap-1.5">
+                    {backendBuild?.status === 'running' && (
+                      <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                    )}
+                    Build Output ({backendBuild?.targetBackend?.toUpperCase() || selectedBackend.toUpperCase()})
+                  </span>
+                  <span>{backendBuild?.status}</span>
+                </div>
+                {backendBuild?.logs.map((line, i) => (
+                  <div key={i} className="whitespace-pre-wrap break-all leading-relaxed">
+                    {line}
+                  </div>
+                ))}
+                <div ref={buildLogBottomRef} />
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
       {/* 0. PROVIDERS & OAUTH */}
       {activeTab === 'providers' && (
         <ProvidersPanel
           oauthState={oauthState || null}
           onRefreshOAuth={onRefreshOAuth || (async () => {})}
           onToast={onToast}
+        />
+      )}
+
+      {/* 0b. NETWORK & TUNNELS (WIREGUARD, TOR BRIDGES, VPN) */}
+      {activeTab === 'network' && (
+        <NetworkView
+          networkState={networkState || null}
+          onUpdateNetworkState={onUpdateNetworkState || (() => {})}
+          onRefreshNetwork={onRefreshNetwork || (async () => {})}
+          onToast={onToast || (() => {})}
         />
       )}
 
@@ -319,7 +591,7 @@ export function SettingsView({
             </div>
           </section>
 
-          <section className="rounded-sm border border-border-subtle bg-surface p-4 space-y-2 text-xs">
+          <section className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 space-y-2 text-xs">
             <div className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
               <span>Runtime Environment</span>
               <KineticSlashes size="xs" />
@@ -415,76 +687,36 @@ export function SettingsView({
             </h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {/* Stream Model Thoughts toggle (Off by default to keep CPU/RAM lean) */}
-              <div className="rounded-sm border border-border-subtle bg-surface p-4 flex items-start justify-between gap-4">
+              <div className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 flex items-start justify-between gap-4">
                 <div className="space-y-1">
-                  <div className="text-xs font-semibold text-ink">Stream Model Thoughts</div>
+                  <div className="kinetic-heading text-xs text-ink">Stream Model Thoughts</div>
                   <p className="text-[11px] text-ink-muted leading-relaxed">
                     Off by default so thinking tokens stay hidden under &ldquo;Generating...&rdquo; and avoid extra CPU/RAM overhead. Enable to stream reasoning live.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={Boolean(harnessConfig.showReasoningStream)}
-                  onClick={() =>
-                    void onUpdateHarnessConfig({
-                      showReasoningStream: !harnessConfig.showReasoningStream,
-                    })
-                  }
-                  className={`shrink-0 rounded-sm border px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
-                    harnessConfig.showReasoningStream
-                      ? 'border-accent bg-accent text-accent-ink'
-                      : 'border-border-strong bg-canvas text-ink-muted hover:text-ink'
-                  }`}
-                >
-                  {harnessConfig.showReasoningStream ? 'On' : 'Off'}
-                </button>
-              </div>
-
-              {/* Max Tool Steps per Turn */}
-              <div className="rounded-sm border border-border-subtle bg-surface p-4 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <div className="text-xs font-semibold text-ink">Max Tool Steps per Turn</div>
-                    <p className="text-[11px] text-ink-muted mt-0.5">
-                      Maximum consecutive tool calls before pausing back to idle.
-                    </p>
-                  </div>
-                  <input
-                    type="number"
-                    min={4}
-                    max={64}
-                    value={harnessConfig.maxStepsPerTurn ?? 24}
-                    onChange={(e) => {
-                      const val = Number.parseInt(e.target.value, 10);
-                      if (Number.isFinite(val)) {
-                        void onUpdateHarnessConfig({
-                          maxStepsPerTurn: Math.max(4, Math.min(64, val)),
-                        });
-                      }
-                    }}
-                    className="w-16 rounded-sm border border-border-strong bg-canvas px-2 py-1 font-mono text-xs text-ink text-right tabular-nums focus:border-accent focus:outline-none"
+                <div className="shrink-0 pt-0.5">
+                  <PillSwitch
+                    variant="inline"
+                    checked={Boolean(harnessConfig.showReasoningStream)}
+                    ariaLabel="Stream Model Thoughts"
+                    onChange={(next) =>
+                      void onUpdateHarnessConfig({
+                        showReasoningStream: next,
+                      })
+                    }
                   />
                 </div>
-                <div className="flex items-center gap-1.5">
-                  {[8, 16, 24, 40, 64].map((preset) => {
-                    const active = (harnessConfig.maxStepsPerTurn ?? 24) === preset;
-                    return (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => void onUpdateHarnessConfig({ maxStepsPerTurn: preset })}
-                        className={`rounded-sm border px-2 py-0.5 font-mono text-[11px] tabular-nums transition-colors ${
-                          active
-                            ? 'border-accent bg-accent-soft text-accent font-medium'
-                            : 'border-border-subtle bg-canvas text-ink-muted hover:text-ink hover:border-border-strong'
-                        }`}
-                      >
-                        {preset}
-                      </button>
-                    );
-                  })}
+              </div>
+
+              {/* Unlimited Tool & Skill Execution */}
+              <div className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="kinetic-heading text-xs text-ink">Tool &amp; Skill Call Limit</div>
+                  <span className="font-mono text-[11px] font-medium text-status-ok">Unlimited</span>
                 </div>
+                <p className="text-[11px] text-ink-muted leading-relaxed">
+                  Agents can chain as many workspace tools, skills, and MCP server calls as required without artificial step caps. Use the Stop button in Workspace whenever you want to interrupt, unload, or switch models mid-session.
+                </p>
               </div>
             </div>
           </section>
@@ -501,7 +733,7 @@ export function SettingsView({
               </p>
             </div>
 
-            <div className="rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle">
+            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
               {harnessConfig.permissions.map((rule) => (
                 <div
                   key={rule.id}
@@ -526,7 +758,7 @@ export function SettingsView({
                     <button
                       type="button"
                       onClick={() => void handleDeleteRule(rule.id)}
-                      className="text-ink-muted hover:text-status-err"
+                      className="p-1 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated transition-colors cursor-pointer"
                       title="Delete rule"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -545,7 +777,7 @@ export function SettingsView({
                 <select
                   value={ruleAction}
                   onChange={(e) => setRuleAction(e.target.value as PermissionAction)}
-                  className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                  className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                 >
                   <option value="read">read</option>
                   <option value="edit">edit</option>
@@ -560,7 +792,7 @@ export function SettingsView({
                   value={ruleResource}
                   onChange={(e) => setRuleResource(e.target.value)}
                   placeholder="e.g. npm test* or src/**"
-                  className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                  className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                 />
               </div>
               <div className="sm:col-span-2">
@@ -568,7 +800,7 @@ export function SettingsView({
                 <select
                   value={ruleEffect}
                   onChange={(e) => setRuleEffect(e.target.value as PermissionEffect)}
-                  className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                  className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                 >
                   <option value="allow">allow</option>
                   <option value="ask">ask</option>
@@ -579,7 +811,7 @@ export function SettingsView({
                 <button
                   type="submit"
                   disabled={saving || !ruleResource.trim()}
-                  className="w-full rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-40"
+                  className="kinetic-btn w-full bg-accent px-3 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 whitespace-nowrap cursor-pointer"
                 >
                   Add Rule
                 </button>
@@ -594,15 +826,16 @@ export function SettingsView({
         <div className="space-y-8 max-w-4xl">
           <section className="space-y-3">
             <div>
-              <h2 className="font-display text-sm font-semibold text-ink">
-                Agents & Model Routing
+              <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+                <span>Agents &amp; Model Routing</span>
+                <KineticSlashes size="xs" />
               </h2>
               <p className="text-xs text-ink-muted mt-0.5">
                 Assign a specific local model preset to any built-in or custom sub-agent.
               </p>
             </div>
 
-            <div className="rounded-xl border border-border-subtle bg-surface divide-y divide-border-subtle">
+            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
               {harnessConfig.agents.map((agent) => (
                 <div
                   key={agent.id}
@@ -627,7 +860,7 @@ export function SettingsView({
                     <select
                       value={agent.modelAlias || ''}
                       onChange={(e) => void handleUpdateAgentModel(agent.id, e.target.value)}
-                      className="rounded-md border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                      className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                     >
                       <option value="">Use active model</option>
                       {modelAliases.map((m) => (
@@ -640,7 +873,7 @@ export function SettingsView({
                       <button
                         type="button"
                         onClick={() => void handleDeleteAgent(agent.id)}
-                        className="p-1.5 text-ink-muted hover:text-status-err"
+                        className="p-1.5 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated transition-colors cursor-pointer"
                         title="Delete sub-agent"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -653,21 +886,24 @@ export function SettingsView({
 
             <form
               onSubmit={handleAddAgent}
-              className="rounded-xl border border-border-subtle bg-surface p-4 space-y-3"
+              className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 space-y-3"
             >
-              <h3 className="font-display text-xs font-semibold text-ink">Create Custom Sub-Agent</h3>
+              <h3 className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
+                <span>Create Custom Sub-Agent</span>
+                <KineticSlashes size="xs" />
+              </h3>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <input
                   type="text"
                   value={agentName}
                   onChange={(e) => setAgentName(e.target.value)}
                   placeholder="Agent name (e.g. Security Auditor)"
-                  className="rounded-md border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                  className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                 />
                 <select
                   value={agentMode}
                   onChange={(e) => setAgentMode(e.target.value as AgentMode)}
-                  className="rounded-md border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                  className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                 >
                   <option value="plan">Mode: plan (read-only)</option>
                   <option value="build">Mode: build (full tools)</option>
@@ -675,7 +911,7 @@ export function SettingsView({
                 <select
                   value={agentModel}
                   onChange={(e) => setAgentModel(e.target.value)}
-                  className="rounded-md border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                  className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                 >
                   <option value="">Default active model</option>
                   {modelAliases.map((m) => (
@@ -690,20 +926,20 @@ export function SettingsView({
                 value={agentDesc}
                 onChange={(e) => setAgentDesc(e.target.value)}
                 placeholder="Short description..."
-                className="w-full rounded-md border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
               />
               <textarea
                 rows={2}
                 value={agentPrompt}
                 onChange={(e) => setAgentPrompt(e.target.value)}
                 placeholder="System prompt instructions for this sub-agent..."
-                className="w-full rounded-md border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none resize-none"
+                className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none resize-none transition-colors"
               />
               <div className="flex justify-end">
                 <button
                   type="submit"
                   disabled={saving || !agentName.trim()}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-40"
+                  className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 whitespace-nowrap cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   Add Sub-Agent
@@ -713,13 +949,14 @@ export function SettingsView({
           </section>
 
           <section className="space-y-3">
-            <h2 className="font-display text-sm font-semibold text-ink flex items-center gap-1.5">
+            <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
               <Slash className="h-3.5 w-3.5 text-accent" />
-              Custom Slash Commands
+              <span>Custom Slash Commands</span>
+              <KineticSlashes size="xs" />
             </h2>
 
             {harnessConfig.slashCommands.length > 0 && (
-              <div className="rounded-xl border border-border-subtle bg-surface divide-y divide-border-subtle">
+              <div className="kinetic-card rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
                 {[...harnessConfig.slashCommands]
                   .sort((a, b) => compareAlphaNum(a.name, b.name))
                   .map((cmd) => (
@@ -734,7 +971,7 @@ export function SettingsView({
                     <button
                       type="button"
                       onClick={() => void handleDeleteSlashCommand(cmd.id)}
-                      className="text-ink-muted hover:text-status-err shrink-0"
+                      className="p-1 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated transition-colors shrink-0 cursor-pointer"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -745,7 +982,7 @@ export function SettingsView({
 
             <form
               onSubmit={handleAddSlashCommand}
-              className="rounded-xl border border-border-subtle bg-surface p-4 space-y-2.5"
+              className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 space-y-2.5"
             >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <input
@@ -753,14 +990,14 @@ export function SettingsView({
                   value={cmdName}
                   onChange={(e) => setCmdName(e.target.value)}
                   placeholder="Command name (e.g. test-fix)"
-                  className="rounded-md border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                  className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                 />
                 <input
                   type="text"
                   value={cmdDesc}
                   onChange={(e) => setCmdDesc(e.target.value)}
                   placeholder="Short description"
-                  className="rounded-md border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                  className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                 />
               </div>
               <textarea
@@ -768,13 +1005,13 @@ export function SettingsView({
                 value={cmdTemplate}
                 onChange={(e) => setCmdTemplate(e.target.value)}
                 placeholder="Prompt template sent when user runs /name..."
-                className="w-full rounded-md border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none resize-none"
+                className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none resize-none transition-colors"
               />
               <div className="flex justify-end">
                 <button
                   type="submit"
                   disabled={saving || !cmdName.trim() || !cmdTemplate.trim()}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-40"
+                  className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 whitespace-nowrap cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   Save Command

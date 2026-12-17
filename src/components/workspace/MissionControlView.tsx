@@ -8,6 +8,7 @@ import {
   ShieldAlert,
   ArrowRight,
   Plus,
+  MessageSquare,
 } from 'lucide-react';
 import type { DaemonConfig } from '../../../shared/types';
 import type {
@@ -15,14 +16,17 @@ import type {
   AgentSession,
   HarnessConfig,
   PendingApproval,
+  PendingQuestion,
 } from '../../../shared/harnessTypes';
 import { formatTimestamp } from '../../utils/format';
+import { KineticSlashes } from '../LlameroMark';
 
 interface MissionControlViewProps {
   daemonConfig: DaemonConfig;
   harnessConfig: HarnessConfig;
   sessions: AgentSession[];
   pendingApprovals: PendingApproval[];
+  pendingQuestions: PendingQuestion[];
   onOpenSession: (sessionId: string) => void;
   onSpawnMission: (opts: {
     prompt: string;
@@ -40,6 +44,7 @@ export function MissionControlView({
   harnessConfig,
   sessions,
   pendingApprovals,
+  pendingQuestions,
   onOpenSession,
   onSpawnMission,
   onStopSession,
@@ -74,7 +79,11 @@ export function MissionControlView({
   const filteredSessions = useMemo(() => {
     return sessions.filter((s) => {
       if (filter === 'attention') {
-        return s.status === 'awaiting_approval' || s.status === 'awaiting_plan_review';
+        return (
+          s.status === 'awaiting_approval' ||
+          s.status === 'awaiting_question' ||
+          s.status === 'awaiting_plan_review'
+        );
       }
       if (filter === 'active') {
         return s.status === 'running' || s.status === 'queued';
@@ -108,6 +117,8 @@ export function MissionControlView({
         return { label: 'Queued for GPU', cls: 'text-status-warn' };
       case 'awaiting_approval':
         return { label: 'Needs Approval', cls: 'text-status-warn' };
+      case 'awaiting_question':
+        return { label: 'Awaiting Answer', cls: 'text-accent' };
       case 'awaiting_plan_review':
         return { label: 'Plan Ready for Review', cls: 'text-accent' };
       case 'error':
@@ -122,11 +133,12 @@ export function MissionControlView({
       {/* Launch New Parallel Agent Mission */}
       <form
         onSubmit={handleLaunch}
-        className="rounded-xl border border-border-subtle bg-surface p-5 space-y-4"
+        className="kinetic-card rounded-sm border border-border-subtle bg-surface p-5 space-y-4 overflow-hidden"
       >
         <div className="flex items-center justify-between gap-4">
           <div>
-            <h2 className="font-display text-sm font-semibold text-ink">
+            <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+              <KineticSlashes size="xs" />
               Launch Parallel Agent Task
             </h2>
             <p className="text-xs text-ink-muted mt-0.5">
@@ -143,7 +155,7 @@ export function MissionControlView({
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
           placeholder="Assign a background coding, planning, or review task to a local model..."
-          className="w-full rounded-lg border border-border-strong bg-canvas px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none resize-none"
+          className="w-full rounded-sm border border-border-strong bg-canvas px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors resize-none"
         />
 
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -155,7 +167,7 @@ export function MissionControlView({
                 const prof = harnessConfig.agents.find((a) => a.id === e.target.value);
                 if (prof?.modelAlias) setModelAlias(prof.modelAlias);
               }}
-              className="rounded-lg border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+              className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
             >
               {harnessConfig.agents.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -167,7 +179,7 @@ export function MissionControlView({
             <select
               value={modelAlias || modelAliases[0] || ''}
               onChange={(e) => setModelAlias(e.target.value)}
-              className="rounded-lg border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+              className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
             >
               {modelAliases.length === 0 ? (
                 <option value="">No models configured</option>
@@ -184,7 +196,7 @@ export function MissionControlView({
           <button
             type="submit"
             disabled={launching || !prompt.trim()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-40 transition-colors whitespace-nowrap"
+            className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-4 py-2 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 whitespace-nowrap cursor-pointer"
           >
             <Plus className="h-3.5 w-3.5" />
             {launching ? 'Spawning...' : 'Spawn Agent'}
@@ -194,7 +206,7 @@ export function MissionControlView({
 
       {/* File Overlap Warning */}
       {overlappingFiles.length > 0 && (
-        <div className="rounded-xl border border-status-warn/40 bg-status-warn/10 px-4 py-3 flex items-start gap-3 text-xs">
+        <div className="rounded-sm border border-status-warn/45 bg-status-warn/10 px-4 py-3 flex items-start gap-3 text-xs">
           <AlertTriangle className="h-4 w-4 text-status-warn shrink-0 mt-0.5" />
           <div>
             <div className="font-semibold text-ink">Concurrent file touch overlap detected</div>
@@ -209,12 +221,52 @@ export function MissionControlView({
         </div>
       )}
 
+      {/* Pending Agent Questions Queue */}
+      {pendingQuestions.length > 0 && (
+        <section className="kinetic-card rounded-sm border border-accent/50 bg-surface overflow-hidden">
+          <div className="px-5 py-3 border-b border-border-subtle flex items-center gap-2">
+            <MessageSquare className="h-4 w-4 text-accent" />
+            <h3 className="kinetic-heading text-xs text-ink">
+              Pending Agent Questions ({pendingQuestions.length})
+            </h3>
+          </div>
+          <div className="divide-y divide-border-subtle">
+            {pendingQuestions.map((pq) => (
+              <div
+                key={pq.id}
+                className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="font-mono font-semibold text-ink truncate">
+                    {pq.title || pq.questions[0]?.question || 'Clarifying questions'}
+                  </div>
+                  <div className="text-ink-muted mt-0.5 font-mono text-[11px]">
+                    {pq.agentId} · {pq.questions.length}{' '}
+                    {pq.questions.length === 1 ? 'question' : 'questions'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onOpenSession(pq.sessionId)}
+                  className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Answer
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Pending Approvals Queue */}
       {pendingApprovals.length > 0 && (
-        <section className="rounded-xl border border-border-subtle bg-surface overflow-hidden">
-          <div className="px-5 py-3 border-b border-border-subtle flex items-center gap-2 text-xs font-semibold text-ink">
+        <section className="kinetic-card rounded-sm border border-border-subtle bg-surface overflow-hidden">
+          <div className="px-5 py-3 border-b border-border-subtle flex items-center gap-2">
             <ShieldAlert className="h-4 w-4 text-status-warn" />
-            Pending Tool Approvals ({pendingApprovals.length})
+            <h3 className="kinetic-heading text-xs text-ink">
+              Pending Tool Approvals ({pendingApprovals.length})
+            </h3>
           </div>
           <div className="divide-y divide-border-subtle">
             {pendingApprovals.map((apr) => (
@@ -232,21 +284,21 @@ export function MissionControlView({
                   <button
                     type="button"
                     onClick={() => void onResolveApproval(apr.id, 'once')}
-                    className="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-ink hover:bg-accent-hover"
+                    className="kinetic-btn bg-accent px-3 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap cursor-pointer"
                   >
                     Approve Once
                   </button>
                   <button
                     type="button"
                     onClick={() => void onResolveApproval(apr.id, 'session')}
-                    className="rounded-md border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink hover:bg-elevated"
+                    className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap cursor-pointer"
                   >
                     Allow Session
                   </button>
                   <button
                     type="button"
                     onClick={() => void onResolveApproval(apr.id, 'deny')}
-                    className="rounded-md border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-status-err hover:bg-elevated"
+                    className="rounded-sm border border-status-err/55 bg-status-err/10 px-3 py-1.5 text-xs font-medium text-status-err hover:bg-status-err hover:text-white transition-colors whitespace-nowrap cursor-pointer"
                   >
                     Deny
                   </button>
@@ -260,10 +312,11 @@ export function MissionControlView({
       {/* Multi-Agent Sessions Inbox */}
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-4">
-          <h3 className="font-display text-sm font-semibold text-ink">
+          <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+            <KineticSlashes size="xs" />
             Agent Sessions Inbox ({sessions.length})
           </h3>
-          <div className="inline-flex rounded-lg bg-elevated p-0.5">
+          <div className="inline-flex rounded-sm border border-border-subtle bg-canvas p-0.5">
             {(
               [
                 { id: 'all', label: 'All' },
@@ -275,8 +328,10 @@ export function MissionControlView({
                 key={f.id}
                 type="button"
                 onClick={() => setFilter(f.id)}
-                className={`px-3 py-1 rounded-md text-xs font-medium transition-colors ${
-                  filter === f.id ? 'bg-surface text-ink shadow-xs' : 'text-ink-secondary hover:text-ink'
+                className={`px-3 py-1 rounded-sm text-xs transition-colors whitespace-nowrap cursor-pointer ${
+                  filter === f.id
+                    ? 'bg-accent text-accent-ink font-semibold'
+                    : 'text-ink-muted hover:text-ink'
                 }`}
               >
                 {f.label}
@@ -286,7 +341,7 @@ export function MissionControlView({
         </div>
 
         {filteredSessions.length === 0 ? (
-          <div className="rounded-xl border border-border-subtle bg-surface p-10 text-center text-xs text-ink-muted">
+          <div className="kinetic-card rounded-sm border border-border-subtle bg-surface p-10 text-center text-xs text-ink-muted overflow-hidden">
             No agent sessions match this filter. Launch a task above to start orchestrating local agents.
           </div>
         ) : (
@@ -298,7 +353,7 @@ export function MissionControlView({
               return (
                 <div
                   key={s.id}
-                  className="rounded-xl border border-border-subtle bg-surface p-4 flex flex-col justify-between gap-4"
+                  className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 flex flex-col justify-between gap-4 overflow-hidden"
                 >
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 text-xs">
@@ -307,7 +362,7 @@ export function MissionControlView({
                         {formatTimestamp(s.updatedAt)}
                       </span>
                     </div>
-                    <div className="font-display text-sm font-semibold text-ink truncate">
+                    <div className="kinetic-heading text-xs text-ink truncate">
                       {s.title}
                     </div>
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-ink-muted tabular-nums">
@@ -359,17 +414,17 @@ export function MissionControlView({
                         <button
                           type="button"
                           onClick={() => void onApprovePlan(s.id)}
-                          className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-accent-ink hover:bg-accent-hover"
+                          className="kinetic-btn inline-flex items-center gap-1 bg-accent px-2.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap cursor-pointer"
                         >
                           <Play className="h-3 w-3" />
-                          Approve & Build
+                          Approve &amp; Build
                         </button>
                       )}
                       {(s.status === 'running' || s.status === 'queued') && (
                         <button
                           type="button"
                           onClick={() => void onStopSession(s.id)}
-                          className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-canvas px-2.5 py-1 text-xs font-medium text-status-err hover:bg-elevated"
+                          className="inline-flex items-center gap-1 rounded-sm border border-status-err/55 bg-status-err/10 px-2.5 py-1 text-xs font-medium text-status-err hover:bg-status-err hover:text-white transition-colors whitespace-nowrap cursor-pointer"
                         >
                           <Square className="h-3 w-3" />
                           Stop
@@ -380,7 +435,7 @@ export function MissionControlView({
                     <button
                       type="button"
                       onClick={() => onOpenSession(s.id)}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-accent hover:underline whitespace-nowrap cursor-pointer"
                     >
                       Open Session
                       <ArrowRight className="h-3.5 w-3.5" />

@@ -142,32 +142,6 @@
   --status-err: #FB7185;
 }
 
-/* 5. Catawampus */
-[data-theme="catawampus"] {
-  color-scheme: dark;
-  --bg-canvas: #181825;
-  --bg-surface: #1E1E2E;
-  --bg-elevated: #26263A;
-  --bg-muted: #313244;
-  --bg-code: #11111B;
-  --border-subtle: #313244;
-  --border-strong: #45475A;
-  --text-primary: #CDD6F4;
-  --text-secondary: #A6ADC8;
-  --text-muted: #7F849C;
-  --accent-primary: #89B4FA;
-  --accent-hover: #74A3F7;
-  --accent-subtle: rgba(137, 180, 250, 0.14);
-  --accent-ink: #11111B;
-  --accent-secondary: #CBA6F7;
-  --slash-1: #89B4FA;
-  --slash-2: #CBA6F7;
-  --slash-3: #A6E3A1;
-  --status-ok: #A6E3A1;
-  --status-warn: #F9E2AF;
-  --status-err: #F38BA8;
-}
-
 /* 6. Tokyo Night */
 [data-theme="tokyo-night"] {
   color-scheme: dark;
@@ -351,17 +325,45 @@
 }
 
 @layer base {
-  html {
-    scrollbar-gutter: stable;
-  }
-
   html,
-  body {
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     font-family: var(--font-sans);
     transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
       color 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  /* Uniform slim scrollbars sitting flush against container/window right borders */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--border-strong);
+    border-radius: 0;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--text-muted);
+  }
+
+  *::-webkit-scrollbar-corner {
+    background: transparent;
   }
 
   .dark body {
@@ -498,13 +500,12 @@
   );
 }
 
-/* Theme-specific Easter Egg Logo Swaps (free-intelligence ~ flag, grand-prix Camaro, cluster-amber Mini PC, acidwave-69 Liquid Llama, bedrock Voxel Llama & catawampus Cat-Ear Llama) */
+/* Theme-specific Easter Egg Logo Swaps (free-intelligence ~ flag, grand-prix Camaro, cluster-amber Mini PC, acidwave-69 Liquid Llama & bedrock Voxel Llama) */
 .llamero-mark-fi,
 .llamero-mark-gp,
 .llamero-mark-ca,
 .llamero-mark-aw,
-.llamero-mark-br,
-.llamero-mark-cw {
+.llamero-mark-br {
   display: none;
 }
 
@@ -547,14 +548,6 @@
 }
 
 [data-theme="bedrock"] .llamero-mark-br {
-  display: inline-block;
-}
-
-[data-theme="catawampus"] .llamero-mark-default {
-  display: none;
-}
-
-[data-theme="catawampus"] .llamero-mark-cw {
   display: inline-block;
 }
 

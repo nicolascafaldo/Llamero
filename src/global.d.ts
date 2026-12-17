@@ -4,6 +4,7 @@ export interface LlamadDesktopBridge {
   pickDirectory: (defaultPath?: string) => Promise<string | null>;
   openPath?: (targetPath: string) => Promise<boolean>;
   openExternal?: (url: string) => Promise<boolean>;
+  relaunchApp?: () => Promise<boolean>;
 }
 
 declare global {

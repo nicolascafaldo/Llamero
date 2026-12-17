@@ -1,7 +1,6 @@
 export type ThemeId =
   | 'acidwave-69'
   | 'bedrock'
-  | 'catawampus'
   | 'cluster-amber'
   | 'emerald-terminal'
   | 'free-intelligence'
@@ -31,12 +30,6 @@ export const THEMES: ThemeOption[] = [
     name: 'bedrock',
     mode: 'dark',
     swatches: ['#0B0F17', '#38BDF8', '#E6EDF7', '#34D399'],
-  },
-  {
-    id: 'catawampus',
-    name: 'catawampus',
-    mode: 'dark',
-    swatches: ['#181825', '#89B4FA', '#CBA6F7', '#F38BA8'],
   },
   {
     id: 'cluster-amber',
@@ -103,7 +96,8 @@ const LEGACY_THEME_MAP: Record<string, ThemeId> = {
   'obsidian-dark': 'bedrock',
   'llamad-light': 'llamero-light',
   'synthwave-84': 'acidwave-69',
-  'catppuccin-mocha': 'catawampus',
+  'catppuccin-mocha': 'free-intelligence',
+  'catawampus': 'free-intelligence',
 };
 
 export function loadSavedTheme(): ThemeId {

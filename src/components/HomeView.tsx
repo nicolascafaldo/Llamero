@@ -43,6 +43,7 @@ interface HomeViewProps {
   logs: DaemonLogEntry[];
   themeId: ThemeId;
   onNavigate: (dest: HomeDestination) => void;
+  onOpenPublicSite?: () => void;
 }
 
 function workspaceBasename(fullPath: string): string {
@@ -62,6 +63,7 @@ export function HomeView({
   logs,
   themeId,
   onNavigate,
+  onOpenPublicSite,
 }: HomeViewProps) {
   const modelCount = Object.keys(config.models).length;
   const activePullCount = pulls.filter((p) => p.status === 'downloading').length;
@@ -191,7 +193,7 @@ export function HomeView({
       index: '05',
       title: 'Settings',
       description:
-        'Themes, approval policies, sub-agents, custom commands, and runtime YAML.',
+        'Themes, WireGuard/Tor/VPN tunnels, approval policies, sub-agents, and runtime YAML.',
       icon: Settings,
       meta: (
         <span className="flex items-center gap-2 font-mono text-[11px]">
@@ -223,13 +225,25 @@ export function HomeView({
   ];
 
   return (
-    <div className="min-h-screen bg-canvas kinetic-canvas-bg text-ink flex flex-col">
+    <div className="h-screen w-full overflow-y-auto bg-canvas kinetic-canvas-bg text-ink flex flex-col">
       <main className="flex-1 flex flex-col justify-center max-w-5xl w-full mx-auto px-6 py-12 sm:py-16">
         {/* Kinetic Slash Brand Anchor + Speed Rule */}
         <div className="mb-8 space-y-5">
-          <h1>
-            <LlameroBrandMark size="lg" />
-          </h1>
+          <div className="flex items-center justify-between gap-4">
+            <h1>
+              <LlameroBrandMark size="lg" />
+            </h1>
+            {onOpenPublicSite && (
+              <button
+                type="button"
+                onClick={onOpenPublicSite}
+                className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <span>Website &amp; Docs</span>
+                <ArrowUpRight className="h-3.5 w-3.5 text-accent" />
+              </button>
+            )}
+          </div>
 
           <div className="flex items-center gap-1.5" aria-hidden="true">
             <span className="h-[2.5px] w-14 -skew-x-12" style={{ backgroundColor: 'var(--slash-1, var(--accent-primary))' }} />

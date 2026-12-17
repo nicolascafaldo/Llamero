@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Download, Copy, Check, Save } from 'lucide-react';
 import type { DaemonConfig, ExecutionMode, HostEnvironmentInfo } from '../../shared/types';
 import { downloadTextFile } from '../utils/format';
+import { KineticSlashes } from './LlameroMark';
 
 interface YamlConfigViewProps {
   config: DaemonConfig;
@@ -133,14 +134,17 @@ export function YamlConfigView({
       {/* Daemon Runtime Settings */}
       <form
         onSubmit={handleSaveSettings}
-        className="rounded-xl border border-border-subtle bg-surface p-5 space-y-4"
+        className="kinetic-card rounded-sm border border-border-subtle bg-surface p-5 space-y-4"
       >
         <div className="flex items-center justify-between gap-4 border-b border-border-subtle pb-3">
-          <h2 className="text-sm font-semibold text-ink">Daemon Settings</h2>
+          <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+            <span>Daemon Settings</span>
+            <KineticSlashes size="xs" />
+          </h2>
           <button
             type="submit"
             disabled={savingSettings}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-50 transition-colors whitespace-nowrap"
+            className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 whitespace-nowrap cursor-pointer"
           >
             <Save className="h-3.5 w-3.5" />
             {savingSettings ? 'Saving...' : 'Save'}
@@ -155,7 +159,7 @@ export function YamlConfigView({
             <select
               value={executionMode}
               onChange={(e) => setExecutionMode(e.target.value as ExecutionMode)}
-              className="w-full rounded-lg border border-border-strong bg-surface px-2.5 py-2 text-xs text-ink focus:border-accent focus:outline-none"
+              className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
             >
               <option value="auto">
                 Auto ({hostInfo.llamaServerFound ? 'Live' : 'Harness'})
@@ -173,7 +177,7 @@ export function YamlConfigView({
               type="text"
               value={llamaServerBin}
               onChange={(e) => setLlamaServerBin(e.target.value)}
-              className="w-full rounded-lg border border-border-strong px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+              className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
             />
           </div>
 
@@ -185,7 +189,7 @@ export function YamlConfigView({
               type="text"
               value={modelsDir}
               onChange={(e) => setModelsDir(e.target.value)}
-              className="w-full rounded-lg border border-border-strong px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+              className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
             />
           </div>
 
@@ -199,7 +203,7 @@ export function YamlConfigView({
               max={65535}
               value={upstreamPort}
               onChange={(e) => setUpstreamPort(Number(e.target.value) || 8081)}
-              className="w-full rounded-lg border border-border-strong px-3 py-2 font-mono text-xs tabular-nums text-ink focus:border-accent focus:outline-none"
+              className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs tabular-nums text-ink focus:border-accent focus:outline-none transition-colors"
             />
           </div>
 
@@ -212,7 +216,7 @@ export function YamlConfigView({
               min={-1}
               value={defaultKeepAliveSec}
               onChange={(e) => setDefaultKeepAliveSec(Number(e.target.value))}
-              className="w-full rounded-lg border border-border-strong px-3 py-2 font-mono text-xs tabular-nums text-ink focus:border-accent focus:outline-none"
+              className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs tabular-nums text-ink focus:border-accent focus:outline-none transition-colors"
             />
           </div>
         </div>
@@ -220,7 +224,7 @@ export function YamlConfigView({
 
       {feedback && (
         <div
-          className={`rounded-lg border px-4 py-2.5 text-xs ${
+          className={`rounded-sm border px-4 py-2.5 text-xs ${
             feedback.type === 'ok'
               ? 'border-status-ok/40 bg-status-ok/10 text-status-ok'
               : 'border-status-err/40 bg-status-err/10 text-status-err'
@@ -231,9 +235,9 @@ export function YamlConfigView({
       )}
 
       {/* YAML Editor & Exporters */}
-      <section className="rounded-xl border border-border-subtle bg-surface overflow-hidden">
+      <section className="kinetic-card rounded-sm border border-border-subtle bg-surface overflow-hidden">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-border-subtle px-5 py-3">
-          <div className="inline-flex rounded-lg bg-elevated p-0.5">
+          <div className="inline-flex rounded-sm border border-border-subtle bg-canvas p-0.5">
             {(
               [
                 { id: 'models-yaml', label: 'models.yaml' },
@@ -245,10 +249,10 @@ export function YamlConfigView({
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                className={`px-3 py-1 text-xs rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
                   activeTab === tab.id
-                    ? 'bg-surface text-ink shadow-xs'
-                    : 'text-ink-secondary hover:text-ink'
+                    ? 'bg-accent text-accent-ink font-semibold'
+                    : 'text-ink-muted hover:text-ink'
                 }`}
               >
                 {tab.label}
@@ -262,7 +266,7 @@ export function YamlConfigView({
                 type="button"
                 disabled={saving || !dirty}
                 onClick={() => void handleSaveYaml()}
-                className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-45 transition-colors whitespace-nowrap"
+                className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 whitespace-nowrap cursor-pointer"
               >
                 <Save className="h-3.5 w-3.5" />
                 {saving ? 'Validating...' : 'Save & Reload YAML'}
@@ -271,7 +275,7 @@ export function YamlConfigView({
             <button
               type="button"
               onClick={() => void handleCopy()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary hover:bg-elevated transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors whitespace-nowrap cursor-pointer"
             >
               {copied ? <Check className="h-3.5 w-3.5 text-status-ok" /> : <Copy className="h-3.5 w-3.5" />}
               {copied ? 'Copied' : 'Copy'}
@@ -279,7 +283,7 @@ export function YamlConfigView({
             <button
               type="button"
               onClick={() => downloadTextFile(activeFilename, activeContent, 'text/yaml')}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary hover:bg-elevated transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors whitespace-nowrap cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" />
               Download
@@ -296,10 +300,10 @@ export function YamlConfigView({
             }}
             spellCheck={false}
             rows={26}
-            className="w-full p-5 font-mono text-xs text-ink leading-relaxed focus:outline-none resize-y"
+            className="w-full bg-code-bg p-5 font-mono text-xs text-ink leading-relaxed focus:outline-none resize-y"
           />
         ) : (
-          <pre className="p-5 font-mono text-xs text-ink leading-relaxed overflow-x-auto whitespace-pre">
+          <pre className="bg-code-bg p-5 font-mono text-xs text-ink leading-relaxed overflow-x-auto whitespace-pre">
             {activeContent || 'Generating export...'}
           </pre>
         )}

@@ -1,16 +1,31 @@
-import React, { useState, useMemo } from 'react';
-import { X, Plus, Trash2, Copy, Check } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Copy, Plus, Search, X } from 'lucide-react';
 import type {
   DaemonConfig,
+  FlashAttnMode,
   KvCacheType,
   LocalGgufFile,
   ModelCapability,
   ModelEntry,
-  RopeScalingMode,
   WrapperPrefixType,
 } from '../../shared/types';
+import {
+  KV_CACHE_TYPES,
+  LLAMA_CPP_FLAG_CATALOG,
+  migrateDeprecatedLlamaFlags,
+  serializeExtraFlagMap,
+} from '../../shared/llamaFlags';
 import { buildClientCommandPreview, formatBytes } from '../utils/format';
-import { formatCliArgv, tokenizeCliArgs } from '../../shared/cliArgs';
+import {
+  filterProxyManagedFlags,
+  formatCliArgv,
+  hasExplicitFlag,
+  tokenizeCliArgs,
+} from '../../shared/cliArgs';
+import { KineticSlashes } from './LlameroMark';
+import { PillSwitch } from './ui/PillSwitch';
+
+type EditorTab = 'model' | 'flags';
 
 interface ModelEditorDrawerProps {
   config: DaemonConfig;
@@ -23,38 +38,22 @@ interface ModelEditorDrawerProps {
   onSave: (originalAlias: string | null, entry: ModelEntry, restartAfterSave?: boolean) => Promise<void>;
 }
 
-type EditorTab = 'general' | 'hardware' | 'advanced' | 'flags';
-
-const MOE_PRESETS = [
-  { label: 'All MoE experts -> CPU', rule: '.ffn_.*_exps.=CPU' },
-  { label: 'Layers 12+ experts -> CPU', rule: 'blk\\.(1[2-9]|[2-9][0-9])\\.ffn_.*_exps\\.=CPU' },
-  { label: 'FFN up/down experts -> CPU', rule: '.ffn_(up|down)_exps.=CPU' },
-];
-
-const EXTRA_FLAG_PRESETS = [
-  { label: '--n-cpu-moe 24', snippet: '--n-cpu-moe 24' },
-  { label: '--cpu-moe', snippet: '--cpu-moe' },
-  { label: '--reasoning-format deepseek', snippet: '--reasoning-format deepseek' },
-  { label: '--chat-template-kwargs (no think)', snippet: `--chat-template-kwargs '{"enable_thinking":false}'` },
-  { label: '--split-mode row', snippet: '--split-mode row' },
-  { label: '--tensor-split 24,24', snippet: '--tensor-split 24,24' },
-  { label: '--fit on', snippet: '--fit on' },
-  { label: '--no-mmap', snippet: '--no-mmap' },
-  { label: '--mlock', snippet: '--mlock' },
-  { label: '--cache-reuse 256', snippet: '--cache-reuse 256' },
-  { label: '--metrics', snippet: '--metrics' },
-  { label: '--slots', snippet: '--slots' },
-];
-
-const CTX_PRESETS = [8192, 16384, 32768, 65536, 131072, 262144];
+interface SearchableFlagItem {
+  id: string;
+  flag: string;
+  aliases: string[];
+  description: string;
+  takesValue: boolean;
+  defaultText: string | null;
+}
 
 const KEEP_ALIVE_PRESETS = [
-  { sec: 0, label: '0s (Immediate)' },
+  { sec: 0, label: '0s' },
   { sec: 60, label: '1m' },
   { sec: 300, label: '5m' },
   { sec: 900, label: '15m' },
   { sec: 1800, label: '30m' },
-  { sec: -1, label: 'Pinned (-1)' },
+  { sec: -1, label: 'Never (-1)' },
 ];
 
 const CAPABILITIES: { key: ModelCapability; label: string }[] = [
@@ -64,6 +63,127 @@ const CAPABILITIES: { key: ModelCapability; label: string }[] = [
   { key: 'vision', label: 'Vision' },
   { key: 'embeddings', label: 'Embeddings' },
 ];
+
+/**
+ * Flags owned exclusively by the Model tab or Core Flags grid.
+ */
+const DEDICATED_FLAG_KEYS = new Set([
+  // Model tab
+  'model',
+  'hfRepo',
+  'alias',
+  // Core flags
+  'ngl',
+  'ctxSize',
+  'batchSize',
+  'ubatchSize',
+  'flashAttn',
+  'cacheTypeK',
+  'cacheTypeV',
+  'threads',
+  'parallel',
+  'jinja',
+  'embeddings',
+]);
+
+/**
+ * Core keys skipped when serializing legacy `llamaArgs.flags` maps into the unified Arguments box.
+ */
+const LEGACY_STRUCTURED_CORE_KEYS = new Set([
+  'model',
+  'hfRepo',
+  'alias',
+  'host',
+  'port',
+  'ngl',
+  'ctxSize',
+  'batchSize',
+  'ubatchSize',
+  'parallel',
+  'threads',
+  'loadMode',
+  'lazyMode',
+  'fit',
+  'fitCtx',
+  'fitTarget',
+  'flashAttn',
+  'cacheTypeK',
+  'cacheTypeV',
+  'jinja',
+  'embeddings',
+  'overrideTensor',
+  'ropeScaling',
+  'ropeScale',
+  'ropeFreqBase',
+  'ropeFreqScale',
+  'yarnOrigCtx',
+  'yarnExtFactor',
+  'yarnAttnFactor',
+  'yarnBetaSlow',
+  'yarnBetaFast',
+  'draftModelPath',
+  'draftMax',
+  'draftMin',
+  'draftNgl',
+]);
+
+/**
+ * Flat, deduplicated list of all searchable llama-server flags for the unified Arguments section.
+ */
+const SEARCHABLE_FLAGS: SearchableFlagItem[] = LLAMA_CPP_FLAG_CATALOG.flatMap((spec) => {
+  if (spec.proxyManaged || spec.cliInfoOnly || DEDICATED_FLAG_KEYS.has(spec.key)) {
+    return [];
+  }
+
+  // Expand boolean on/off flag pairs (e.g. --kv-offload / --no-kv-offload) into two direct CLI flags
+  if (spec.negativeFlag) {
+    const posAliases = spec.aliases.filter(
+      (a) => a !== spec.flag && a !== spec.negativeFlag && !a.startsWith('-n') && !a.startsWith('--no-')
+    );
+    const negAliases = spec.aliases.filter(
+      (a) => a !== spec.flag && a !== spec.negativeFlag && (a.startsWith('-n') || a.startsWith('--no-'))
+    );
+    return [
+      {
+        id: spec.key,
+        flag: spec.flag,
+        aliases: posAliases,
+        description: spec.description,
+        takesValue: false,
+        defaultText: null,
+      },
+      {
+        id: `${spec.key}:off`,
+        flag: spec.negativeFlag,
+        aliases: negAliases,
+        description: spec.description,
+        takesValue: false,
+        defaultText: null,
+      },
+    ];
+  }
+
+  const takesValue = spec.valueType !== 'boolean';
+  const defaultText =
+    takesValue && spec.defaultValue !== undefined ? String(spec.defaultValue) : null;
+
+  return [
+    {
+      id: spec.key,
+      flag: spec.flag,
+      aliases: spec.aliases.filter((a) => a !== spec.flag),
+      description: spec.description,
+      takesValue,
+      defaultText,
+    },
+  ];
+});
+
+function normalizeFlashAttnUi(val: boolean | FlashAttnMode | undefined): FlashAttnMode {
+  if (val === true || val === 'on') return 'on';
+  if (val === false || val === 'off') return 'off';
+  return 'auto';
+}
 
 function createBlankModel(defaultKeepAliveSec: number): ModelEntry {
   return {
@@ -78,26 +198,151 @@ function createBlankModel(defaultKeepAliveSec: number): ModelEntry {
     keepAliveSec: defaultKeepAliveSec,
     wrapper: { type: 'none' },
     llamaArgs: {
-      ngl: 99,
+      ngl: 'auto',
       ctxSize: 32768,
       batchSize: 2048,
       ubatchSize: 512,
       parallel: 1,
       threads: null,
-      flashAttn: true,
+      loadMode: 'auto',
+      lazyMode: 'auto',
+      fit: 'on',
+      fitCtx: null,
+      fitTarget: '',
+      flashAttn: 'auto',
       cacheTypeK: 'q8_0',
       cacheTypeV: 'q8_0',
       jinja: true,
       embeddings: false,
       overrideTensors: [],
       ropeScaling: 'none',
+      ropeScale: null,
       ropeFreqBase: null,
       ropeFreqScale: null,
       yarnOrigCtx: null,
+      yarnExtFactor: null,
+      yarnAttnFactor: null,
+      yarnBetaSlow: null,
+      yarnBetaFast: null,
       draftModelPath: '',
       draftMax: null,
       draftMin: null,
       draftNgl: null,
+      flags: {},
+      extraArgs: [],
+    },
+  };
+}
+
+/**
+ * Merges all non-core additional flags (legacy typed fields, `flags` map, and `extraArgs`)
+ * into a single CLI arguments string so the Arguments box is the sole source of truth.
+ */
+function extractUnifiedArguments(model: ModelEntry | null): string {
+  if (!model) return '';
+  const a = model.llamaArgs;
+  const migrated = migrateDeprecatedLlamaFlags(a.extraArgs || []);
+  const passthrough = filterProxyManagedFlags(migrated.cleanedArgs);
+  const tokens: string[] = [];
+
+  const effectiveLoadMode = a.loadMode && a.loadMode !== 'auto' ? a.loadMode : migrated.inferredLoadMode;
+  if (effectiveLoadMode && !hasExplicitFlag(passthrough, ['-lm', '--load-mode'])) {
+    tokens.push('--load-mode', effectiveLoadMode);
+  }
+  if (a.lazyMode && a.lazyMode !== 'auto' && !hasExplicitFlag(passthrough, ['-lzm', '--lazy-mode'])) {
+    tokens.push('--lazy-mode', a.lazyMode);
+  }
+  if (a.fit === 'off' && !hasExplicitFlag(passthrough, ['-fit', '--fit'])) {
+    tokens.push('--fit', 'off');
+  }
+  if (a.fitCtx !== null && a.fitCtx !== undefined && !hasExplicitFlag(passthrough, ['-fitc', '--fit-ctx'])) {
+    tokens.push('--fit-ctx', String(a.fitCtx));
+  }
+  if (a.fitTarget && a.fitTarget.trim() && !hasExplicitFlag(passthrough, ['-fitt', '--fit-target'])) {
+    tokens.push('--fit-target', a.fitTarget.trim());
+  }
+  for (const rule of a.overrideTensors || []) {
+    if (rule.trim()) tokens.push('--override-tensor', rule.trim());
+  }
+  if (a.ropeScaling && a.ropeScaling !== 'none' && !hasExplicitFlag(passthrough, ['--rope-scaling'])) {
+    tokens.push('--rope-scaling', a.ropeScaling);
+  }
+  if (a.ropeScale !== null && a.ropeScale !== undefined && !hasExplicitFlag(passthrough, ['--rope-scale'])) {
+    tokens.push('--rope-scale', String(a.ropeScale));
+  }
+  if (a.ropeFreqBase !== null && a.ropeFreqBase !== undefined && !hasExplicitFlag(passthrough, ['--rope-freq-base'])) {
+    tokens.push('--rope-freq-base', String(a.ropeFreqBase));
+  }
+  if (a.ropeFreqScale !== null && a.ropeFreqScale !== undefined && !hasExplicitFlag(passthrough, ['--rope-freq-scale'])) {
+    tokens.push('--rope-freq-scale', String(a.ropeFreqScale));
+  }
+  if (a.yarnOrigCtx !== null && a.yarnOrigCtx !== undefined && !hasExplicitFlag(passthrough, ['--yarn-orig-ctx'])) {
+    tokens.push('--yarn-orig-ctx', String(a.yarnOrigCtx));
+  }
+  if (a.yarnExtFactor !== null && a.yarnExtFactor !== undefined && !hasExplicitFlag(passthrough, ['--yarn-ext-factor'])) {
+    tokens.push('--yarn-ext-factor', String(a.yarnExtFactor));
+  }
+  if (a.yarnAttnFactor !== null && a.yarnAttnFactor !== undefined && !hasExplicitFlag(passthrough, ['--yarn-attn-factor'])) {
+    tokens.push('--yarn-attn-factor', String(a.yarnAttnFactor));
+  }
+  if (a.yarnBetaSlow !== null && a.yarnBetaSlow !== undefined && !hasExplicitFlag(passthrough, ['--yarn-beta-slow'])) {
+    tokens.push('--yarn-beta-slow', String(a.yarnBetaSlow));
+  }
+  if (a.yarnBetaFast !== null && a.yarnBetaFast !== undefined && !hasExplicitFlag(passthrough, ['--yarn-beta-fast'])) {
+    tokens.push('--yarn-beta-fast', String(a.yarnBetaFast));
+  }
+  if (a.draftModelPath && a.draftModelPath.trim() && !hasExplicitFlag(passthrough, ['-md', '--model-draft'])) {
+    tokens.push('--model-draft', a.draftModelPath.trim());
+  }
+  if (a.draftMax !== null && a.draftMax !== undefined && !hasExplicitFlag(passthrough, ['--draft-max'])) {
+    tokens.push('--draft-max', String(a.draftMax));
+  }
+  if (a.draftMin !== null && a.draftMin !== undefined && !hasExplicitFlag(passthrough, ['--draft-min'])) {
+    tokens.push('--draft-min', String(a.draftMin));
+  }
+  if (a.draftNgl !== null && a.draftNgl !== undefined && !hasExplicitFlag(passthrough, ['-ngld', '--gpu-layers-draft', '--n-gpu-layers-draft'])) {
+    tokens.push('-ngld', String(a.draftNgl));
+  }
+
+  for (const tok of serializeExtraFlagMap(a.flags, passthrough, LEGACY_STRUCTURED_CORE_KEYS)) {
+    tokens.push(tok);
+  }
+  for (const extra of passthrough) {
+    tokens.push(extra);
+  }
+
+  return formatCliArgv(tokens);
+}
+
+/**
+ * Resets non-core structured fields on the draft once they have been merged into `argsInput`
+ * so removing a flag from Arguments cleanly removes it from the saved model.
+ */
+function stripNonCoreFields(model: ModelEntry): ModelEntry {
+  return {
+    ...model,
+    llamaArgs: {
+      ...model.llamaArgs,
+      loadMode: 'auto',
+      lazyMode: 'auto',
+      fit: 'on',
+      fitCtx: null,
+      fitTarget: '',
+      overrideTensors: [],
+      ropeScaling: 'none',
+      ropeScale: null,
+      ropeFreqBase: null,
+      ropeFreqScale: null,
+      yarnOrigCtx: null,
+      yarnExtFactor: null,
+      yarnAttnFactor: null,
+      yarnBetaSlow: null,
+      yarnBetaFast: null,
+      draftModelPath: '',
+      draftMax: null,
+      draftMin: null,
+      draftNgl: null,
+      flags: {},
       extraArgs: [],
     },
   };
@@ -109,7 +354,7 @@ export function ModelEditorDrawer({
   localFiles,
   isCurrentlyRunning = false,
   mode = 'create',
-  initialTab = 'general',
+  initialTab = 'model',
   onClose,
   onSave,
 }: ModelEditorDrawerProps) {
@@ -121,59 +366,87 @@ export function ModelEditorDrawer({
     if (mode === 'duplicate') {
       cloned.alias = `${cloned.alias}-copy`;
     }
-    return cloned;
+    return stripNonCoreFields(cloned);
   });
-  const [newTensorRule, setNewTensorRule] = useState('');
-  const [extraArgsInput, setExtraArgsInput] = useState(
-    initialModel ? formatCliArgv(initialModel.llamaArgs.extraArgs) : ''
-  );
+  const [argsInput, setArgsInput] = useState(() => extractUnifiedArguments(initialModel));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
-  const parsedExtraArgs = useMemo(() => tokenizeCliArgs(extraArgsInput), [extraArgsInput]);
+  // Flag search combobox state
+  const [flagSearch, setFlagSearch] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [highlightedIdx, setHighlightedIdx] = useState(0);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const argsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Quick sync helpers for --n-cpu-moe and --cpu-moe inside extraArgsInput
-  const nCpuMoeValue = useMemo(() => {
-    const idx = parsedExtraArgs.findIndex((t) => t === '--n-cpu-moe' || t === '-ncmoe');
-    if (idx !== -1 && parsedExtraArgs[idx + 1]) return parsedExtraArgs[idx + 1];
-    const eq = parsedExtraArgs.find((t) => t.startsWith('--n-cpu-moe='));
-    return eq ? eq.split('=')[1] : '';
-  }, [parsedExtraArgs]);
-
-  const cpuMoeEnabled = useMemo(
-    () => parsedExtraArgs.includes('--cpu-moe') || parsedExtraArgs.includes('-cmoe'),
-    [parsedExtraArgs]
+  const parsedArgs = useMemo(() => tokenizeCliArgs(argsInput), [argsInput]);
+  const addedFlagCount = useMemo(
+    () => parsedArgs.filter((tok) => tok.startsWith('-')).length,
+    [parsedArgs]
   );
 
-  const setNCpuMoe = (val: string) => {
-    const cleaned = val.trim();
-    const filtered: string[] = [];
-    for (let i = 0; i < parsedExtraArgs.length; i++) {
-      const tok = parsedExtraArgs[i];
-      if (tok === '--n-cpu-moe' || tok === '-ncmoe') {
-        i += 1;
-        continue;
+  const matchingFlags = useMemo(() => {
+    const q = flagSearch.trim().toLowerCase();
+    if (!q) return SEARCHABLE_FLAGS;
+    return SEARCHABLE_FLAGS.filter(
+      (item) =>
+        item.flag.toLowerCase().includes(q) ||
+        item.aliases.some((a) => a.toLowerCase().includes(q)) ||
+        item.description.toLowerCase().includes(q)
+    );
+  }, [flagSearch]);
+
+  useEffect(() => {
+    setHighlightedIdx(0);
+  }, [flagSearch]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) {
+        setSearchOpen(false);
       }
-      if (tok.startsWith('--n-cpu-moe=')) continue;
-      filtered.push(tok);
-    }
-    if (cleaned) {
-      filtered.push('--n-cpu-moe', cleaned);
-    }
-    setExtraArgsInput(formatCliArgv(filtered));
-  };
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => document.removeEventListener('mousedown', handlePointerDown);
+  }, [searchOpen]);
 
-  const toggleCpuMoe = (enabled: boolean) => {
-    const filtered = parsedExtraArgs.filter((t) => t !== '--cpu-moe' && t !== '-cmoe');
-    if (enabled) filtered.push('--cpu-moe');
-    setExtraArgsInput(formatCliArgv(filtered));
-  };
+  const insertFlagIntoArguments = (item: SearchableFlagItem) => {
+    const base = argsInput;
+    const trimmedEnd = base.replace(/\s+$/, '');
+    const prefix = trimmedEnd ? `${trimmedEnd} ` : '';
 
-  const appendFlagPreset = (snippet: string) => {
-    setExtraArgsInput((prev) => {
-      const trimmed = prev.trim();
-      return trimmed ? `${trimmed} ${snippet}` : snippet;
+    let nextValue: string;
+    let selStart: number;
+    let selEnd: number;
+
+    if (!item.takesValue) {
+      nextValue = `${prefix}${item.flag}`;
+      selStart = nextValue.length;
+      selEnd = nextValue.length;
+    } else if (item.defaultText !== null) {
+      const beforeVal = `${prefix}${item.flag} `;
+      nextValue = `${beforeVal}${item.defaultText}`;
+      // Select the default value so the user can keep it or type immediately to replace it
+      selStart = beforeVal.length;
+      selEnd = nextValue.length;
+    } else {
+      // No default preset in llama.cpp: leave a trailing space ready for immediate value entry
+      nextValue = `${prefix}${item.flag} `;
+      selStart = nextValue.length;
+      selEnd = nextValue.length;
+    }
+
+    setArgsInput(nextValue);
+    setFlagSearch('');
+    setSearchOpen(false);
+
+    requestAnimationFrame(() => {
+      const el = argsTextareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(selStart, selEnd);
     });
   };
 
@@ -182,10 +455,10 @@ export function ModelEditorDrawer({
       ...draft,
       llamaArgs: {
         ...draft.llamaArgs,
-        extraArgs: parsedExtraArgs,
+        extraArgs: parsedArgs,
       },
     }),
-    [draft, parsedExtraArgs]
+    [draft, parsedArgs]
   );
 
   const commandPreview = useMemo(
@@ -219,45 +492,31 @@ export function ModelEditorDrawer({
     });
   };
 
-  const addTensorRule = (rule: string) => {
-    const cleaned = rule.trim();
-    if (!cleaned || draft.llamaArgs.overrideTensors.includes(cleaned)) return;
-    updateArgs('overrideTensors', [...draft.llamaArgs.overrideTensors, cleaned]);
-    setNewTensorRule('');
-  };
-
-  const removeTensorRule = (rule: string) => {
-    updateArgs(
-      'overrideTensors',
-      draft.llamaArgs.overrideTensors.filter((r) => r !== rule)
-    );
-  };
-
   const handleCopyCommand = async () => {
     try {
       await navigator.clipboard.writeText(commandPreview);
       setCopiedCmd(true);
       setTimeout(() => setCopiedCmd(false), 1800);
     } catch {
-      // ignore
+      // ignore clipboard errors
     }
   };
 
   const submitWithRestart = async (restartAfterSave: boolean) => {
     setError(null);
     if (!draft.alias.trim()) {
-      setError('Model alias is required (e.g. qwen4-35b).');
-      setActiveTab('general');
+      setError('Model alias (--alias) is required.');
+      setActiveTab('model');
       return;
     }
     if (draft.source === 'local' && !draft.ggufPath.trim()) {
-      setError('GGUF file path is required for local models.');
-      setActiveTab('general');
+      setError('Model path (-m) is required.');
+      setActiveTab('model');
       return;
     }
     if (draft.source === 'huggingface' && !draft.hfRepo?.trim()) {
-      setError('Hugging Face repository (owner/repo) is required for -hf models.');
-      setActiveTab('general');
+      setError('Hugging Face repository (-hf) is required.');
+      setActiveTab('model');
       return;
     }
 
@@ -266,7 +525,7 @@ export function ModelEditorDrawer({
       await onSave(isEditing ? initialModel?.alias ?? null : null, previewModel, restartAfterSave);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save model entry.');
+      setError(err instanceof Error ? err.message : 'Could not save model configuration.');
     } finally {
       setSaving(false);
     }
@@ -282,244 +541,239 @@ export function ModelEditorDrawer({
       className="fixed inset-0 z-50 flex justify-end bg-black/50"
       role="dialog"
       aria-modal="true"
-      aria-label={isEditing ? `Configure ${initialModel?.alias}` : 'Register model preset'}
+      aria-label={isEditing ? `Edit ${initialModel?.alias}` : 'Register model'}
     >
       <div className="flex h-full w-full max-w-3xl flex-col bg-surface border-l border-border-subtle">
-        {/* Top Header */}
+        {/* Header */}
         <div className="flex items-center justify-between border-b border-border-subtle px-6 py-4">
-          <div>
-            <h2 className="font-display text-lg font-semibold text-ink">
+          <h2 className="kinetic-heading text-base text-ink flex items-center gap-2">
+            <span>
               {mode === 'duplicate'
                 ? `Duplicate ${initialModel?.alias}`
-                : mode === 'register-local'
-                  ? 'Register Downloaded .gguf & Set Flags'
-                  : isEditing
-                    ? `Configure ${initialModel?.alias}`
-                    : 'Register Model Preset'}
-            </h2>
-            <p className="text-xs text-ink-muted mt-0.5">
-              Saved directly to models.yaml and mapped to exact llama-server argv tokens.
-            </p>
-          </div>
+                : isEditing
+                  ? `Edit ${initialModel?.alias}`
+                  : 'Register Model'}
+            </span>
+            <KineticSlashes size="xs" />
+          </h2>
           <button
             type="button"
             onClick={onClose}
-            className="flex h-9 w-9 items-center justify-center rounded-md text-ink-muted hover:bg-elevated hover:text-ink transition-colors"
+            className="flex h-8 w-8 items-center justify-center rounded-sm text-ink-muted hover:bg-elevated hover:text-ink transition-colors cursor-pointer"
             aria-label="Close editor"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Sticky Live Resolved Command Preview */}
-        <div className="bg-code-bg px-6 py-3.5 text-ink border-b border-border-subtle">
+        {/* Live llama-server Command Preview */}
+        <div className="bg-canvas px-6 py-3 border-b border-border-subtle">
           <div className="flex items-center justify-between mb-1">
-            <span className="text-[11px] font-medium text-ink-muted">
-              Exact command llama.cpp will run when you start this model
-            </span>
+            <span className="text-[11px] font-medium text-ink-muted">llama-server command</span>
             <button
               type="button"
               onClick={() => void handleCopyCommand()}
-              className="inline-flex items-center gap-1.5 text-[11px] font-medium text-ink-muted hover:text-ink transition-colors"
+              className="inline-flex items-center gap-1.5 text-[11px] font-medium text-ink-muted hover:text-ink transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              {copiedCmd ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-              {copiedCmd ? 'Copied' : 'Copy Command'}
+              {copiedCmd ? <Check className="h-3 w-3 text-status-ok" /> : <Copy className="h-3 w-3" />}
+              {copiedCmd ? 'Copied' : 'Copy'}
             </button>
           </div>
-          <pre className="font-mono text-xs text-ink whitespace-pre-wrap break-all leading-relaxed max-h-24 overflow-y-auto">
+          <pre className="font-mono text-xs text-ink whitespace-pre-wrap break-all leading-relaxed max-h-20 overflow-y-auto">
             {commandPreview}
           </pre>
         </div>
 
-        {/* Section Tabs */}
-        <div className="border-b border-border-subtle bg-elevated px-6 py-2.5 flex items-center gap-1 overflow-x-auto">
-          {(
-            [
-              { id: 'general', label: 'General & Weights' },
-              { id: 'hardware', label: 'GPU, CPU & MoE' },
-              { id: 'advanced', label: 'RoPE & Speculative' },
-              { id: 'flags', label: `All CLI Flags (${parsedExtraArgs.length})` },
-            ] as { id: EditorTab; label: string }[]
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === tab.id
-                  ? 'bg-surface text-ink shadow-xs'
-                  : 'text-ink-secondary hover:text-ink'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+        {/* Tabs */}
+        <div className="border-b border-border-subtle bg-surface px-6 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('model')}
+            className={`px-3 py-2.5 text-xs border-b-2 -mb-px transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'model'
+                ? 'border-accent text-ink font-semibold'
+                : 'border-transparent text-ink-muted hover:text-ink'
+            }`}
+          >
+            Model
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('flags')}
+            className={`px-3 py-2.5 text-xs border-b-2 -mb-px transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'flags'
+                ? 'border-accent text-ink font-semibold'
+                : 'border-transparent text-ink-muted hover:text-ink'
+            }`}
+          >
+            {addedFlagCount > 0 ? `llama-server Flags (${addedFlagCount})` : 'llama-server Flags'}
+          </button>
         </div>
 
         {/* Scrollable Form Body */}
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
           {error && (
-            <div className="rounded-md border border-status-err/40 bg-status-err/10 px-3.5 py-2.5 text-sm text-status-err">
+            <div className="rounded-sm border border-status-err/45 bg-status-err/10 px-3.5 py-2.5 text-xs text-status-err">
               {error}
             </div>
           )}
 
-          {/* TAB 1: GENERAL & WEIGHTS */}
-          {activeTab === 'general' && (
+          {/* TAB 1: MODEL */}
+          {activeTab === 'model' && (
             <div className="space-y-5">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-ink-secondary mb-1.5">
-                    Model Alias (API &quot;model&quot; ID)
+                    Model alias <span className="font-mono text-ink-muted">(--alias)</span>
                   </label>
                   <input
                     type="text"
                     value={draft.alias}
                     onChange={(e) => setDraft((p) => ({ ...p, alias: e.target.value }))}
-                    placeholder="qwen4-35b-moe"
-                    className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                    placeholder="qwen3-30b-a3b"
+                    className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                   />
                 </div>
 
                 <div>
                   <label className="block text-xs font-medium text-ink-secondary mb-1.5">
-                    Architecture Label
+                    Architecture <span className="text-ink-muted">(optional)</span>
                   </label>
                   <input
                     type="text"
                     value={draft.architecture || ''}
                     onChange={(e) => setDraft((p) => ({ ...p, architecture: e.target.value }))}
-                    placeholder="MoE · 35B (3B active)"
-                    className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                    placeholder="MoE · 30B (3B active)"
+                    className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                   />
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-ink-secondary mb-1.5">
-                  Weight Source
-                </label>
-                <div className="inline-flex rounded-md bg-elevated p-1">
+              {/* Model Source */}
+              <div className="space-y-3">
+                <div className="inline-flex rounded-sm border border-border-subtle bg-canvas p-0.5">
                   <button
                     type="button"
                     onClick={() => setDraft((p) => ({ ...p, source: 'local' }))}
-                    className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                    className={`px-3 py-1 text-xs rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       draft.source === 'local'
-                        ? 'bg-surface text-ink shadow-xs'
-                        : 'text-ink-secondary hover:text-ink'
+                        ? 'bg-accent text-accent-ink font-semibold'
+                        : 'text-ink-muted hover:text-ink'
                     }`}
                   >
-                    Local GGUF File (-m)
+                    Local GGUF (-m)
                   </button>
                   <button
                     type="button"
                     onClick={() => setDraft((p) => ({ ...p, source: 'huggingface' }))}
-                    className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                    className={`px-3 py-1 text-xs rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       draft.source === 'huggingface'
-                        ? 'bg-surface text-ink shadow-xs'
-                        : 'text-ink-secondary hover:text-ink'
+                        ? 'bg-accent text-accent-ink font-semibold'
+                        : 'text-ink-muted hover:text-ink'
                     }`}
                   >
-                    Hugging Face Native (-hf)
+                    Hugging Face (-hf)
                   </button>
                 </div>
-              </div>
 
-              {draft.source === 'local' ? (
-                <div className="space-y-2.5">
-                  {localFiles.length > 0 && (
+                {draft.source === 'local' ? (
+                  <div className="space-y-3">
+                    {localFiles.length > 0 && (
+                      <div>
+                        <label className="block text-xs font-medium text-ink-secondary mb-1">
+                          Select local file in <span className="font-mono">{config.modelsDir}</span>
+                        </label>
+                        <select
+                          value={
+                            localFiles.some(
+                              (f) => f.relativePath === draft.ggufPath || f.absolutePath === draft.ggufPath
+                            )
+                              ? draft.ggufPath
+                              : ''
+                          }
+                          onChange={(e) => {
+                            const chosen = localFiles.find(
+                              (f) => f.relativePath === e.target.value || f.absolutePath === e.target.value
+                            );
+                            if (!chosen) return;
+                            setDraft((p) => ({
+                              ...p,
+                              ggufPath: chosen.relativePath,
+                              alias: p.alias.trim() ? p.alias : chosen.suggestedAlias,
+                              sizeBytes: chosen.sizeBytes,
+                              architecture: p.architecture || `${chosen.quant} · GGUF`,
+                            }));
+                          }}
+                          className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                        >
+                          <option value="">Choose a .gguf file...</option>
+                          {localFiles.map((f) => (
+                            <option key={f.absolutePath} value={f.relativePath}>
+                              {f.filename} ({f.quant} · {formatBytes(f.sizeBytes)})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                     <div>
-                      <label className="block text-xs font-medium text-ink-secondary mb-1">
-                        Pick from Downloaded .gguf Files ({config.modelsDir})
+                      <label className="block text-xs font-medium text-ink-secondary mb-1.5">
+                        Model path <span className="font-mono text-ink-muted">(-m, --model)</span>
                       </label>
-                      <select
-                        value={
-                          localFiles.some((f) => f.relativePath === draft.ggufPath || f.absolutePath === draft.ggufPath)
-                            ? draft.ggufPath
-                            : ''
-                        }
-                        onChange={(e) => {
-                          const chosen = localFiles.find(
-                            (f) => f.relativePath === e.target.value || f.absolutePath === e.target.value
-                          );
-                          if (!chosen) return;
-                          setDraft((p) => ({
-                            ...p,
-                            ggufPath: chosen.relativePath,
-                            alias: p.alias.trim() ? p.alias : chosen.suggestedAlias,
-                            sizeBytes: chosen.sizeBytes,
-                            architecture: p.architecture || `${chosen.quant} · Local GGUF`,
-                          }));
-                        }}
-                        className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none"
-                      >
-                        <option value="">-- Select a .gguf found on disk --</option>
-                        {localFiles.map((f) => (
-                          <option key={f.absolutePath} value={f.relativePath}>
-                            {f.filename} ({f.quant} · {formatBytes(f.sizeBytes)})
-                          </option>
-                        ))}
-                      </select>
+                      <input
+                        type="text"
+                        value={draft.ggufPath}
+                        onChange={(e) => setDraft((p) => ({ ...p, ggufPath: e.target.value }))}
+                        placeholder="./models/model-Q4_K_M.gguf"
+                        className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                      />
                     </div>
-                  )}
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1.5">
-                      GGUF File Path (-m)
-                    </label>
-                    <input
-                      type="text"
-                      value={draft.ggufPath}
-                      onChange={(e) => setDraft((p) => ({ ...p, ggufPath: e.target.value }))}
-                      placeholder="./models/Qwen4-35B-A3B-Q4_K_M.gguf"
-                      className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-blue-600/15"
-                    />
                   </div>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-ink-secondary mb-1.5">
-                      Hugging Face Repo
-                    </label>
-                    <input
-                      type="text"
-                      value={draft.hfRepo || ''}
-                      onChange={(e) => setDraft((p) => ({ ...p, hfRepo: e.target.value }))}
-                      placeholder="unsloth/Qwen3-30B-A3B-GGUF"
-                      className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
-                    />
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-medium text-ink-secondary mb-1.5">
+                        Hugging Face repo <span className="font-mono text-ink-muted">(-hf, --hf-repo)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={draft.hfRepo || ''}
+                        onChange={(e) => setDraft((p) => ({ ...p, hfRepo: e.target.value }))}
+                        placeholder="unsloth/Qwen3-30B-A3B-GGUF"
+                        className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-ink-secondary mb-1.5">
+                        Quant tag
+                      </label>
+                      <input
+                        type="text"
+                        value={draft.hfQuant || ''}
+                        onChange={(e) => setDraft((p) => ({ ...p, hfQuant: e.target.value }))}
+                        placeholder="Q4_K_M"
+                        className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1.5">
-                      Quant Tag
-                    </label>
-                    <input
-                      type="text"
-                      value={draft.hfQuant || ''}
-                      onChange={(e) => setDraft((p) => ({ ...p, hfQuant: e.target.value }))}
-                      placeholder="Q4_K_M"
-                      className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
-                    />
-                  </div>
-                </div>
-              )}
+                )}
+              </div>
 
               <div>
                 <label className="block text-xs font-medium text-ink-secondary mb-1.5">
-                  Notes / Tuning Summary
+                  Description <span className="text-ink-muted">(optional)</span>
                 </label>
                 <textarea
                   rows={2}
                   value={draft.description}
                   onChange={(e) => setDraft((p) => ({ ...p, description: e.target.value }))}
-                  placeholder="Workstation tuning notes, VRAM fit notes, or ideal client use-cases..."
-                  className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
+                  placeholder="Optional notes..."
+                  className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                 />
               </div>
 
               <div>
                 <span className="block text-xs font-medium text-ink-secondary mb-1.5">Capabilities</span>
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap gap-1.5">
                   {CAPABILITIES.map((cap) => {
                     const active = draft.capabilities.includes(cap.key);
                     return (
@@ -527,10 +781,10 @@ export function ModelEditorDrawer({
                         key={cap.key}
                         type="button"
                         onClick={() => toggleCapability(cap.key)}
-                        className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                        className={`px-3 py-1 text-xs font-medium rounded-sm border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                           active
                             ? 'border-accent bg-accent-soft text-accent'
-                            : 'border-border-subtle bg-surface text-ink-secondary hover:border-border-strong'
+                            : 'border-border-strong bg-canvas text-ink-secondary hover:border-accent hover:text-ink'
                         }`}
                       >
                         {cap.label}
@@ -540,241 +794,43 @@ export function ModelEditorDrawer({
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-border-subtle space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-ink-secondary">
-                    Idle Unload Timeout (keep_alive seconds)
-                  </label>
-                  <input
-                    type="number"
-                    min={-1}
-                    value={draft.keepAliveSec}
-                    onChange={(e) => setDraft((p) => ({ ...p, keepAliveSec: Number(e.target.value) }))}
-                    className="w-28 rounded-md border border-border-strong px-2.5 py-1.5 font-mono text-xs text-right tabular-nums focus:border-accent focus:outline-none"
-                  />
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {KEEP_ALIVE_PRESETS.map((p) => (
-                    <button
-                      key={p.sec}
-                      type="button"
-                      onClick={() => setDraft((prev) => ({ ...prev, keepAliveSec: p.sec }))}
-                      className={`px-2.5 py-1 text-xs font-mono rounded transition-colors whitespace-nowrap ${
-                        draft.keepAliveSec === p.sec
-                          ? 'bg-accent text-accent-ink'
-                          : 'bg-elevated text-ink-secondary hover:bg-elevated'
-                      }`}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="rounded-md border border-border-subtle bg-elevated px-4 py-3 text-xs text-ink-secondary flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <span>
-                  Looking for <code className="font-mono text-ink">--n-cpu-moe</code>, <code className="font-mono text-ink">-ngl</code>, <code className="font-mono text-ink">--override-tensor</code>, or custom CLI flags?
-                </span>
-                <div className="flex items-center gap-3 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('hardware')}
-                    className="font-medium text-accent hover:text-accent whitespace-nowrap"
-                  >
-                    GPU & MoE tab
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('flags')}
-                    className="font-medium text-accent hover:text-accent whitespace-nowrap"
-                  >
-                    All CLI Flags tab
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* TAB 2: GPU, CPU & MoE */}
-          {activeTab === 'hardware' && (
-            <div className="space-y-6">
-              <div className="space-y-4">
-                <h3 className="text-sm font-semibold text-ink border-b border-border-subtle pb-2">
-                  Offload, Context & KV Cache
-                </h3>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">
-                      GPU Layers (-ngl)
+              {/* Runtime Lifecycle & OS Process Wrapper */}
+              <div className="pt-4 border-t border-border-subtle space-y-4">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <label className="text-xs font-medium text-ink-secondary">
+                      Idle unload timeout (seconds)
                     </label>
                     <input
                       type="number"
-                      min={0}
-                      max={999}
-                      value={draft.llamaArgs.ngl}
-                      onChange={(e) => updateArgs('ngl', Number(e.target.value) || 0)}
-                      className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm tabular-nums focus:border-accent focus:outline-none"
+                      min={-1}
+                      value={draft.keepAliveSec}
+                      onChange={(e) => setDraft((p) => ({ ...p, keepAliveSec: Number(e.target.value) }))}
+                      className="w-28 rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-right tabular-nums text-ink focus:border-accent focus:outline-none transition-colors"
                     />
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">
-                      Context (-c)
-                    </label>
-                    <input
-                      type="number"
-                      min={512}
-                      step={1024}
-                      value={draft.llamaArgs.ctxSize}
-                      onChange={(e) => updateArgs('ctxSize', Number(e.target.value) || 4096)}
-                      className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm tabular-nums focus:border-accent focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">
-                      Batch (-b)
-                    </label>
-                    <input
-                      type="number"
-                      min={32}
-                      step={256}
-                      value={draft.llamaArgs.batchSize}
-                      onChange={(e) => updateArgs('batchSize', Number(e.target.value) || 2048)}
-                      className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm tabular-nums focus:border-accent focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">
-                      Micro-batch (-ub)
-                    </label>
-                    <input
-                      type="number"
-                      min={32}
-                      step={128}
-                      value={draft.llamaArgs.ubatchSize}
-                      onChange={(e) => updateArgs('ubatchSize', Number(e.target.value) || 512)}
-                      className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm tabular-nums focus:border-accent focus:outline-none"
-                    />
+                  <div className="flex flex-wrap gap-1.5">
+                    {KEEP_ALIVE_PRESETS.map((p) => (
+                      <button
+                        key={p.sec}
+                        type="button"
+                        onClick={() => setDraft((prev) => ({ ...prev, keepAliveSec: p.sec }))}
+                        className={`px-2.5 py-1 text-xs font-mono rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          draft.keepAliveSec === p.sec
+                            ? 'bg-accent text-accent-ink font-semibold'
+                            : 'border border-border-subtle bg-canvas text-ink-secondary hover:border-accent hover:text-ink'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
-                {/* Quick Context Buttons */}
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-xs text-ink-muted mr-1">Context presets:</span>
-                  {CTX_PRESETS.map((c) => (
-                    <button
-                      key={c}
-                      type="button"
-                      onClick={() => updateArgs('ctxSize', c)}
-                      className={`px-2 py-1 text-xs font-mono rounded transition-colors ${
-                        draft.llamaArgs.ctxSize === c
-                          ? 'bg-accent text-accent-ink'
-                          : 'bg-elevated text-ink-secondary hover:bg-elevated'
-                      }`}
-                    >
-                      {c / 1024}K
-                    </button>
-                  ))}
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">
-                      KV Cache K (-ctk)
-                    </label>
-                    <select
-                      value={draft.llamaArgs.cacheTypeK}
-                      onChange={(e) => updateArgs('cacheTypeK', e.target.value as KvCacheType)}
-                      className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-2 font-mono text-sm focus:border-accent focus:outline-none"
-                    >
-                      <option value="f16">f16</option>
-                      <option value="q8_0">q8_0</option>
-                      <option value="q4_0">q4_0</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">
-                      KV Cache V (-ctv)
-                    </label>
-                    <select
-                      value={draft.llamaArgs.cacheTypeV}
-                      onChange={(e) => updateArgs('cacheTypeV', e.target.value as KvCacheType)}
-                      className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-2 font-mono text-sm focus:border-accent focus:outline-none"
-                    >
-                      <option value="f16">f16</option>
-                      <option value="q8_0">q8_0</option>
-                      <option value="q4_0">q4_0</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">
-                      CPU Threads (-t)
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      placeholder="auto"
-                      value={draft.llamaArgs.threads ?? ''}
-                      onChange={(e) =>
-                        updateArgs('threads', e.target.value ? Number(e.target.value) : null)
-                      }
-                      className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm tabular-nums focus:border-accent focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">
-                      Parallel Slots (-np)
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={64}
-                      value={draft.llamaArgs.parallel}
-                      onChange={(e) => updateArgs('parallel', Math.max(1, Number(e.target.value) || 1))}
-                      className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm tabular-nums focus:border-accent focus:outline-none"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
-                  <label className="inline-flex items-center gap-2 text-sm text-ink-secondary cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={draft.llamaArgs.flashAttn}
-                      onChange={(e) => updateArgs('flashAttn', e.target.checked)}
-                      className="h-4 w-4 rounded border-border-strong text-blue-600"
-                    />
-                    Flash Attention (-fa on)
-                  </label>
-                  <label className="inline-flex items-center gap-2 text-sm text-ink-secondary cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={draft.llamaArgs.jinja}
-                      onChange={(e) => updateArgs('jinja', e.target.checked)}
-                      className="h-4 w-4 rounded border-border-strong text-blue-600"
-                    />
-                    Jinja Tool Templates (--jinja)
-                  </label>
-                  <label className="inline-flex items-center gap-2 text-sm text-ink-secondary cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={draft.llamaArgs.embeddings}
-                      onChange={(e) => updateArgs('embeddings', e.target.checked)}
-                      className="h-4 w-4 rounded border-border-strong text-blue-600"
-                    />
-                    Embeddings (--embedding)
-                  </label>
-                </div>
-              </div>
-
-              {/* NUMA / Affinity Wrapper */}
-              <div className="space-y-3">
-                <h3 className="text-sm font-semibold text-ink border-b border-border-subtle pb-2">
-                  Process Spawn Wrapper
-                </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-medium text-ink-secondary mb-1.5">
-                      NUMA / Affinity Prefix
+                      Process wrapper
                     </label>
                     <select
                       value={draft.wrapper.type}
@@ -788,17 +844,17 @@ export function ModelEditorDrawer({
                               : { type },
                         }));
                       }}
-                      className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-sm focus:border-accent focus:outline-none"
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                     >
-                      <option value="none">Direct llama-server spawn</option>
-                      <option value="numactl-interleave">numactl --interleave=all (multi-socket MoE)</option>
-                      <option value="taskset">taskset -c (pin CPU cores)</option>
+                      <option value="none">None</option>
+                      <option value="numactl-interleave">numactl --interleave=all</option>
+                      <option value="taskset">taskset -c</option>
                     </select>
                   </div>
                   {draft.wrapper.type === 'taskset' && (
                     <div>
                       <label className="block text-xs font-medium text-ink-secondary mb-1.5">
-                        CPU Core List (-c)
+                        CPU cores <span className="font-mono text-ink-muted">(taskset -c)</span>
                       </label>
                       <input
                         type="text"
@@ -810,292 +866,356 @@ export function ModelEditorDrawer({
                           }))
                         }
                         placeholder="0-15"
-                        className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm focus:border-accent focus:outline-none"
+                        className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                       />
                     </div>
                   )}
                 </div>
               </div>
+            </div>
+          )}
 
-              {/* MoE Expert Offload */}
-              <div className="space-y-3">
-                <h3 className="text-sm font-semibold text-ink border-b border-border-subtle pb-2">
-                  MoE Expert Offloading (--n-cpu-moe & --override-tensor)
+          {/* TAB 2: LLAMA-SERVER FLAGS */}
+          {activeTab === 'flags' && (
+            <div className="space-y-7">
+              {/* 1. Core llama-server Flags */}
+              <section className="space-y-4">
+                <h3 className="text-xs font-semibold text-ink border-b border-border-subtle pb-2">
+                  Core flags
                 </h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-3.5">
                   <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">
-                      First N MoE Layers on CPU (--n-cpu-moe)
+                    <label className="block text-xs text-ink mb-1">
+                      <span className="font-mono font-semibold">-ngl</span>{' '}
+                      <span className="text-ink-muted">(--n-gpu-layers)</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={String(draft.llamaArgs.ngl)}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim().toLowerCase();
+                        if (raw === 'auto' || raw === 'all') {
+                          updateArgs('ngl', raw);
+                        } else if (raw === '') {
+                          updateArgs('ngl', 'auto');
+                        } else {
+                          const num = Number(raw);
+                          updateArgs('ngl', Number.isFinite(num) ? Math.max(0, Math.round(num)) : 'auto');
+                        }
+                      }}
+                      placeholder="auto, all, or 99"
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs tabular-nums text-ink focus:border-accent focus:outline-none transition-colors"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-ink mb-1">
+                      <span className="font-mono font-semibold">-c</span>{' '}
+                      <span className="text-ink-muted">(--ctx-size)</span>
                     </label>
                     <input
                       type="number"
                       min={0}
-                      placeholder="e.g. 24 (leave empty to unset)"
-                      value={nCpuMoeValue}
-                      onChange={(e) => setNCpuMoe(e.target.value)}
-                      className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm tabular-nums focus:border-accent focus:outline-none"
+                      step={1024}
+                      value={draft.llamaArgs.ctxSize}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        updateArgs('ctxSize', Number.isFinite(val) ? Math.max(0, val) : 0);
+                      }}
+                      placeholder="0 = model default"
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs tabular-nums text-ink focus:border-accent focus:outline-none transition-colors"
                     />
                   </div>
-                  <label className="inline-flex items-center gap-2 text-sm text-ink-secondary cursor-pointer pb-2">
-                    <input
-                      type="checkbox"
-                      checked={cpuMoeEnabled}
-                      onChange={(e) => toggleCpuMoe(e.target.checked)}
-                      className="h-4 w-4 rounded border-border-strong text-blue-600"
-                    />
-                    Keep all MoE experts on CPU (--cpu-moe)
-                  </label>
-                </div>
 
-                <div className="flex flex-wrap gap-2 pt-1">
-                  {MOE_PRESETS.map((preset) => (
-                    <button
-                      key={preset.rule}
-                      type="button"
-                      onClick={() => addTensorRule(preset.rule)}
-                      className="px-2.5 py-1 text-xs font-medium text-ink-secondary bg-elevated hover:bg-elevated rounded transition-colors whitespace-nowrap"
-                    >
-                      + {preset.label}
-                    </button>
-                  ))}
-                </div>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={newTensorRule}
-                    onChange={(e) => setNewTensorRule(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        addTensorRule(newTensorRule);
-                      }
-                    }}
-                    placeholder=".ffn_.*_exps.=CPU"
-                    className="flex-1 rounded-md border border-border-strong px-3 py-2 font-mono text-sm focus:border-accent focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => addTensorRule(newTensorRule)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3.5 py-2 text-xs font-medium text-ink-secondary hover:bg-elevated transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    Add Override
-                  </button>
-                </div>
-                {draft.llamaArgs.overrideTensors.length > 0 && (
-                  <div className="divide-y divide-border-subtle rounded-md border border-border-subtle">
-                    {draft.llamaArgs.overrideTensors.map((rule) => (
-                      <div key={rule} className="flex items-center justify-between px-3 py-2 text-xs">
-                        <span className="font-mono text-ink">--override-tensor {rule}</span>
-                        <button
-                          type="button"
-                          onClick={() => removeTensorRule(rule)}
-                          className="text-ink-muted hover:text-red-600 transition-colors"
-                          aria-label={`Remove rule ${rule}`}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* TAB 3: ROPE & SPECULATIVE */}
-          {activeTab === 'advanced' && (
-            <div className="space-y-6">
-              <section className="space-y-3">
-                <h3 className="text-sm font-semibold text-ink border-b border-border-subtle pb-2">
-                  Custom RoPE Context Scaling
-                </h3>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">Mode</label>
+                    <label className="block text-xs text-ink mb-1">
+                      <span className="font-mono font-semibold">-t</span>{' '}
+                      <span className="text-ink-muted">(--threads)</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={-1}
+                      placeholder="-1 (auto)"
+                      value={draft.llamaArgs.threads ?? ''}
+                      onChange={(e) =>
+                        updateArgs('threads', e.target.value !== '' ? Number(e.target.value) : null)
+                      }
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs tabular-nums text-ink focus:border-accent focus:outline-none transition-colors"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-ink mb-1">
+                      <span className="font-mono font-semibold">-b</span>{' '}
+                      <span className="text-ink-muted">(--batch-size)</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={32}
+                      step={256}
+                      value={draft.llamaArgs.batchSize}
+                      onChange={(e) => updateArgs('batchSize', Number(e.target.value) || 2048)}
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs tabular-nums text-ink focus:border-accent focus:outline-none transition-colors"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-ink mb-1">
+                      <span className="font-mono font-semibold">-ub</span>{' '}
+                      <span className="text-ink-muted">(--ubatch-size)</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={32}
+                      step={128}
+                      value={draft.llamaArgs.ubatchSize}
+                      onChange={(e) => updateArgs('ubatchSize', Number(e.target.value) || 512)}
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs tabular-nums text-ink focus:border-accent focus:outline-none transition-colors"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-ink mb-1">
+                      <span className="font-mono font-semibold">-np</span>{' '}
+                      <span className="text-ink-muted">(--parallel)</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={-1}
+                      max={64}
+                      value={draft.llamaArgs.parallel}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        updateArgs('parallel', Number.isFinite(v) ? (v === 0 ? 1 : v) : 1);
+                      }}
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs tabular-nums text-ink focus:border-accent focus:outline-none transition-colors"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-ink mb-1">
+                      <span className="font-mono font-semibold">-fa</span>{' '}
+                      <span className="text-ink-muted">(--flash-attn)</span>
+                    </label>
                     <select
-                      value={draft.llamaArgs.ropeScaling}
-                      onChange={(e) => updateArgs('ropeScaling', e.target.value as RopeScalingMode)}
-                      className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-2 text-sm focus:border-accent focus:outline-none"
+                      value={normalizeFlashAttnUi(draft.llamaArgs.flashAttn)}
+                      onChange={(e) => updateArgs('flashAttn', e.target.value as FlashAttnMode)}
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                     >
-                      <option value="none">None</option>
-                      <option value="linear">Linear</option>
-                      <option value="yarn">YaRN</option>
+                      <option value="auto">auto</option>
+                      <option value="on">on</option>
+                      <option value="off">off</option>
                     </select>
                   </div>
+
                   <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">Freq Base</label>
-                    <input
-                      type="number"
-                      placeholder="default"
-                      value={draft.llamaArgs.ropeFreqBase ?? ''}
-                      onChange={(e) =>
-                        updateArgs('ropeFreqBase', e.target.value ? Number(e.target.value) : null)
-                      }
-                      className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm tabular-nums focus:border-accent focus:outline-none"
-                    />
+                    <label className="block text-xs text-ink mb-1">
+                      <span className="font-mono font-semibold">-ctk</span>{' '}
+                      <span className="text-ink-muted">(--cache-type-k)</span>
+                    </label>
+                    <select
+                      value={draft.llamaArgs.cacheTypeK}
+                      onChange={(e) => updateArgs('cacheTypeK', e.target.value as KvCacheType)}
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                    >
+                      {KV_CACHE_TYPES.map((t) => (
+                        <option key={t} value={t}>
+                          {t}
+                        </option>
+                      ))}
+                    </select>
                   </div>
+
                   <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">Freq Scale</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      placeholder="e.g. 0.25"
-                      value={draft.llamaArgs.ropeFreqScale ?? ''}
-                      onChange={(e) =>
-                        updateArgs('ropeFreqScale', e.target.value ? Number(e.target.value) : null)
-                      }
-                      className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm tabular-nums focus:border-accent focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">YaRN Orig Ctx</label>
-                    <input
-                      type="number"
-                      step="1024"
-                      placeholder="32768"
-                      disabled={draft.llamaArgs.ropeScaling !== 'yarn'}
-                      value={draft.llamaArgs.yarnOrigCtx ?? ''}
-                      onChange={(e) =>
-                        updateArgs('yarnOrigCtx', e.target.value ? Number(e.target.value) : null)
-                      }
-                      className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm tabular-nums disabled:bg-elevated disabled:text-ink-muted focus:border-accent focus:outline-none"
-                    />
+                    <label className="block text-xs text-ink mb-1">
+                      <span className="font-mono font-semibold">-ctv</span>{' '}
+                      <span className="text-ink-muted">(--cache-type-v)</span>
+                    </label>
+                    <select
+                      value={draft.llamaArgs.cacheTypeV}
+                      onChange={(e) => updateArgs('cacheTypeV', e.target.value as KvCacheType)}
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                    >
+                      {KV_CACHE_TYPES.map((t) => (
+                        <option key={t} value={t}>
+                          {t}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
-              </section>
 
-              <section className="space-y-3">
-                <h3 className="text-sm font-semibold text-ink border-b border-border-subtle pb-2">
-                  Speculative Decoding Draft Model
-                </h3>
-                <div>
-                  <label className="block text-xs font-medium text-ink-secondary mb-1">
-                    Draft Model GGUF (--model-draft)
-                  </label>
-                  <input
-                    type="text"
-                    value={draft.llamaArgs.draftModelPath}
-                    onChange={(e) => updateArgs('draftModelPath', e.target.value)}
-                    placeholder="./models/Qwen3-0.6B-Q8_0.gguf (leave empty to disable)"
-                    className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm focus:border-accent focus:outline-none"
+                <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-1">
+                  <PillSwitch
+                    variant="inline"
+                    compact
+                    checked={draft.llamaArgs.jinja}
+                    onChange={(next) => updateArgs('jinja', next)}
+                    label="--jinja"
+                  />
+                  <PillSwitch
+                    variant="inline"
+                    compact
+                    checked={draft.llamaArgs.embeddings}
+                    onChange={(next) => updateArgs('embeddings', next)}
+                    label="--embedding"
                   />
                 </div>
-                <div className="grid grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">--draft-max</label>
-                    <input
-                      type="number"
-                      min={1}
-                      placeholder="16"
-                      value={draft.llamaArgs.draftMax ?? ''}
-                      onChange={(e) =>
-                        updateArgs('draftMax', e.target.value ? Number(e.target.value) : null)
-                      }
-                      className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm tabular-nums focus:border-accent focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">--draft-min</label>
-                    <input
-                      type="number"
-                      min={0}
-                      placeholder="4"
-                      value={draft.llamaArgs.draftMin ?? ''}
-                      onChange={(e) =>
-                        updateArgs('draftMin', e.target.value ? Number(e.target.value) : null)
-                      }
-                      className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm tabular-nums focus:border-accent focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary mb-1">
-                      Draft GPU Layers (-ngld)
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      placeholder="99"
-                      value={draft.llamaArgs.draftNgl ?? ''}
-                      onChange={(e) =>
-                        updateArgs('draftNgl', e.target.value ? Number(e.target.value) : null)
-                      }
-                      className="w-full rounded-md border border-border-strong px-3 py-2 font-mono text-sm tabular-nums focus:border-accent focus:outline-none"
-                    />
-                  </div>
-                </div>
               </section>
-            </div>
-          )}
 
-          {/* TAB 4: ALL PASS-THROUGH CLI FLAGS */}
-          {activeTab === 'flags' && (
-            <div className="space-y-4">
-              <p className="text-xs text-ink-secondary leading-relaxed">
-                Pass any upstream <code className="font-mono text-ink">llama-server</code> CLI flag verbatim. Any flag listed here automatically overrides matching structured fields above (only <code className="font-mono">--host</code> and <code className="font-mono">--port</code> remain managed by the proxy).
-              </p>
-
-              <div className="flex flex-wrap gap-1.5">
-                {EXTRA_FLAG_PRESETS.map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    onClick={() => appendFlagPreset(preset.snippet)}
-                    className="px-2.5 py-1 text-xs font-mono text-ink-secondary bg-elevated hover:bg-elevated rounded transition-colors whitespace-nowrap"
-                  >
-                    + {preset.label}
-                  </button>
-                ))}
-              </div>
-
-              <textarea
-                rows={5}
-                value={extraArgsInput}
-                onChange={(e) => setExtraArgsInput(e.target.value)}
-                spellCheck={false}
-                placeholder={`--n-cpu-moe 24\n--reasoning-format deepseek\n--chat-template-kwargs '{"enable_thinking":false}'\n--no-mmap`}
-                className="w-full rounded-md border border-border-strong px-3.5 py-2.5 font-mono text-xs text-ink leading-relaxed focus:border-accent focus:outline-none focus:ring-2 focus:ring-blue-600/15"
-              />
-
-              {/* Parsed argv Token Inspector */}
-              <div className="rounded-md border border-border-subtle bg-elevated p-3.5 space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-medium text-ink-secondary">Parsed Pass-Through argv Tokens</span>
-                  <span className="font-mono text-ink-muted tabular-nums">
-                    {parsedExtraArgs.length} token{parsedExtraArgs.length === 1 ? '' : 's'}
-                  </span>
+              {/* 2. Unified Arguments Section (Search-to-Insert + Arguments Box) */}
+              <section className="space-y-3">
+                <div className="flex items-center justify-between border-b border-border-subtle pb-2">
+                  <h3 className="text-xs font-semibold text-ink">Arguments</h3>
+                  {argsInput.trim().length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setArgsInput('')}
+                      className="text-[11px] font-medium text-ink-muted hover:text-ink transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
                 </div>
-                {parsedExtraArgs.length === 0 ? (
-                  <div className="text-xs text-ink-muted">
-                    No pass-through flags added yet.
-                  </div>
-                ) : (
-                  <div className="divide-y divide-border-subtle rounded border border-border-subtle bg-surface font-mono text-xs max-h-48 overflow-y-auto">
-                    {parsedExtraArgs.map((tok, i) => (
-                      <div key={`${i}-${tok}`} className="px-3 py-1.5 flex items-center gap-3">
-                        <span className="text-ink-muted tabular-nums w-7 shrink-0">[{i}]</span>
-                        <span className="text-ink break-all">{tok}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+
+                {/* Search all llama-server flags & insert into Arguments */}
+                <div ref={searchBoxRef} className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-ink-muted" />
+                  <input
+                    type="text"
+                    value={flagSearch}
+                    onFocus={() => setSearchOpen(true)}
+                    onChange={(e) => {
+                      setFlagSearch(e.target.value);
+                      setSearchOpen(true);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setSearchOpen(false);
+                        return;
+                      }
+                      if (!searchOpen && (e.key === 'ArrowDown' || e.key === 'Enter')) {
+                        setSearchOpen(true);
+                        return;
+                      }
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setHighlightedIdx((prev) =>
+                          matchingFlags.length > 0 ? (prev + 1) % matchingFlags.length : 0
+                        );
+                      } else if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setHighlightedIdx((prev) =>
+                          matchingFlags.length > 0
+                            ? (prev - 1 + matchingFlags.length) % matchingFlags.length
+                            : 0
+                        );
+                      } else if (e.key === 'Enter' && searchOpen && matchingFlags.length > 0) {
+                        e.preventDefault();
+                        const chosen = matchingFlags[highlightedIdx] || matchingFlags[0];
+                        if (chosen) insertFlagIntoArguments(chosen);
+                      }
+                    }}
+                    placeholder="Search llama-server flags to add (--n-cpu-moe, --override-tensor, --temp, --rope-scaling...)"
+                    className="w-full rounded-sm border border-border-strong bg-canvas pl-8 pr-8 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                  />
+                  {flagSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setFlagSearch('')}
+                      aria-label="Clear flag search"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+
+                  {searchOpen && (
+                    <div
+                      role="listbox"
+                      aria-label="llama-server flags"
+                      className="absolute left-0 right-0 top-full z-20 mt-1 max-h-64 overflow-y-auto divide-y divide-border-subtle rounded-sm border border-border-strong bg-surface shadow-lg"
+                    >
+                      {matchingFlags.length === 0 ? (
+                        <div className="px-3.5 py-3 text-xs text-ink-muted">
+                          No matching flag in catalog — type any llama-server flag directly in the arguments box below.
+                        </div>
+                      ) : (
+                        matchingFlags.map((item, idx) => {
+                          const isHighlighted = idx === highlightedIdx;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              role="option"
+                              aria-selected={isHighlighted}
+                              onMouseEnter={() => setHighlightedIdx(idx)}
+                              onClick={() => insertFlagIntoArguments(item)}
+                              className={`w-full px-3.5 py-2 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                                isHighlighted ? 'bg-elevated' : 'hover:bg-elevated/60'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono text-xs font-semibold text-ink">
+                                    {item.flag}
+                                  </span>
+                                  {item.aliases.length > 0 && (
+                                    <span className="font-mono text-[11px] text-ink-muted">
+                                      ({item.aliases.join(', ')})
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[11px] text-ink-secondary truncate mt-0.5">
+                                  {item.description}
+                                </p>
+                              </div>
+                              <div className="shrink-0 flex items-center gap-2 font-mono text-[11px] text-ink-muted">
+                                {item.takesValue ? (
+                                  <span>
+                                    {item.defaultText !== null ? item.defaultText : '<value>'}
+                                  </span>
+                                ) : (
+                                  <span>flag</span>
+                                )}
+                                <Plus className="h-3.5 w-3.5 text-ink-muted" />
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Single Arguments Box */}
+                <textarea
+                  ref={argsTextareaRef}
+                  rows={5}
+                  value={argsInput}
+                  onChange={(e) => setArgsInput(e.target.value)}
+                  spellCheck={false}
+                  placeholder="Type or search flags above, e.g. --n-cpu-moe 24 --temp 0.7 --reasoning-format deepseek"
+                  className="w-full rounded-sm border border-border-strong bg-canvas px-3.5 py-2.5 font-mono text-xs text-ink leading-relaxed focus:border-accent focus:outline-none transition-colors"
+                />
+              </section>
             </div>
           )}
         </form>
 
         {/* Footer */}
-        <div className="flex items-center justify-between gap-3 border-t border-border-subtle bg-elevated px-6 py-4">
+        <div className="flex items-center justify-between gap-3 border-t border-border-subtle bg-canvas/60 px-6 py-4">
           <span className="text-xs text-ink-muted hidden sm:inline">
             {isCurrentlyRunning
-              ? 'This model is currently loaded — restart to apply flag changes right away.'
-              : 'Saved to models.yaml and applied next time this model starts.'}
+              ? 'Model is running — restart to apply flag changes now.'
+              : 'Applied next time this model starts.'}
           </span>
-          <div className="flex items-center gap-2.5 ml-auto">
+          <div className="flex items-center gap-2 ml-auto">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-md border border-border-strong bg-surface px-3.5 py-2 text-xs font-medium text-ink-secondary hover:bg-elevated transition-colors whitespace-nowrap"
+              className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Cancel
             </button>
@@ -1105,7 +1225,7 @@ export function ModelEditorDrawer({
                   type="button"
                   disabled={saving}
                   onClick={() => void submitWithRestart(false)}
-                  className="rounded-md border border-border-strong bg-surface px-3.5 py-2 text-xs font-medium text-ink-secondary hover:bg-elevated disabled:opacity-50 transition-colors whitespace-nowrap"
+                  className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink hover:border-accent disabled:opacity-45 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Save Only
                 </button>
@@ -1113,9 +1233,9 @@ export function ModelEditorDrawer({
                   type="button"
                   disabled={saving}
                   onClick={() => void submitWithRestart(true)}
-                  className="rounded-md bg-accent px-4 py-2 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-50 transition-colors whitespace-nowrap"
+                  className="kinetic-btn bg-accent px-4 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  {saving ? 'Restarting...' : 'Save & Restart Model'}
+                  {saving ? 'Restarting...' : 'Save & Restart'}
                 </button>
               </>
             ) : (
@@ -1123,9 +1243,9 @@ export function ModelEditorDrawer({
                 type="button"
                 disabled={saving}
                 onClick={() => void submitWithRestart(false)}
-                className="rounded-md bg-accent px-4 py-2 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-50 transition-colors whitespace-nowrap"
+                className="kinetic-btn bg-accent px-4 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                {saving ? 'Saving...' : isEditing ? 'Save Flags' : 'Register Model'}
+                {saving ? 'Saving...' : isEditing ? 'Save' : 'Register Model'}
               </button>
             )}
           </div>

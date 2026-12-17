@@ -173,8 +173,8 @@ export const MODEL_PROVIDER_CATALOG: ProviderDefinition[] = [
     description: 'Direct Google Gemini API connection via OpenAI-compatible endpoint.',
     authMode: 'api-key',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    envApiKeyVar: 'GEMINI_API_KEY',
-    docsUrl: 'https://aistudio.google.com/apikey',
+    envApiKeyVar: 'GOOGLE_API_KEY',
+    docsUrl: 'https://ai.google.dev/gemini-api/docs/api-key',
     defaultModels: [
       { remoteModelId: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', ctxSize: 1000000 },
       { remoteModelId: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', ctxSize: 1000000 },
@@ -222,8 +222,8 @@ export function parseCookieHeader(header: string | undefined): Record<string, st
 }
 
 export function getAppBaseUrl(localPort: number): string {
-  const envUrl = (process.env['APP_URL'] || '').trim();
-  if (envUrl && envUrl !== 'MY_APP_URL') {
+  const envUrl = (process.env['LLAMERO_PUBLIC_URL'] || '').trim();
+  if (envUrl) {
     return envUrl.replace(/\/+$/, '');
   }
   return `http://127.0.0.1:${localPort}`;

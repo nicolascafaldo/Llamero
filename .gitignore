@@ -1,8 +1,24 @@
+# Dependencies & build output
 node_modules/
 build/
 dist/
+dist-app/
 coverage/
-.DS_Store
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Runtime state & logs
+.llamad/sessions/
+.llamad/artifacts/
+.llamad/network/
 *.log
+
+# Environment secrets
 .env*
 !.env.example
+
+# OS artifacts
+.DS_Store
+Thumbs.db

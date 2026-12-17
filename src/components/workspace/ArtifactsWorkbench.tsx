@@ -22,6 +22,9 @@ import type {
   GitChangeFile,
   WorkspaceEntry,
 } from '../../../shared/harnessTypes';
+import { WorkspaceBrowserPanel } from './WorkspaceBrowserPanel';
+
+export type RightTab = 'plan' | 'tasks' | 'files' | 'changes' | 'browser' | 'walkthrough';
 
 interface ArtifactsWorkbenchProps {
   session: AgentSession | null;
@@ -29,6 +32,8 @@ interface ArtifactsWorkbenchProps {
   tree: WorkspaceEntry[];
   gitBranch: string | null;
   gitChanges: GitChangeFile[];
+  activeTab?: RightTab;
+  onTabChange?: (tab: RightTab) => void;
   onRefreshWorkspace: () => Promise<void>;
   onAttachFile: (relativePath: string) => void;
   onAddComment: (
@@ -39,9 +44,8 @@ interface ArtifactsWorkbenchProps {
   onApprovePlan: (sessionId: string) => Promise<void>;
   onRevisePlan: (sessionId: string) => Promise<void>;
   onRevertFile: (relativePath: string) => Promise<void>;
+  onToast?: (text: string, kind?: 'info' | 'error') => void;
 }
-
-type RightTab = 'plan' | 'tasks' | 'files' | 'changes' | 'walkthrough';
 
 interface PlanBlock {
   id: string;
@@ -81,6 +85,8 @@ export function ArtifactsWorkbench({
   tree,
   gitBranch,
   gitChanges,
+  activeTab,
+  onTabChange,
   onRefreshWorkspace,
   onAttachFile,
   onAddComment,
@@ -88,8 +94,14 @@ export function ArtifactsWorkbench({
   onApprovePlan,
   onRevisePlan,
   onRevertFile,
+  onToast,
 }: ArtifactsWorkbenchProps) {
-  const [tab, setTab] = useState<RightTab>('files');
+  const [internalTab, setInternalTab] = useState<RightTab>('files');
+  const tab = activeTab ?? internalTab;
+  const setTab = (next: RightTab) => {
+    setInternalTab(next);
+    onTabChange?.(next);
+  };
 
   // File tree & lightweight code editor state
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
@@ -244,6 +256,7 @@ export function ArtifactsWorkbench({
     { id: 'changes', label: 'Changes', count: gitChanges.length || undefined },
     { id: 'plan', label: 'Plan', count: openComments.length || undefined },
     { id: 'tasks', label: 'Tasks', count: taskCount || undefined },
+    { id: 'browser', label: 'Browser' },
     ...(hasWalkthrough ? [{ id: 'walkthrough' as const, label: 'Summary' }] : []),
   ];
 
@@ -259,9 +272,9 @@ export function ArtifactsWorkbench({
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`px-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+                className={`px-2.5 text-xs border-b-2 -mb-px transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
                   active
-                    ? 'border-accent text-ink'
+                    ? 'border-accent text-ink font-semibold'
                     : 'border-transparent text-ink-muted hover:text-ink'
                 }`}
               >
@@ -403,7 +416,7 @@ export function ArtifactsWorkbench({
                     </div>
                   </div>
 
-                  <pre className="p-2.5 rounded-lg bg-code-bg font-mono text-[11px] leading-relaxed overflow-x-auto max-h-56 overflow-y-auto">
+                  <pre className="p-2.5 rounded-sm bg-code-bg font-mono text-[11px] leading-relaxed overflow-x-auto max-h-56 overflow-y-auto">
                     {file.diff.split('\n').map((line, i) => (
                       <div
                         key={i}
@@ -429,20 +442,20 @@ export function ArtifactsWorkbench({
                         value={commentBody}
                         onChange={(e) => setCommentBody(e.target.value)}
                         placeholder={`Comment on ${file.path}...`}
-                        className="w-full rounded-md border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                        className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
                       />
                       <div className="flex justify-end gap-2">
                         <button
                           type="button"
                           onClick={() => setCommentTarget(null)}
-                          className="text-xs text-ink-muted hover:text-ink"
+                          className="text-xs text-ink-muted hover:text-ink cursor-pointer"
                         >
                           Cancel
                         </button>
                         <button
                           type="submit"
                           disabled={submittingComment || !commentBody.trim()}
-                          className="rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-40"
+                          className="kinetic-btn bg-accent px-2.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
                         >
                           Add
                         </button>
@@ -507,7 +520,7 @@ export function ArtifactsWorkbench({
                         {blockComments.map((c) => (
                           <div
                             key={c.id}
-                            className="flex items-start justify-between gap-2 text-xs bg-elevated/60 rounded-md px-2.5 py-1.5"
+                            className="flex items-start justify-between gap-2 text-xs bg-elevated/60 rounded-sm px-2.5 py-1.5"
                           >
                             <span className={c.resolved ? 'line-through text-ink-muted' : 'text-ink'}>
                               {c.body}
@@ -515,7 +528,7 @@ export function ArtifactsWorkbench({
                             <button
                               type="button"
                               onClick={() => void onToggleComment(session.id, c.id)}
-                              className="text-[11px] text-ink-muted hover:text-status-ok shrink-0"
+                              className="text-[11px] text-ink-muted hover:text-status-ok shrink-0 cursor-pointer"
                             >
                               {c.resolved ? 'Reopen' : 'Resolve'}
                             </button>
@@ -531,20 +544,20 @@ export function ArtifactsWorkbench({
                           value={commentBody}
                           onChange={(e) => setCommentBody(e.target.value)}
                           placeholder={`Comment on "${block.heading}"...`}
-                          className="w-full rounded-md border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                          className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
                         />
                         <div className="flex items-center justify-end gap-2">
                           <button
                             type="button"
                             onClick={() => setCommentTarget(null)}
-                            className="text-xs text-ink-muted hover:text-ink"
+                            className="text-xs text-ink-muted hover:text-ink cursor-pointer"
                           >
                             Cancel
                           </button>
                           <button
                             type="submit"
                             disabled={submittingComment || !commentBody.trim()}
-                            className="rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-40"
+                            className="kinetic-btn bg-accent px-2.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
                           >
                             Add
                           </button>
@@ -570,7 +583,7 @@ export function ArtifactsWorkbench({
                     setBusyAction(false);
                   }
                 }}
-                className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink hover:bg-elevated disabled:opacity-40 whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink disabled:opacity-45 whitespace-nowrap cursor-pointer"
               >
                 <Send className="h-3 w-3" />
                 Revise ({openComments.length})
@@ -586,10 +599,10 @@ export function ArtifactsWorkbench({
                     setBusyAction(false);
                   }
                 }}
-                className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-40 whitespace-nowrap"
+                className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 whitespace-nowrap cursor-pointer"
               >
                 <Play className="h-3 w-3" />
-                Approve & Build
+                Approve &amp; Build
               </button>
             </div>
           )}
@@ -626,6 +639,9 @@ export function ArtifactsWorkbench({
           )}
         </div>
       )}
+
+      {/* BROWSER TAB */}
+      {tab === 'browser' && <WorkspaceBrowserPanel onToast={onToast} />}
 
       {/* WALKTHROUGH TAB */}
       {tab === 'walkthrough' && (

@@ -41,6 +41,8 @@ import {
 import type { OAuthStateSnapshot } from '../../shared/oauthTypes';
 import { formatTimestamp } from '../utils/format';
 import { launchOAuthFlow } from '../utils/oauthClient';
+import { KineticSlashes } from './LlameroMark';
+import { PillSwitch } from './ui/PillSwitch';
 
 interface ToolingViewProps {
   harnessConfig: HarnessConfig;
@@ -240,7 +242,7 @@ function PathLine({
         <button
           type="button"
           onClick={onCopy}
-          className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-surface px-2 py-1 text-[11px] text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap"
+          className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2 py-1 text-[11px] font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap cursor-pointer"
         >
           {copied ? <Check className="h-3 w-3 text-status-ok" /> : <Copy className="h-3 w-3" />}
           {copied ? 'Copied' : 'Copy'}
@@ -249,7 +251,7 @@ function PathLine({
           <button
             type="button"
             onClick={onOpen}
-            className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-surface px-2 py-1 text-[11px] text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2 py-1 text-[11px] font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap cursor-pointer"
           >
             <FolderOpen className="h-3 w-3 text-accent" />
             Open
@@ -851,7 +853,7 @@ export function ToolingView({
     <div className="space-y-5">
       {/* Main Config Pointer (llamero.jsonc) */}
       {extPaths?.configFile && (
-        <div className="rounded-sm border border-border-subtle bg-surface px-4 py-2.5">
+        <div className="kinetic-card rounded-sm border border-border-subtle bg-surface px-4 py-2.5 overflow-hidden">
           <PathLine
             label="Main config:"
             value={extPaths.configFile}
@@ -863,7 +865,7 @@ export function ToolingView({
                 type="button"
                 disabled={rescanning}
                 onClick={() => void handleRescan()}
-                className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-surface px-2 py-1 text-[11px] text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap disabled:opacity-50"
+                className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2 py-1 text-[11px] font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap disabled:opacity-45 cursor-pointer"
               >
                 <RefreshCw className={`h-3 w-3 ${rescanning ? 'animate-spin' : ''}`} />
                 Reload
@@ -883,7 +885,7 @@ export function ToolingView({
                 key={tab.id}
                 type="button"
                 onClick={() => switchTab(tab.id)}
-                className={`px-3.5 py-2 text-xs transition-colors border-b-2 -mb-px whitespace-nowrap shrink-0 flex items-center gap-2 ${
+                className={`px-3.5 py-2 text-xs transition-colors border-b-2 -mb-px whitespace-nowrap shrink-0 flex items-center gap-2 cursor-pointer ${
                   active
                     ? 'border-accent text-ink font-semibold'
                     : 'border-transparent text-ink-muted hover:text-ink'
@@ -905,7 +907,7 @@ export function ToolingView({
                 type="button"
                 disabled={visibleDeletableKeys.length === 0 || deletingBatch}
                 onClick={toggleSelectAllVisible}
-                className="inline-flex items-center gap-1.5 rounded-sm border border-border-subtle bg-surface px-2.5 py-1 text-xs text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap disabled:opacity-45 cursor-pointer"
               >
                 {allVisibleSelected ? 'Clear' : 'Select All'}
               </button>
@@ -913,7 +915,7 @@ export function ToolingView({
                 type="button"
                 disabled={selectedInTabCount === 0 || deletingBatch}
                 onClick={() => void handleConfirmBatchDelete()}
-                className="inline-flex items-center gap-1.5 rounded-sm bg-status-err px-3 py-1 text-xs font-semibold text-white hover:opacity-90 transition-opacity whitespace-nowrap disabled:opacity-40 tabular-nums"
+                className="inline-flex items-center gap-1.5 rounded-sm bg-status-err px-3 py-1 text-xs font-semibold text-white hover:opacity-90 transition-opacity whitespace-nowrap disabled:opacity-45 tabular-nums cursor-pointer"
               >
                 {deletingBatch ? (
                   <RefreshCw className="h-3.5 w-3.5 animate-spin" />
@@ -926,7 +928,7 @@ export function ToolingView({
                 type="button"
                 disabled={deletingBatch}
                 onClick={toggleDeleteMode}
-                className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-surface px-2.5 py-1 text-xs text-ink-secondary hover:text-ink transition-colors whitespace-nowrap disabled:opacity-40"
+                className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap disabled:opacity-45 cursor-pointer"
               >
                 Cancel
               </button>
@@ -938,7 +940,7 @@ export function ToolingView({
                   <button
                     type="button"
                     onClick={() => openNewMcpForm('json')}
-                    className="inline-flex items-center gap-1.5 rounded-sm border border-border-subtle bg-surface px-2.5 py-1 text-xs text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap cursor-pointer"
                   >
                     <FileJson className="h-3.5 w-3.5" />
                     Paste JSON
@@ -946,7 +948,7 @@ export function ToolingView({
                   <button
                     type="button"
                     onClick={() => openNewMcpForm('form')}
-                    className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap"
+                    className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap cursor-pointer"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     Add MCP
@@ -959,7 +961,7 @@ export function ToolingView({
                   <button
                     type="button"
                     onClick={() => onOpenSettingsTab('policies')}
-                    className="inline-flex items-center gap-1 text-xs text-ink-muted hover:text-ink transition-colors whitespace-nowrap"
+                    className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap cursor-pointer"
                   >
                     <SlidersHorizontal className="h-3.5 w-3.5" />
                     Permissions
@@ -969,7 +971,7 @@ export function ToolingView({
                     <button
                       type="button"
                       onClick={() => setToolFormOpen(true)}
-                      className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap"
+                      className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap cursor-pointer"
                     >
                       <Plus className="h-3.5 w-3.5" />
                       New Tool
@@ -982,7 +984,7 @@ export function ToolingView({
                 <button
                   type="button"
                   onClick={openNewPluginForm}
-                  className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap"
+                  className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   New Skill / Plugin
@@ -1004,10 +1006,10 @@ export function ToolingView({
                   : 'Select items to delete'
             }
             onClick={toggleDeleteMode}
-            className={`inline-flex items-center justify-center rounded-sm border p-1.5 transition-colors shrink-0 disabled:opacity-35 ${
+            className={`inline-flex items-center justify-center rounded-sm border p-1.5 transition-colors shrink-0 disabled:opacity-35 cursor-pointer ${
               deleteMode
                 ? 'border-status-err bg-status-err/15 text-status-err'
-                : 'border-border-subtle bg-surface text-ink-muted hover:border-status-err hover:text-status-err'
+                : 'border-border-strong bg-canvas text-ink-muted hover:border-status-err hover:text-status-err'
             }`}
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -1041,14 +1043,14 @@ export function ToolingView({
                 value={mcpSearch}
                 onChange={(e) => setMcpSearch(e.target.value)}
                 placeholder="Filter MCP servers..."
-                className="w-full rounded-sm border border-border-subtle bg-surface pl-8 pr-7 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                className="w-full rounded-sm border border-border-strong bg-canvas pl-8 pr-7 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
               />
               {mcpSearch && (
                 <button
                   type="button"
                   onClick={() => setMcpSearch('')}
                   aria-label="Clear filter"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1067,19 +1069,22 @@ export function ToolingView({
           </div>
 
           {mcpFormOpen && (
-            <section className="rounded-sm border border-border-strong bg-surface p-4 space-y-3">
+            <section className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 space-y-3 overflow-hidden">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
-                  <span className="text-xs font-semibold text-ink">
+                  <h3 className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
+                    <KineticSlashes size="xs" />
                     {editingMcpId ? `Edit ${mcpName}` : 'Add MCP Server'}
-                  </span>
+                  </h3>
                   {!editingMcpId && (
                     <div className="inline-flex rounded-sm border border-border-subtle bg-canvas p-0.5 text-[11px]">
                       <button
                         type="button"
                         onClick={() => setMcpAddMode('form')}
-                        className={`px-2 py-0.5 rounded-sm ${
-                          mcpAddMode === 'form' ? 'bg-elevated text-ink font-medium' : 'text-ink-muted hover:text-ink'
+                        className={`px-2 py-0.5 rounded-sm transition-colors cursor-pointer ${
+                          mcpAddMode === 'form'
+                            ? 'bg-accent text-accent-ink font-semibold'
+                            : 'text-ink-muted hover:text-ink'
                         }`}
                       >
                         Form
@@ -1087,8 +1092,10 @@ export function ToolingView({
                       <button
                         type="button"
                         onClick={() => setMcpAddMode('json')}
-                        className={`px-2 py-0.5 rounded-sm ${
-                          mcpAddMode === 'json' ? 'bg-elevated text-ink font-medium' : 'text-ink-muted hover:text-ink'
+                        className={`px-2 py-0.5 rounded-sm transition-colors cursor-pointer ${
+                          mcpAddMode === 'json'
+                            ? 'bg-accent text-accent-ink font-semibold'
+                            : 'text-ink-muted hover:text-ink'
                         }`}
                       >
                         JSON
@@ -1130,7 +1137,7 @@ export function ToolingView({
                         type="button"
                         disabled={savingMcp || Boolean(jsonPreview.error) || jsonPreview.entries.length === 0}
                         onClick={() => void handleImportMcpJson(false)}
-                        className="rounded-sm border border-border-strong bg-canvas px-3 py-1 text-xs text-ink-secondary hover:text-ink disabled:opacity-40"
+                        className="rounded-sm border border-border-strong bg-canvas px-3 py-1 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors disabled:opacity-45 cursor-pointer"
                       >
                         Save
                       </button>
@@ -1138,7 +1145,7 @@ export function ToolingView({
                         type="button"
                         disabled={savingMcp || Boolean(jsonPreview.error) || jsonPreview.entries.length === 0}
                         onClick={() => void handleImportMcpJson(true)}
-                        className="kinetic-btn bg-accent px-3.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-40"
+                        className="kinetic-btn bg-accent px-3.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
                       >
                         Save &amp; Connect
                       </button>
@@ -1235,14 +1242,14 @@ export function ToolingView({
                       type="button"
                       disabled={savingMcp || !mcpName.trim()}
                       onClick={(e) => void handleSaveMcp(e, false)}
-                      className="rounded-sm border border-border-strong bg-canvas px-3 py-1 text-xs text-ink-secondary hover:text-ink disabled:opacity-40"
+                      className="rounded-sm border border-border-strong bg-canvas px-3 py-1 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors disabled:opacity-45 cursor-pointer"
                     >
                       Save
                     </button>
                     <button
                       type="submit"
                       disabled={savingMcp || !mcpName.trim()}
-                      className="kinetic-btn bg-accent px-3.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-40"
+                      className="kinetic-btn bg-accent px-3.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
                     >
                       Save &amp; Connect
                     </button>
@@ -1253,7 +1260,7 @@ export function ToolingView({
           )}
 
           {filteredMcpList.length === 0 ? (
-            <div className="rounded-sm border border-border-subtle bg-surface px-4 py-8 text-center text-xs text-ink-muted">
+            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface px-4 py-8 text-center text-xs text-ink-muted overflow-hidden">
               {mcpList.length === 0 ? 'No MCP servers configured.' : 'No MCP servers match your filter.'}
             </div>
           ) : (
@@ -1270,7 +1277,7 @@ export function ToolingView({
                   <div
                     key={srv.id}
                     onClick={deleteMode ? () => toggleDeleteSelection(srv.id) : undefined}
-                    className={`rounded-sm border overflow-hidden transition-colors ${
+                    className={`kinetic-card rounded-sm border overflow-hidden transition-colors ${
                       deleteMode
                         ? isSelected
                           ? 'border-status-err/75 bg-status-err/8 cursor-pointer'
@@ -1376,7 +1383,7 @@ export function ToolingView({
                                   }
                                 }}
                                 title="Signed in via OAuth — click to sign out"
-                                className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-canvas px-2 py-1 text-xs text-status-ok hover:border-status-err hover:text-status-err transition-colors whitespace-nowrap"
+                                className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-xs font-medium text-status-ok hover:border-status-err hover:text-status-err transition-colors whitespace-nowrap cursor-pointer"
                               >
                                 <LogOut className="h-3 w-3" />
                                 Sign out
@@ -1409,10 +1416,10 @@ export function ToolingView({
                                   }
                                 }}
                                 title="Authenticate with OAuth 2.1 (PKCE + Dynamic Client Registration)"
-                                className={`inline-flex items-center gap-1 rounded-sm px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-45 ${
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs transition-colors whitespace-nowrap disabled:opacity-45 cursor-pointer ${
                                   rt?.authRequired
-                                    ? 'bg-accent text-accent-ink hover:bg-accent-hover'
-                                    : 'border border-border-subtle bg-canvas text-ink-secondary hover:border-accent hover:text-ink'
+                                    ? 'kinetic-btn bg-accent font-semibold text-accent-ink hover:bg-accent-hover'
+                                    : 'rounded-sm border border-border-strong bg-canvas font-medium text-ink-secondary hover:border-accent hover:text-ink'
                                 }`}
                               >
                                 {oauthBusyId === srv.id ? (
@@ -1428,12 +1435,12 @@ export function ToolingView({
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleToggleMcpConnect(srv, isConnected)}
-                            className={`inline-flex items-center gap-1 rounded-sm px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-45 ${
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs transition-colors whitespace-nowrap disabled:opacity-45 cursor-pointer ${
                               isConnected
-                                ? 'border border-border-strong bg-canvas text-ink-secondary hover:text-status-warn'
+                                ? 'rounded-sm border border-border-strong bg-canvas font-medium text-ink-secondary hover:border-status-warn hover:text-status-warn'
                                 : isError
-                                  ? 'bg-status-err text-white'
-                                  : 'bg-accent text-accent-ink hover:bg-accent-hover'
+                                  ? 'rounded-sm bg-status-err font-semibold text-white hover:opacity-90'
+                                  : 'kinetic-btn bg-accent font-semibold text-accent-ink hover:bg-accent-hover'
                             }`}
                           >
                             {isBusy ? (
@@ -1448,7 +1455,7 @@ export function ToolingView({
                           <button
                             type="button"
                             onClick={() => openEditMcpForm(srv)}
-                            className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-elevated"
+                            className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:border-border-subtle hover:bg-elevated transition-colors cursor-pointer"
                             title="Edit"
                           >
                             <Pencil className="h-3.5 w-3.5" />
@@ -1520,14 +1527,14 @@ export function ToolingView({
                 value={toolSearch}
                 onChange={(e) => setToolSearch(e.target.value)}
                 placeholder="Filter tools..."
-                className="w-full rounded-sm border border-border-subtle bg-surface pl-8 pr-7 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                className="w-full rounded-sm border border-border-strong bg-canvas pl-8 pr-7 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
               />
               {toolSearch && (
                 <button
                   type="button"
                   onClick={() => setToolSearch('')}
                   aria-label="Clear filter"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1546,13 +1553,16 @@ export function ToolingView({
           </div>
 
           {toolFormOpen && (
-            <section className="rounded-sm border border-border-strong bg-surface p-4 space-y-3">
+            <section className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 space-y-3 overflow-hidden">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-ink">New Tool Script</span>
+                <h3 className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
+                  <KineticSlashes size="xs" />
+                  New Tool Script
+                </h3>
                 <button
                   type="button"
                   onClick={() => setToolFormOpen(false)}
-                  className="p-1 text-ink-muted hover:text-ink"
+                  className="p-1 text-ink-muted hover:text-ink cursor-pointer"
                   aria-label="Close"
                 >
                   <X className="h-4 w-4" />
@@ -1608,14 +1618,14 @@ export function ToolingView({
                   <button
                     type="button"
                     onClick={() => setToolFormOpen(false)}
-                    className="rounded-sm border border-border-strong bg-canvas px-3 py-1 text-xs text-ink-secondary hover:text-ink"
+                    className="rounded-sm border border-border-strong bg-canvas px-3 py-1 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={savingTool || !toolName.trim() || !toolCode.trim()}
-                    className="kinetic-btn bg-accent px-3.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-40"
+                    className="kinetic-btn bg-accent px-3.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
                   >
                     Save
                   </button>
@@ -1625,11 +1635,11 @@ export function ToolingView({
           )}
 
           {unifiedTools.length === 0 ? (
-            <div className="rounded-sm border border-border-subtle bg-surface px-4 py-8 text-center text-xs text-ink-muted">
+            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface px-4 py-8 text-center text-xs text-ink-muted overflow-hidden">
               No tools match your filter.
             </div>
           ) : (
-            <div className="rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle">
+            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
               {unifiedTools.map((entry) => {
                 const isActive = !disabledSet.has(entry.name);
                 const blockNote =
@@ -1733,22 +1743,13 @@ export function ToolingView({
 
                     {!deleteMode && (
                       <div className="flex items-center gap-2.5 shrink-0">
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={isActive}
-                          aria-label={`Toggle ${entry.name}`}
-                          onClick={() => void handleToggleToolEnabled(entry.name)}
-                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                            isActive ? 'bg-accent' : 'bg-elevated border border-border-strong'
-                          }`}
-                        >
-                          <span
-                            className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                              isActive ? 'translate-x-4.5' : 'translate-x-0.5'
-                            }`}
-                          />
-                        </button>
+                        <PillSwitch
+                          variant="inline"
+                          compact
+                          checked={isActive}
+                          ariaLabel={`Toggle ${entry.name}`}
+                          onChange={() => void handleToggleToolEnabled(entry.name)}
+                        />
                       </div>
                     )}
                   </div>
@@ -1772,14 +1773,14 @@ export function ToolingView({
                 value={pluginSearch}
                 onChange={(e) => setPluginSearch(e.target.value)}
                 placeholder="Filter skills & plugins..."
-                className="w-full rounded-sm border border-border-subtle bg-surface pl-8 pr-7 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                className="w-full rounded-sm border border-border-strong bg-canvas pl-8 pr-7 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
               />
               {pluginSearch && (
                 <button
                   type="button"
                   onClick={() => setPluginSearch('')}
                   aria-label="Clear filter"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1798,18 +1799,19 @@ export function ToolingView({
           </div>
 
           {pluginFormOpen && (
-            <section className="rounded-sm border border-border-strong bg-surface p-4 space-y-3">
+            <section className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 space-y-3 overflow-hidden">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-ink">
+                <h3 className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
+                  <KineticSlashes size="xs" />
                   {editingPluginId ? `Edit /${pluginName}` : 'New Skill / Plugin'}
-                </span>
+                </h3>
                 <button
                   type="button"
                   onClick={() => {
                     setPluginFormOpen(false);
                     setEditingPluginId(null);
                   }}
-                  className="p-1 text-ink-muted hover:text-ink"
+                  className="p-1 text-ink-muted hover:text-ink cursor-pointer"
                   aria-label="Close"
                 >
                   <X className="h-4 w-4" />
@@ -1860,14 +1862,14 @@ export function ToolingView({
                       setPluginFormOpen(false);
                       setEditingPluginId(null);
                     }}
-                    className="rounded-sm border border-border-strong bg-canvas px-3 py-1 text-xs text-ink-secondary hover:text-ink"
+                    className="rounded-sm border border-border-strong bg-canvas px-3 py-1 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={savingPlugin || !pluginName.trim() || !pluginTemplate.trim()}
-                    className="kinetic-btn bg-accent px-3.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-40"
+                    className="kinetic-btn bg-accent px-3.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
                   >
                     Save
                   </button>
@@ -1877,13 +1879,13 @@ export function ToolingView({
           )}
 
           {filteredSlashPlugins.length === 0 ? (
-            <div className="rounded-sm border border-border-subtle bg-surface px-4 py-8 text-center text-xs text-ink-muted">
+            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface px-4 py-8 text-center text-xs text-ink-muted overflow-hidden">
               {slashPlugins.length === 0
                 ? 'No skills or plugins configured.'
                 : 'No skills or plugins match your filter.'}
             </div>
           ) : (
-            <div className="rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle">
+            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
               {filteredSlashPlugins.map((cmd) => {
                 const isSelected = deleteMode && selectedDeleteKeys.has(cmd.id);
                 return (

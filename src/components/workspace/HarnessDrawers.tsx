@@ -30,6 +30,7 @@ import {
   type TerminalPolicy,
 } from '../../../shared/harnessTypes';
 import { THEMES, type ThemeId } from '../../themes/theme';
+import { KineticSlashes } from '../LlameroMark';
 
 export type HarnessDrawerTab = 'mcp' | 'policies' | 'agents' | 'themes';
 
@@ -79,7 +80,7 @@ const TERMINAL_POLICIES: { id: TerminalPolicy; title: string; desc: string }[] =
   {
     id: 'turbo',
     title: 'Turbo',
-    desc: 'Auto-approve non-denied shell commands for autonomous local builds (deny rules still enforced).',
+    desc: 'Auto-approve non-denied shell commands and skip clarifying question popups for autonomous builds (deny rules still enforced).',
   },
 ];
 
@@ -298,7 +299,8 @@ export function HarnessDrawers({
         {/* Drawer Header */}
         <div className="px-6 py-4 border-b border-border-subtle flex items-center justify-between gap-4">
           <div>
-            <h2 className="font-display text-base font-semibold text-ink">
+            <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+              <KineticSlashes size="xs" />
               Harness Configuration
             </h2>
             <p className="text-xs text-ink-muted mt-0.5">
@@ -308,7 +310,7 @@ export function HarnessDrawers({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-ink-muted hover:text-ink hover:bg-elevated transition-colors"
+            className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-elevated transition-colors cursor-pointer"
             aria-label="Close drawer"
           >
             <X className="h-4 w-4" />
@@ -325,10 +327,10 @@ export function HarnessDrawers({
                 key={t.id}
                 type="button"
                 onClick={() => onSelectTab(t.id)}
-                className={`inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs border-b-2 -mb-px transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active
-                    ? 'border-accent text-accent'
-                    : 'border-transparent text-ink-secondary hover:text-ink'
+                    ? 'border-accent text-ink font-semibold'
+                    : 'border-transparent text-ink-muted hover:text-ink'
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" />
@@ -345,14 +347,15 @@ export function HarnessDrawers({
             <>
               <section className="space-y-3">
                 <div className="flex items-center justify-between">
-                  <h3 className="font-display text-sm font-semibold text-ink">
+                  <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+                    <KineticSlashes size="xs" />
                     Configured MCP Servers ({mcpList.length})
                   </h3>
                   <span className="text-xs text-ink-muted">Local stdio or HTTP JSON-RPC 2.0</span>
                 </div>
 
                 {mcpList.length === 0 ? (
-                  <div className="rounded-xl border border-border-subtle bg-canvas/50 p-6 text-center text-xs text-ink-muted">
+                  <div className="kinetic-card rounded-sm border border-border-subtle bg-canvas/50 p-6 text-center text-xs text-ink-muted overflow-hidden">
                     No MCP servers configured yet. Add a local stdio binary or local HTTP endpoint below.
                   </div>
                 ) : (
@@ -364,7 +367,7 @@ export function HarnessDrawers({
                       return (
                         <div
                           key={srv.id}
-                          className="rounded-xl border border-border-subtle bg-canvas/50 p-4 space-y-2.5"
+                          className="kinetic-card rounded-sm border border-border-subtle bg-canvas/50 p-4 space-y-2.5 overflow-hidden"
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0">
@@ -414,16 +417,20 @@ export function HarnessDrawers({
                                     setMcpBusyId(null);
                                   }
                                 }}
-                                className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-elevated disabled:opacity-40 whitespace-nowrap"
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs transition-colors whitespace-nowrap disabled:opacity-45 cursor-pointer ${
+                                  connected
+                                    ? 'rounded-sm border border-border-strong bg-canvas font-medium text-ink-secondary hover:border-status-warn hover:text-status-warn'
+                                    : 'kinetic-btn bg-accent font-semibold text-accent-ink hover:bg-accent-hover'
+                                }`}
                               >
                                 {connected ? (
                                   <>
-                                    <PowerOff className="h-3 w-3 text-status-warn" />
+                                    <PowerOff className="h-3 w-3" />
                                     Disconnect
                                   </>
                                 ) : (
                                   <>
-                                    <Power className="h-3 w-3 text-status-ok" />
+                                    <Power className="h-3 w-3" />
                                     {busy ? 'Connecting...' : 'Connect'}
                                   </>
                                 )}
@@ -432,7 +439,7 @@ export function HarnessDrawers({
                                 type="button"
                                 disabled={busy}
                                 onClick={() => void handleDeleteMcp(srv.id)}
-                                className="p-1.5 rounded-md text-ink-muted hover:text-status-err hover:bg-elevated"
+                                className="p-1.5 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated transition-colors cursor-pointer"
                                 title="Remove MCP server"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
@@ -462,18 +469,23 @@ export function HarnessDrawers({
               {/* Add MCP Server Form */}
               <form
                 onSubmit={handleAddMcp}
-                className="rounded-xl border border-border-subtle bg-canvas/40 p-4 space-y-3"
+                className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 p-4 space-y-3 overflow-hidden"
               >
                 <div className="flex items-center justify-between">
-                  <h4 className="font-display text-xs font-semibold text-ink">Add MCP Server</h4>
-                  <div className="inline-flex rounded-lg bg-elevated p-0.5 text-xs">
+                  <h4 className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
+                    <KineticSlashes size="xs" />
+                    Add MCP Server
+                  </h4>
+                  <div className="inline-flex rounded-sm border border-border-subtle bg-canvas p-0.5 text-xs">
                     {(['stdio', 'http'] as const).map((t) => (
                       <button
                         key={t}
                         type="button"
                         onClick={() => setMcpType(t)}
-                        className={`px-2.5 py-0.5 rounded-md font-mono transition-colors ${
-                          mcpType === t ? 'bg-surface text-ink' : 'text-ink-muted hover:text-ink'
+                        className={`px-2.5 py-0.5 rounded-sm font-mono transition-colors cursor-pointer ${
+                          mcpType === t
+                            ? 'bg-accent text-accent-ink font-semibold'
+                            : 'text-ink-muted hover:text-ink'
                         }`}
                       >
                         {t}
@@ -490,7 +502,7 @@ export function HarnessDrawers({
                       value={mcpName}
                       onChange={(e) => setMcpName(e.target.value)}
                       placeholder="e.g. git-tools, postgres-local"
-                      className="w-full rounded-lg border border-border-strong bg-surface px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
                     />
                   </div>
                   {mcpType === 'stdio' ? (
@@ -501,7 +513,7 @@ export function HarnessDrawers({
                         value={mcpCommand}
                         onChange={(e) => setMcpCommand(e.target.value)}
                         placeholder="npx / uvx / python3 / node"
-                        className="w-full rounded-lg border border-border-strong bg-surface px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                        className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
                       />
                     </div>
                   ) : (
@@ -512,7 +524,7 @@ export function HarnessDrawers({
                         value={mcpUrl}
                         onChange={(e) => setMcpUrl(e.target.value)}
                         placeholder="http://127.0.0.1:8787/mcp"
-                        className="w-full rounded-lg border border-border-strong bg-surface px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                        className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
                       />
                     </div>
                   )}
@@ -526,7 +538,7 @@ export function HarnessDrawers({
                       value={mcpArgs}
                       onChange={(e) => setMcpArgs(e.target.value)}
                       placeholder="-y @modelcontextprotocol/server-filesystem ."
-                      className="w-full rounded-lg border border-border-strong bg-surface px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
                     />
                   </div>
                 )}
@@ -535,7 +547,7 @@ export function HarnessDrawers({
                   <button
                     type="submit"
                     disabled={saving || !mcpName.trim()}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-40"
+                    className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     Register MCP Server
@@ -550,7 +562,8 @@ export function HarnessDrawers({
             <>
               {/* Antigravity Plan Review Policy */}
               <section className="space-y-2.5">
-                <h3 className="font-display text-sm font-semibold text-ink">
+                <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+                  <KineticSlashes size="xs" />
                   Plan Review Policy
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -561,10 +574,10 @@ export function HarnessDrawers({
                         key={p.id}
                         type="button"
                         onClick={() => void onUpdateHarnessConfig({ planReviewPolicy: p.id })}
-                        className={`text-left rounded-xl border p-3.5 transition-colors ${
+                        className={`kinetic-card text-left rounded-sm border p-3.5 transition-colors cursor-pointer ${
                           selected
                             ? 'border-accent bg-accent-soft/60'
-                            : 'border-border-subtle bg-canvas/40 hover:border-border-strong'
+                            : 'border-border-subtle bg-canvas/40 hover:border-accent'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2 text-xs font-semibold text-ink">
@@ -580,7 +593,8 @@ export function HarnessDrawers({
 
               {/* Antigravity Terminal Execution Policy */}
               <section className="space-y-2.5">
-                <h3 className="font-display text-sm font-semibold text-ink flex items-center gap-1.5">
+                <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+                  <KineticSlashes size="xs" />
                   <Terminal className="h-3.5 w-3.5 text-accent" />
                   Terminal Execution Policy
                 </h3>
@@ -592,10 +606,10 @@ export function HarnessDrawers({
                         key={p.id}
                         type="button"
                         onClick={() => void onUpdateHarnessConfig({ terminalPolicy: p.id })}
-                        className={`text-left rounded-xl border p-3.5 transition-colors ${
+                        className={`kinetic-card text-left rounded-sm border p-3.5 transition-colors cursor-pointer ${
                           selected
                             ? 'border-accent bg-accent-soft/60'
-                            : 'border-border-subtle bg-canvas/40 hover:border-border-strong'
+                            : 'border-border-subtle bg-canvas/40 hover:border-accent'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2 text-xs font-semibold text-ink">
@@ -612,7 +626,8 @@ export function HarnessDrawers({
               {/* OpenCode Granular Permission Rules (Last-Rule-Wins) */}
               <section className="space-y-3">
                 <div>
-                  <h3 className="font-display text-sm font-semibold text-ink">
+                  <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+                    <KineticSlashes size="xs" />
                     OpenCode Permission Rules
                   </h3>
                   <p className="text-xs text-ink-muted mt-0.5">
@@ -620,7 +635,7 @@ export function HarnessDrawers({
                   </p>
                 </div>
 
-                <div className="rounded-xl border border-border-subtle bg-canvas/40 divide-y divide-border-subtle">
+                <div className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 divide-y divide-border-subtle overflow-hidden">
                   {harnessConfig.permissions.map((rule) => (
                     <div
                       key={rule.id}
@@ -645,7 +660,7 @@ export function HarnessDrawers({
                         <button
                           type="button"
                           onClick={() => void handleDeleteRule(rule.id)}
-                          className="text-ink-muted hover:text-status-err"
+                          className="text-ink-muted hover:text-status-err cursor-pointer"
                           title="Delete rule"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -664,7 +679,7 @@ export function HarnessDrawers({
                     <select
                       value={ruleAction}
                       onChange={(e) => setRuleAction(e.target.value as PermissionAction)}
-                      className="w-full rounded-lg border border-border-strong bg-surface px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                     >
                       <option value="read">read</option>
                       <option value="edit">edit</option>
@@ -679,7 +694,7 @@ export function HarnessDrawers({
                       value={ruleResource}
                       onChange={(e) => setRuleResource(e.target.value)}
                       placeholder="e.g. npm test* or src/**"
-                      className="w-full rounded-lg border border-border-strong bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
                     />
                   </div>
                   <div className="sm:col-span-2">
@@ -687,7 +702,7 @@ export function HarnessDrawers({
                     <select
                       value={ruleEffect}
                       onChange={(e) => setRuleEffect(e.target.value as PermissionEffect)}
-                      className="w-full rounded-lg border border-border-strong bg-surface px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                     >
                       <option value="allow">allow</option>
                       <option value="ask">ask</option>
@@ -698,7 +713,7 @@ export function HarnessDrawers({
                     <button
                       type="submit"
                       disabled={saving || !ruleResource.trim()}
-                      className="w-full rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-40"
+                      className="kinetic-btn w-full bg-accent px-3 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
                     >
                       Add
                     </button>
@@ -713,8 +728,9 @@ export function HarnessDrawers({
             <>
               <section className="space-y-3">
                 <div>
-                  <h3 className="font-display text-sm font-semibold text-ink">
-                    Agents & Per-Agent Local Model Routing
+                  <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+                    <KineticSlashes size="xs" />
+                    Agents &amp; Per-Agent Local Model Routing
                   </h3>
                   <p className="text-xs text-ink-muted mt-0.5">
                     Bind any agent profile to a specific model preset from <code className="font-mono">models.yaml</code>.
@@ -725,7 +741,7 @@ export function HarnessDrawers({
                   {harnessConfig.agents.map((agent) => (
                     <div
                       key={agent.id}
-                      className="rounded-xl border border-border-subtle bg-canvas/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 overflow-hidden"
                     >
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 text-xs">
@@ -742,7 +758,7 @@ export function HarnessDrawers({
                         <select
                           value={agent.modelAlias || ''}
                           onChange={(e) => void handleUpdateAgentModel(agent.id, e.target.value)}
-                          className="rounded-lg border border-border-strong bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                          className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                         >
                           <option value="">Use active model</option>
                           {modelAliases.map((m) => (
@@ -755,7 +771,7 @@ export function HarnessDrawers({
                           <button
                             type="button"
                             onClick={() => void handleDeleteAgent(agent.id)}
-                            className="p-1.5 text-ink-muted hover:text-status-err"
+                            className="p-1.5 text-ink-muted hover:text-status-err cursor-pointer"
                             title="Delete sub-agent"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -768,21 +784,24 @@ export function HarnessDrawers({
 
                 <form
                   onSubmit={handleAddAgent}
-                  className="rounded-xl border border-border-subtle bg-canvas/40 p-4 space-y-3"
+                  className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 p-4 space-y-3 overflow-hidden"
                 >
-                  <h4 className="font-display text-xs font-semibold text-ink">Create Custom Sub-Agent</h4>
+                  <h4 className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
+                    <KineticSlashes size="xs" />
+                    Create Custom Sub-Agent
+                  </h4>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <input
                       type="text"
                       value={agentName}
                       onChange={(e) => setAgentName(e.target.value)}
                       placeholder="Agent name (e.g. Security Auditor)"
-                      className="rounded-lg border border-border-strong bg-surface px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                      className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
                     />
                     <select
                       value={agentMode}
                       onChange={(e) => setAgentMode(e.target.value as AgentMode)}
-                      className="rounded-lg border border-border-strong bg-surface px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                      className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                     >
                       <option value="plan">Mode: plan (read-only)</option>
                       <option value="build">Mode: build (full tools)</option>
@@ -790,7 +809,7 @@ export function HarnessDrawers({
                     <select
                       value={agentModel}
                       onChange={(e) => setAgentModel(e.target.value)}
-                      className="rounded-lg border border-border-strong bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                      className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                     >
                       <option value="">Default active model</option>
                       {modelAliases.map((m) => (
@@ -805,20 +824,20 @@ export function HarnessDrawers({
                     value={agentDesc}
                     onChange={(e) => setAgentDesc(e.target.value)}
                     placeholder="Short description..."
-                    className="w-full rounded-lg border border-border-strong bg-surface px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                    className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
                   />
                   <textarea
                     rows={2}
                     value={agentPrompt}
                     onChange={(e) => setAgentPrompt(e.target.value)}
                     placeholder="System prompt instructions for this sub-agent..."
-                    className="w-full rounded-lg border border-border-strong bg-surface px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none resize-none"
+                    className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors resize-none"
                   />
                   <div className="flex justify-end">
                     <button
                       type="submit"
                       disabled={saving || !agentName.trim()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-40"
+                      className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
                     >
                       <Plus className="h-3.5 w-3.5" />
                       Add Sub-Agent
@@ -829,13 +848,14 @@ export function HarnessDrawers({
 
               {/* Custom Slash Commands */}
               <section className="space-y-3 pt-2 border-t border-border-subtle">
-                <h3 className="font-display text-sm font-semibold text-ink flex items-center gap-1.5">
+                <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+                  <KineticSlashes size="xs" />
                   <Slash className="h-3.5 w-3.5 text-accent" />
                   Custom Slash Commands
                 </h3>
 
                 {harnessConfig.slashCommands.length > 0 && (
-                  <div className="rounded-xl border border-border-subtle bg-canvas/40 divide-y divide-border-subtle">
+                  <div className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 divide-y divide-border-subtle overflow-hidden">
                     {[...harnessConfig.slashCommands]
                       .sort((a, b) => compareAlphaNum(a.name, b.name))
                       .map((cmd) => (
@@ -847,7 +867,7 @@ export function HarnessDrawers({
                         <button
                           type="button"
                           onClick={() => void handleDeleteSlashCommand(cmd.id)}
-                          className="text-ink-muted hover:text-status-err shrink-0"
+                          className="text-ink-muted hover:text-status-err shrink-0 cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -858,7 +878,7 @@ export function HarnessDrawers({
 
                 <form
                   onSubmit={handleAddSlashCommand}
-                  className="rounded-xl border border-border-subtle bg-canvas/40 p-4 space-y-2.5"
+                  className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 p-4 space-y-2.5 overflow-hidden"
                 >
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <input
@@ -866,14 +886,14 @@ export function HarnessDrawers({
                       value={cmdName}
                       onChange={(e) => setCmdName(e.target.value)}
                       placeholder="Command name (e.g. test-fix)"
-                      className="rounded-lg border border-border-strong bg-surface px-3 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                      className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
                     />
                     <input
                       type="text"
                       value={cmdDesc}
                       onChange={(e) => setCmdDesc(e.target.value)}
                       placeholder="Short description"
-                      className="rounded-lg border border-border-strong bg-surface px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                      className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
                     />
                   </div>
                   <textarea
@@ -881,13 +901,13 @@ export function HarnessDrawers({
                     value={cmdTemplate}
                     onChange={(e) => setCmdTemplate(e.target.value)}
                     placeholder="Prompt template sent when user types /name..."
-                    className="w-full rounded-lg border border-border-strong bg-surface px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none resize-none"
+                    className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors resize-none"
                   />
                   <div className="flex justify-end">
                     <button
                       type="submit"
                       disabled={saving || !cmdName.trim() || !cmdTemplate.trim()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-xs font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-40"
+                      className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
                     >
                       <Plus className="h-3.5 w-3.5" />
                       Save Command
@@ -902,7 +922,8 @@ export function HarnessDrawers({
           {openTab === 'themes' && (
             <section className="space-y-4">
               <div>
-                <h3 className="font-display text-sm font-semibold text-ink">
+                <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+                  <KineticSlashes size="xs" />
                   Color Themes (100% Local Offline Palettes)
                 </h3>
                 <p className="text-xs text-ink-muted mt-0.5">

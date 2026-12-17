@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Trash2, Copy, Check, Search } from 'lucide-react';
 import type { DaemonLogEntry, LogLevel } from '../../shared/types';
 import { formatTimestamp } from '../utils/format';
+import { PillSwitch } from './ui/PillSwitch';
 
 interface LogsViewProps {
   logs: DaemonLogEntry[];
@@ -81,17 +82,17 @@ export function LogsView({ logs, onClearLogs }: LogsViewProps) {
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex items-center gap-3 flex-wrap">
           <div className="relative w-64">
-            <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-ink-muted" />
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-ink-muted" />
             <input
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Filter logs..."
-              className="w-full rounded-sm border border-border-subtle bg-surface pl-9 pr-3 py-1.5 text-xs text-ink hover:border-border-strong focus:border-accent focus:outline-none transition-colors"
+              className="w-full rounded-sm border border-border-strong bg-canvas pl-8 pr-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
             />
           </div>
 
-          <div className="inline-flex rounded-sm border border-border-subtle bg-surface p-0.5">
+          <div className="inline-flex rounded-sm border border-border-subtle bg-canvas p-0.5">
             {(
               [
                 { id: 'all', label: 'All' },
@@ -105,9 +106,9 @@ export function LogsView({ logs, onClearLogs }: LogsViewProps) {
                 key={tab.id}
                 type="button"
                 onClick={() => setFilter(tab.id)}
-                className={`px-2.5 py-1 text-xs font-medium rounded-sm transition-colors whitespace-nowrap ${
+                className={`px-2.5 py-1 text-xs rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
                   filter === tab.id
-                    ? 'bg-elevated text-ink'
+                    ? 'bg-accent text-accent-ink font-semibold'
                     : 'text-ink-muted hover:text-ink'
                 }`}
               >
@@ -123,20 +124,19 @@ export function LogsView({ logs, onClearLogs }: LogsViewProps) {
           </span>
         </div>
 
-        <div className="flex items-center gap-2.5">
-          <label className="inline-flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer whitespace-nowrap">
-            <input
-              type="checkbox"
-              checked={autoScroll}
-              onChange={(e) => setAutoScroll(e.target.checked)}
-              className="h-3.5 w-3.5 rounded-sm border-border-strong accent-[var(--accent)]"
-            />
-            Follow tail
-          </label>
+        <div className="flex items-center gap-2">
+          <PillSwitch
+            variant="pill"
+            compact
+            checked={autoScroll}
+            onChange={(next) => setAutoScroll(next)}
+            label="Follow tail"
+            title="Automatically scroll to newest log lines"
+          />
           <button
             type="button"
             onClick={() => void handleCopy()}
-            className="inline-flex items-center gap-1.5 rounded-sm border border-border-subtle bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap cursor-pointer"
           >
             {copied ? <Check className="h-3.5 w-3.5 text-status-ok" /> : <Copy className="h-3.5 w-3.5" />}
             {copied ? 'Copied' : 'Copy'}
@@ -144,7 +144,7 @@ export function LogsView({ logs, onClearLogs }: LogsViewProps) {
           <button
             type="button"
             onClick={() => void onClearLogs()}
-            className="inline-flex items-center gap-1.5 rounded-sm border border-border-subtle bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary hover:border-status-err hover:text-status-err transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:border-status-err hover:text-status-err transition-colors whitespace-nowrap cursor-pointer"
           >
             <Trash2 className="h-3.5 w-3.5" />
             Clear
@@ -152,8 +152,8 @@ export function LogsView({ logs, onClearLogs }: LogsViewProps) {
         </div>
       </div>
 
-      <section className="rounded-sm border border-border-subtle bg-surface overflow-hidden">
-        <div className="h-[calc(100vh-11.5rem)] min-h-[420px] overflow-y-auto divide-y divide-border-subtle font-mono text-xs">
+      <section className="kinetic-card rounded-sm border border-border-subtle bg-surface overflow-hidden">
+        <div className="min-h-[420px] divide-y divide-border-subtle font-mono text-xs">
           {filtered.length === 0 ? (
             <div className="p-10 text-center font-sans text-xs text-ink-muted">
               No log lines match the current filter. Trigger a model load or proxy request to inspect live output.

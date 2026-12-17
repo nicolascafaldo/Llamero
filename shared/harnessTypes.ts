@@ -1,3 +1,5 @@
+import type { ComputeBackendId } from './types.js';
+
 export type AgentMode = 'plan' | 'build';
 export type PlanReviewPolicy = 'request_review' | 'agent_decides' | 'always_proceed';
 export type TerminalPolicy = 'off' | 'auto' | 'turbo';
@@ -92,6 +94,13 @@ export interface BuiltinToolCatalogItem {
 
 export const BUILTIN_TOOL_CATALOG: BuiltinToolCatalogItem[] = [
   {
+    name: 'ask-question',
+    category: 'Planning & Artifacts',
+    description: 'Prompt the user with one or more multiple-choice questions (with 3 suggested options plus a write-in answer) to clarify requirements.',
+    modes: ['plan', 'build'],
+    permissionAction: 'none',
+  },
+  {
     name: 'list-files',
     category: 'Workspace Read & Search',
     description: 'List files and directory structure in the active workspace.',
@@ -148,6 +157,13 @@ export const BUILTIN_TOOL_CATALOG: BuiltinToolCatalogItem[] = [
     permissionAction: 'none',
   },
   {
+    name: 'use-skill',
+    category: 'Workspace Read & Search',
+    description: 'Load full instructions from an installed skill or plugin (SKILL.md) by name.',
+    modes: ['plan', 'build'],
+    permissionAction: 'read',
+  },
+  {
     name: 'write-file',
     category: 'File Editing & Shell',
     description: 'Create or overwrite a file in the active workspace with diff preview.',
@@ -194,6 +210,14 @@ export interface CustomSlashCommand {
   promptTemplate: string;
 }
 
+export interface WorkspacePrefs {
+  lastAgentId?: string;
+  lastMode?: AgentMode;
+  lastModelAlias?: string;
+  lastSessionId?: string;
+  workbenchOpen?: boolean;
+}
+
 export interface HarnessConfig {
   activeWorkspace: string;
   recentWorkspaces: string[];
@@ -201,12 +225,18 @@ export interface HarnessConfig {
   terminalPolicy: TerminalPolicy;
   permissions: PermissionRule[];
   mcpServers: Record<string, McpServerConfig>;
+  /** Persisted IDs of MCP servers that should reconnect automatically on startup */
+  connectedMcpIds?: string[];
+  /** Persisted workspace & agent preferences across restarts */
+  workspacePrefs?: WorkspacePrefs;
+  /** Preferred compiled llama.cpp compute backend */
+  computeBackend?: ComputeBackendId;
   agents: AgentProfile[];
   slashCommands: CustomSlashCommand[];
   disabledTools: string[];
   /** Stream hidden reasoning/thinking tokens live to the UI (off by default to save CPU/RAM) */
   showReasoningStream?: boolean;
-  /** Maximum consecutive tool-calling steps per agent turn (default 24) */
+  /** Legacy field kept optional for backward-compatible config parsing (tool loop is uncapped) */
   maxStepsPerTurn?: number;
   /** Unified single-source-of-truth directory paths (extensions/{mcps,tools,plugins}) */
   extensionsPaths?: ExtensionsPaths;
@@ -257,16 +287,25 @@ export interface SessionArtifacts {
   comments: ReviewComment[];
 }
 
+export type ToolSourceKind = 'builtin' | 'custom' | 'mcp' | 'skill';
+
 export interface ToolCallRecord {
   id: string;
   name: string;
+  /** Human-friendly display name for the picked tool, skill, or MCP method */
+  displayName?: string;
+  /** Category indicating whether this invocation used a built-in tool, custom tool, MCP server, or skill */
+  sourceKind?: ToolSourceKind;
+  /** Source badge label such as server name for MCP or skill/plugin name */
+  sourceLabel?: string;
   args: Record<string, unknown>;
-  status: 'pending_approval' | 'running' | 'completed' | 'denied' | 'error';
+  status: 'pending_approval' | 'pending_question' | 'running' | 'completed' | 'denied' | 'error';
   output?: string;
   diffPreview?: string;
   durationMs?: number;
   approvalId?: string;
   approvalReason?: string;
+  questionId?: string;
   matchedRule?: string;
 }
 
@@ -291,6 +330,10 @@ export interface AgentMessage {
   role: 'user' | 'assistant' | 'system';
   content: string;
   reasoning?: string;
+  /** Agent profile active when this message was produced */
+  agentId?: string;
+  /** Model alias active when this message was produced */
+  modelAlias?: string;
   attachments?: string[];
   toolCalls?: ToolCallRecord[];
   usage?: TokenUsage;
@@ -303,6 +346,7 @@ export type SessionStatus =
   | 'queued'
   | 'running'
   | 'awaiting_approval'
+  | 'awaiting_question'
   | 'awaiting_plan_review'
   | 'error';
 
@@ -334,4 +378,33 @@ export interface PendingApproval {
   args: Record<string, unknown>;
   reason: string;
   matchedRule: string;
+}
+
+export interface AgentQuestionItem {
+  id: string;
+  question: string;
+  options: string[];
+  isMultiSelect?: boolean;
+}
+
+export interface PendingQuestion {
+  id: string;
+  sessionId: string;
+  toolCallId: string;
+  agentId: string;
+  title?: string;
+  questions: AgentQuestionItem[];
+  createdAt: number;
+}
+
+export interface QuestionAnswerItem {
+  questionId: string;
+  question: string;
+  selectedOptions: string[];
+  customAnswer?: string;
+}
+
+export interface QuestionAnswerPayload {
+  answers: QuestionAnswerItem[];
+  skipped?: boolean;
 }

@@ -43,7 +43,7 @@ parallel with asking.
 
 ## After the choice
 
-- Follow the rules for that mode in `MODES.md` at the workspace root.
+- Follow the rules for that mode in `docs/MODES.md`.
 - If work crosses into another mode's space later, stop and ask again for
   that step. Finishing an audit does not authorise the flash/deploy/push
   that might follow from it.

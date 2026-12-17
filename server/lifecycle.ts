@@ -13,6 +13,7 @@ import type {
   RuntimeStatus,
 } from '../shared/types.ts';
 import { buildLlamaServerCommand, formatShellPreview, resolveLocalModelPath } from './configStore.ts';
+import { scanGgufFile } from './ggufSecurityScanner.ts';
 
 const MAX_LOG_ENTRIES = 400;
 const MOCK_CHILD_SCRIPT = path.resolve(process.cwd(), 'server', 'mockLlamaChild.mjs');
@@ -413,30 +414,71 @@ export class LlamaLifecycleManager extends EventEmitter {
     this.lastCommand = built.fullArgv;
     this.emitStatus();
 
-    // Pre-validate local GGUF paths in live mode so missing files give an immediate, actionable error
-    if (mode === 'live') {
-      if (model.source === 'local' && model.ggufPath) {
-        const resolvedModel = resolveLocalModelPath(model.ggufPath, this.config.modelsDir);
-        const absCheck = path.isAbsolute(resolvedModel) ? resolvedModel : path.resolve(process.cwd(), resolvedModel);
-        if (!fs.existsSync(absCheck)) {
+    // Pre-validate local GGUF paths; run head/metadata/tail security scan only when user has enabled ggufSecurityScan
+    const verifyLocalGguf = (label: string, rawPath: string, missingError: (absPath: string) => string) => {
+      const resolved = resolveLocalModelPath(rawPath, this.config.modelsDir);
+      const absCheck = path.isAbsolute(resolved) ? resolved : path.resolve(process.cwd(), resolved);
+      if (!fs.existsSync(absCheck)) {
+        if (mode === 'live') {
           this.state = 'error';
-          this.lastError = `Local GGUF file not found: ${absCheck}. Place the .gguf file in ${this.config.modelsDir}, use an absolute/~/ path, scan local GGUFs, or pull a model from Hugging Face.`;
+          this.lastError = missingError(absCheck);
           this.addLog('error', 'spawn', this.lastError);
           this.emitStatus();
           throw new Error(this.lastError);
         }
+        return;
       }
-      if (model.llamaArgs.draftModelPath) {
-        const resolvedDraft = resolveLocalModelPath(model.llamaArgs.draftModelPath, this.config.modelsDir);
-        const absDraft = path.isAbsolute(resolvedDraft) ? resolvedDraft : path.resolve(process.cwd(), resolvedDraft);
-        if (!fs.existsSync(absDraft)) {
-          this.state = 'error';
-          this.lastError = `Speculative draft GGUF file not found: ${absDraft}. Clear the draft model path in Model Config or download the draft GGUF.`;
-          this.addLog('error', 'spawn', this.lastError);
-          this.emitStatus();
-          throw new Error(this.lastError);
-        }
+
+      if (!this.config.ggufSecurityScan) {
+        return;
       }
+
+      const report = scanGgufFile(absCheck, { displayPath: rawPath });
+      if (report.verdict === 'blocked') {
+        const primary = report.findings.find((f) => f.severity === 'critical') || report.findings[0];
+        const loc =
+          primary && primary.offset !== undefined
+            ? ` @ 0x${primary.offset.toString(16)}`
+            : '';
+        this.state = 'error';
+        this.lastError = `GGUF security gate blocked "${model.alias}" (${label} "${report.filename}"): ${
+          primary ? `${primary.title} [${primary.region}${loc}]` : 'malicious binary structure detected'
+        }. Inspect in Models -> GGUF Security before loading.`;
+        this.addLog('error', 'gguf-security', this.lastError);
+        this.emitStatus();
+        throw new Error(this.lastError);
+      }
+      if (report.verdict === 'warning') {
+        const warnCount = report.findings.filter((f) => f.severity === 'warning').length;
+        this.addLog(
+          'warn',
+          'gguf-security',
+          `Pre-load scan WARNING for "${model.alias}" (${report.filename}): ${warnCount} warning(s) detected in ${report.scanDurationMs}ms.`
+        );
+      } else {
+        this.addLog(
+          'info',
+          'gguf-security',
+          `Pre-load scan CLEAN for "${model.alias}" (${report.filename}): head, metadata, padding, and tail verified in ${report.scanDurationMs}ms (trailing=${report.trailingBytes ?? 0}B).`
+        );
+      }
+    };
+
+    if (model.source === 'local' && model.ggufPath) {
+      verifyLocalGguf(
+        'model weight',
+        model.ggufPath,
+        (absCheck) =>
+          `Local GGUF file not found: ${absCheck}. Place the .gguf file in ${this.config.modelsDir}, use an absolute/~/ path, scan local GGUFs, or pull a model from Hugging Face.`
+      );
+    }
+    if (model.llamaArgs.draftModelPath) {
+      verifyLocalGguf(
+        'speculative draft',
+        model.llamaArgs.draftModelPath,
+        (absDraft) =>
+          `Speculative draft GGUF file not found: ${absDraft}. Clear the draft model path in Model Config or download the draft GGUF.`
+      );
     }
 
     const commandPreview = formatShellPreview(built.fullArgv);

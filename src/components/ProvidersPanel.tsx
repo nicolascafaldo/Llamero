@@ -109,7 +109,7 @@ export function ProvidersPanel({
   return (
     <div className="space-y-4 max-w-4xl">
       {/* Single-line Callback URL bar */}
-      <div className="rounded-sm border border-border-subtle bg-surface px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+      <div className="kinetic-card rounded-sm border border-border-subtle bg-surface px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2 min-w-0">
           <span className="text-ink-muted shrink-0">OAuth callback URL:</span>
           <code className="font-mono text-ink-secondary truncate" title={callbackUrl}>
@@ -119,7 +119,7 @@ export function ProvidersPanel({
         <button
           type="button"
           onClick={() => void handleCopyCallback()}
-          className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-canvas px-2 py-1 text-[11px] text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap"
+          className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap cursor-pointer"
         >
           {copiedCallback ? <Check className="h-3 w-3 text-status-ok" /> : <Copy className="h-3 w-3" />}
           {copiedCallback ? 'Copied' : 'Copy'}
@@ -127,7 +127,7 @@ export function ProvidersPanel({
       </div>
 
       {/* Providers list */}
-      <div className="space-y-2">
+      <div className="space-y-2.5">
         {providers.map((provider) => {
           const isBusy = busyProvider === provider.id;
           const isEditingKey = editingKeyId === provider.id;
@@ -136,7 +136,7 @@ export function ProvidersPanel({
           return (
             <div
               key={provider.id}
-              className="rounded-sm border border-border-subtle bg-surface overflow-hidden"
+              className="kinetic-card rounded-sm border border-border-subtle bg-surface overflow-hidden"
             >
               <div className="px-4 py-3 flex items-center justify-between gap-3">
                 <div className="min-w-0">
@@ -171,10 +171,10 @@ export function ProvidersPanel({
                       disabled={isBusy || !provider.oauthReady}
                       onClick={() => void handleOAuthSignIn(provider)}
                       title={provider.oauthReason || `Sign in to ${provider.name} with OAuth`}
-                      className={`inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-40 ${
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs transition-colors whitespace-nowrap disabled:opacity-45 cursor-pointer ${
                         provider.connected && provider.authMethod === 'oauth'
-                          ? 'border border-border-strong bg-canvas text-ink-secondary hover:border-accent hover:text-ink'
-                          : 'bg-accent text-accent-ink hover:bg-accent-hover'
+                          ? 'rounded-sm border border-border-strong bg-canvas font-medium text-ink-secondary hover:border-accent hover:text-ink'
+                          : 'kinetic-btn bg-accent font-semibold text-accent-ink hover:bg-accent-hover'
                       }`}
                     >
                       {isBusy ? (
@@ -198,10 +198,10 @@ export function ProvidersPanel({
                         setApiKeyDraft('');
                       }
                     }}
-                    className={`inline-flex items-center gap-1 rounded-sm px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs transition-colors whitespace-nowrap cursor-pointer ${
                       !canOAuth && !provider.connected
-                        ? 'bg-accent text-accent-ink hover:bg-accent-hover'
-                        : 'border border-border-subtle bg-canvas text-ink-secondary hover:border-accent hover:text-ink'
+                        ? 'kinetic-btn bg-accent font-semibold text-accent-ink hover:bg-accent-hover'
+                        : 'rounded-sm border border-border-strong bg-canvas font-medium text-ink-secondary hover:border-accent hover:text-ink'
                     }`}
                   >
                     <KeyRound className="h-3 w-3" />
@@ -213,7 +213,7 @@ export function ProvidersPanel({
                       type="button"
                       disabled={isBusy}
                       onClick={() => void handleSignOut(provider)}
-                      className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-canvas px-2 py-1 text-xs text-ink-muted hover:border-status-err hover:text-status-err transition-colors whitespace-nowrap"
+                      className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2 py-1 text-xs text-ink-muted hover:border-status-err hover:text-status-err transition-colors whitespace-nowrap cursor-pointer"
                       title="Sign out"
                     >
                       <LogOut className="h-3 w-3" />
@@ -233,12 +233,12 @@ export function ProvidersPanel({
                     onChange={(e) => setApiKeyDraft(e.target.value)}
                     placeholder={`Paste ${provider.name} API key or token (stored server-side only)`}
                     autoFocus
-                    className="flex-1 min-w-[240px] rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                    className="flex-1 min-w-[240px] rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
                   />
                   <button
                     type="submit"
                     disabled={isBusy || !apiKeyDraft.trim()}
-                    className="kinetic-btn bg-accent px-3 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45"
+                    className="kinetic-btn bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
                   >
                     Save
                   </button>
@@ -248,7 +248,7 @@ export function ProvidersPanel({
                       setEditingKeyId(null);
                       setApiKeyDraft('');
                     }}
-                    className="px-2 py-1.5 text-xs text-ink-muted hover:text-ink"
+                    className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors cursor-pointer"
                   >
                     Cancel
                   </button>

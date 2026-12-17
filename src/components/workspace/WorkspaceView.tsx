@@ -22,6 +22,14 @@ import {
   MessageSquare,
   LayoutGrid,
   ArrowLeft,
+  Plug,
+  Sparkles,
+  Wrench,
+  Terminal,
+  PowerOff,
+  Power,
+  RotateCcw,
+  Globe,
 } from 'lucide-react';
 import type { DaemonConfig, RuntimeStatus } from '../../../shared/types';
 import type {
@@ -32,14 +40,17 @@ import type {
   HarnessConfig,
   McpServerRuntime,
   PendingApproval,
+  PendingQuestion,
+  QuestionAnswerPayload,
   ToolCallRecord,
   WorkspaceEntry,
 } from '../../../shared/harnessTypes';
 import type { ProviderModelOption } from '../../../shared/oauthTypes';
 import type { ThemeId } from '../../themes/theme';
-import { ArtifactsWorkbench } from './ArtifactsWorkbench';
+import { ArtifactsWorkbench, type RightTab } from './ArtifactsWorkbench';
 import { MissionControlView } from './MissionControlView';
 import { HarnessDrawers, type HarnessDrawerTab } from './HarnessDrawers';
+import { AgentQuestionModal } from './AgentQuestionModal';
 import { KineticSlashes, LlameroIcon } from '../LlameroMark';
 import { formatTimestamp } from '../../utils/format';
 import {
@@ -56,6 +67,7 @@ interface WorkspaceViewProps {
   sessions: AgentSession[];
   mcpRuntimes: McpServerRuntime[];
   pendingApprovals: PendingApproval[];
+  pendingQuestions: PendingQuestion[];
   remoteModels?: ProviderModelOption[];
   themeId: ThemeId;
   onSelectTheme: (id: ThemeId) => void;
@@ -85,8 +97,11 @@ interface WorkspaceViewProps {
   onApprovePlan: (sessionId: string) => Promise<void>;
   onRevisePlan: (sessionId: string) => Promise<void>;
   onResolveApproval: (approvalId: string, decision: 'once' | 'session' | 'deny') => Promise<void>;
+  onResolveQuestion: (questionId: string, payload: QuestionAnswerPayload) => Promise<void>;
   onConnectMcp: (id: string) => Promise<void>;
   onDisconnectMcp: (id: string) => Promise<void>;
+  onLoadModel?: (alias: string) => Promise<void>;
+  onUnloadActive?: () => Promise<void>;
   onToast: (text: string, kind?: 'info' | 'error') => void;
 }
 
@@ -106,14 +121,18 @@ function workspaceBasename(fullPath: string): string {
 function ToolCallRow({
   tc,
   onResolveApproval,
+  onOpenQuestion,
 }: {
   tc: ToolCallRecord;
   onResolveApproval: (approvalId: string, decision: 'once' | 'session' | 'deny') => Promise<void>;
+  onOpenQuestion?: (questionId: string) => void;
 }) {
-  const [expanded, setExpanded] = useState(tc.status === 'pending_approval');
+  const [expanded, setExpanded] = useState(
+    tc.status === 'pending_approval' || tc.status === 'pending_question'
+  );
 
   useEffect(() => {
-    if (tc.status === 'pending_approval') {
+    if (tc.status === 'pending_approval' || tc.status === 'pending_question') {
       setExpanded(true);
     }
   }, [tc.status]);
@@ -125,18 +144,69 @@ function ToolCallRow({
       <XCircle className="h-3 w-3 text-status-err shrink-0" />
     ) : tc.status === 'pending_approval' ? (
       <ShieldAlert className="h-3 w-3 text-status-warn shrink-0" />
+    ) : tc.status === 'pending_question' ? (
+      <MessageSquare className="h-3 w-3 text-accent shrink-0" />
     ) : (
       <Clock className="h-3 w-3 text-accent shrink-0" />
     );
 
   const argPreview =
-    typeof tc.args.path === 'string'
-      ? tc.args.path
-      : typeof tc.args.command === 'string'
-        ? tc.args.command
-        : typeof tc.args.query === 'string'
-          ? tc.args.query
-          : '';
+    typeof tc.args.name === 'string'
+      ? tc.args.name
+      : typeof tc.args.path === 'string'
+        ? tc.args.path
+        : typeof tc.args.command === 'string'
+          ? tc.args.command
+          : typeof tc.args.query === 'string'
+            ? tc.args.query
+            : typeof tc.args.pattern === 'string'
+              ? tc.args.pattern
+              : (() => {
+                  const firstStr = Object.values(tc.args || {}).find(
+                    (v): v is string => typeof v === 'string' && v.trim().length > 0
+                  );
+                  return firstStr ? firstStr.slice(0, 72) : '';
+                })();
+
+  const sourceKind =
+    tc.sourceKind ||
+    (tc.name === 'use-skill' || tc.name === 'use_skill'
+      ? 'skill'
+      : tc.name.startsWith('mcp__') || tc.name.startsWith('mcp-')
+        ? 'mcp'
+        : 'builtin');
+
+  const sourceLabel =
+    tc.sourceLabel ||
+    (sourceKind === 'mcp'
+      ? 'MCP'
+      : sourceKind === 'skill'
+        ? 'Skill'
+        : sourceKind === 'custom'
+          ? 'Custom Tool'
+          : 'Tool');
+
+  const sourceIcon =
+    sourceKind === 'mcp' ? (
+      <Plug className="h-2.5 w-2.5 shrink-0" />
+    ) : sourceKind === 'skill' ? (
+      <Sparkles className="h-2.5 w-2.5 shrink-0" />
+    ) : sourceKind === 'custom' ? (
+      <Terminal className="h-2.5 w-2.5 shrink-0" />
+    ) : (
+      <Wrench className="h-2.5 w-2.5 shrink-0" />
+    );
+
+  const sourceStyle =
+    sourceKind === 'mcp'
+      ? 'border-accent/45 text-accent bg-accent-soft/45'
+      : sourceKind === 'skill'
+        ? 'border-status-warn/45 text-status-warn bg-status-warn/10'
+        : sourceKind === 'custom'
+          ? 'border-status-ok/45 text-status-ok bg-status-ok/10'
+          : 'border-border-subtle text-ink-muted bg-elevated/60';
+
+  const pickedName = tc.displayName || tc.name;
 
   return (
     <div className="text-xs">
@@ -152,7 +222,13 @@ function ToolCallRow({
             <ChevronRight className="h-3 w-3 text-ink-muted shrink-0" />
           )}
           {statusIcon}
-          <span className="font-mono text-ink-secondary">{tc.name}</span>
+          <span
+            className={`inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 font-mono text-[10px] leading-none shrink-0 ${sourceStyle}`}
+          >
+            {sourceIcon}
+            <span>{sourceLabel}</span>
+          </span>
+          <span className="font-mono text-ink font-medium shrink-0">{pickedName}</span>
           {argPreview && (
             <span className="font-mono text-ink-muted truncate">{argPreview}</span>
           )}
@@ -161,14 +237,33 @@ function ToolCallRow({
         <span className="font-mono text-[11px] text-ink-muted tabular-nums shrink-0">
           {tc.status === 'pending_approval'
             ? 'approval required'
-            : tc.durationMs !== undefined
-              ? `${tc.durationMs}ms`
-              : tc.status}
+            : tc.status === 'pending_question'
+              ? 'awaiting answer'
+              : tc.durationMs !== undefined
+                ? `${tc.durationMs}ms`
+                : tc.status}
         </span>
       </button>
 
       {expanded && (
         <div className="mt-1.5 mb-2 pl-5 space-y-2">
+          {tc.status === 'pending_question' && tc.questionId && (
+            <div className="rounded-sm border border-accent/45 bg-accent-soft/35 p-3 flex items-center justify-between gap-3">
+              <div className="text-xs text-ink font-medium">
+                Waiting for your response to the agent&apos;s clarifying questions.
+              </div>
+              {onOpenQuestion && (
+                <button
+                  type="button"
+                  onClick={() => onOpenQuestion(tc.questionId!)}
+                  className="kinetic-btn bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap cursor-pointer"
+                >
+                  Open Questions
+                </button>
+              )}
+            </div>
+          )}
+
           {tc.status === 'pending_approval' && tc.approvalId && (
             <div className="rounded-sm border border-status-warn/45 bg-status-warn/10 p-3 space-y-2.5">
               <div className="text-xs text-ink font-medium">
@@ -201,7 +296,7 @@ function ToolCallRow({
           )}
 
           {tc.diffPreview && (
-            <pre className="font-mono text-[11px] leading-relaxed bg-code-bg rounded-lg p-2.5 overflow-x-auto max-h-52 overflow-y-auto">
+            <pre className="font-mono text-[11px] leading-relaxed bg-code-bg rounded-sm p-2.5 overflow-x-auto max-h-52 overflow-y-auto">
               {tc.diffPreview.split('\n').map((line, idx) => (
                 <div
                   key={idx}
@@ -220,7 +315,7 @@ function ToolCallRow({
           )}
 
           {tc.output && (
-            <pre className="font-mono text-[11px] text-ink-muted whitespace-pre-wrap break-words bg-code-bg rounded-lg p-2.5 max-h-48 overflow-y-auto">
+            <pre className="font-mono text-[11px] text-ink-muted whitespace-pre-wrap break-words bg-code-bg rounded-sm p-2.5 max-h-48 overflow-y-auto">
               {tc.output}
             </pre>
           )}
@@ -237,6 +332,7 @@ export function WorkspaceView({
   sessions,
   mcpRuntimes,
   pendingApprovals,
+  pendingQuestions,
   remoteModels = [],
   themeId,
   onSelectTheme,
@@ -254,15 +350,27 @@ export function WorkspaceView({
   onApprovePlan,
   onRevisePlan,
   onResolveApproval,
+  onResolveQuestion,
   onConnectMcp,
   onDisconnectMcp,
+  onLoadModel,
+  onUnloadActive,
   onToast,
 }: WorkspaceViewProps) {
   const [subView, setSubView] = useState<'session' | 'mission'>('session');
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(sessions[0]?.id || null);
-  const [workbenchOpen, setWorkbenchOpen] = useState(true);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(() => {
+    const preferred = harnessConfig.workspacePrefs?.lastSessionId;
+    if (preferred && sessions.some((s) => s.id === preferred)) return preferred;
+    return sessions[0]?.id || null;
+  });
+  const [workbenchOpen, setWorkbenchOpen] = useState<boolean>(
+    () => harnessConfig.workspacePrefs?.workbenchOpen ?? true
+  );
+  const [workbenchTab, setWorkbenchTab] = useState<RightTab>('files');
   const [sessionsDrawerOpen, setSessionsDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<HarnessDrawerTab | null>(null);
+  const [modelActionBusy, setModelActionBusy] = useState(false);
+  const [minimizedQuestionIds, setMinimizedQuestionIds] = useState<Record<string, boolean>>({});
 
   // Workspace folder & git state
   const [editingPath, setEditingPath] = useState(false);
@@ -295,9 +403,40 @@ export function WorkspaceView({
       return;
     }
     if (!activeSessionId || !sessions.some((s) => s.id === activeSessionId)) {
-      setActiveSessionId(sessions[0].id);
+      const preferred = harnessConfig.workspacePrefs?.lastSessionId;
+      const fallback =
+        preferred && sessions.some((s) => s.id === preferred) ? preferred : sessions[0].id;
+      setActiveSessionId(fallback);
     }
-  }, [sessions, activeSessionId]);
+  }, [sessions, activeSessionId, harnessConfig.workspacePrefs?.lastSessionId]);
+
+  const selectSession = useCallback(
+    (sessionId: string) => {
+      setActiveSessionId(sessionId);
+      if (harnessConfig.workspacePrefs?.lastSessionId !== sessionId) {
+        void onUpdateHarnessConfig({
+          workspacePrefs: {
+            ...(harnessConfig.workspacePrefs || {}),
+            lastSessionId: sessionId,
+          },
+        });
+      }
+    },
+    [harnessConfig.workspacePrefs, onUpdateHarnessConfig]
+  );
+
+  const toggleWorkbench = useCallback(() => {
+    setWorkbenchOpen((prev) => {
+      const next = !prev;
+      void onUpdateHarnessConfig({
+        workspacePrefs: {
+          ...(harnessConfig.workspacePrefs || {}),
+          workbenchOpen: next,
+        },
+      });
+      return next;
+    });
+  }, [harnessConfig.workspacePrefs, onUpdateHarnessConfig]);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) || null,
@@ -342,12 +481,30 @@ export function WorkspaceView({
     streamEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [activeSession?.messages.length, activeSession?.status]);
 
+  const activeSessionQuestion = useMemo(
+    () =>
+      activeSession
+        ? pendingQuestions.find((q) => q.sessionId === activeSession.id) || null
+        : null,
+    [pendingQuestions, activeSession]
+  );
+
+  const showQuestionModal =
+    subView === 'session' &&
+    Boolean(activeSessionQuestion) &&
+    !minimizedQuestionIds[activeSessionQuestion!.id];
+
   const attentionCount = useMemo(
     () =>
       sessions.filter(
-        (s) => s.status === 'awaiting_approval' || s.status === 'awaiting_plan_review'
-      ).length + pendingApprovals.length,
-    [sessions, pendingApprovals]
+        (s) =>
+          s.status === 'awaiting_approval' ||
+          s.status === 'awaiting_question' ||
+          s.status === 'awaiting_plan_review'
+      ).length +
+      pendingApprovals.length +
+      pendingQuestions.length,
+    [sessions, pendingApprovals, pendingQuestions]
   );
 
   const atQuery = useMemo(() => {
@@ -455,14 +612,63 @@ export function WorkspaceView({
 
   const ensureActiveSession = async (): Promise<AgentSession> => {
     if (activeSession) return activeSession;
+    const defaultAgentId = harnessConfig.workspacePrefs?.lastAgentId || 'build';
+    const defaultProf = harnessConfig.agents.find((a) => a.id === defaultAgentId);
+    const defaultMode: AgentMode =
+      defaultProf?.mode || harnessConfig.workspacePrefs?.lastMode || 'build';
     const created = await onCreateSession({
       workspacePath: harnessConfig.activeWorkspace,
-      agentId: 'build',
-      mode: 'build',
-      modelAlias: daemonStatus.activeAlias || modelAliases[0] || remoteModels[0]?.id || '',
+      agentId: defaultProf?.id || defaultAgentId,
+      mode: defaultMode,
+      modelAlias:
+        daemonStatus.activeAlias ||
+        harnessConfig.workspacePrefs?.lastModelAlias ||
+        modelAliases[0] ||
+        remoteModels[0]?.id ||
+        '',
     });
-    setActiveSessionId(created.id);
+    selectSession(created.id);
     return created;
+  };
+
+  const handleSwitchAgent = async (agentId: string) => {
+    const sess = await ensureActiveSession();
+    const prof = harnessConfig.agents.find((a) => a.id === agentId);
+    const wasRunning = sess.status === 'running' || sess.status === 'queued';
+    if (wasRunning) {
+      await onStopSession(sess.id);
+    }
+    const nextModel = prof?.modelAlias || sess.modelAlias || daemonStatus.activeAlias || modelAliases[0] || '';
+    await onUpdateSessionMeta(sess.id, {
+      agentId,
+      mode: prof?.mode || sess.mode,
+      modelAlias: nextModel,
+    });
+    if (wasRunning) {
+      onToast(`Paused & switched to ${prof?.name || agentId} — click Continue to resume.`);
+    }
+  };
+
+  const handleSwitchModel = async (nextModelAlias: string) => {
+    const sess = await ensureActiveSession();
+    const wasRunning = sess.status === 'running' || sess.status === 'queued';
+    if (wasRunning) {
+      await onStopSession(sess.id);
+    }
+    await onUpdateSessionMeta(sess.id, { modelAlias: nextModelAlias });
+    if (wasRunning) {
+      onToast(`Paused & switched to ${nextModelAlias} — click Continue to resume.`);
+    }
+  };
+
+  const handleContinueSession = async () => {
+    if (!activeSession || sending) return;
+    setSending(true);
+    try {
+      await onSendPrompt(activeSession.id, 'Continue from where we left off.', []);
+    } finally {
+      setSending(false);
+    }
   };
 
   const invokeResolvedSlashItem = async (item: SlashCommandItem, rest: string[]) => {
@@ -708,9 +914,9 @@ export function WorkspaceView({
   };
 
   return (
-    <div className="flex h-screen w-screen bg-canvas overflow-hidden">
+    <div className="flex h-screen w-full bg-canvas overflow-hidden">
       {/* Main Left Column: Minimal 44px Top Bar + Clean Conversation (or Mission Control) */}
-      <div className="flex-1 flex flex-col min-w-0 h-full">
+      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {/* Ultra-Clean Minimal Header */}
         <header className="h-11 px-4 border-b border-border-subtle bg-canvas kinetic-canvas-bg flex items-center justify-between gap-3 shrink-0">
           {/* Left: Back to Daemon + Sessions Switcher + Workspace Folder */}
@@ -808,9 +1014,34 @@ export function WorkspaceView({
 
             <button
               type="button"
+              onClick={() => {
+                setSubView('session');
+                setWorkbenchTab('browser');
+                if (!workbenchOpen) {
+                  setWorkbenchOpen(true);
+                  void onUpdateHarnessConfig({
+                    workspacePrefs: {
+                      ...harnessConfig.workspacePrefs,
+                      workbenchOpen: true,
+                    },
+                  });
+                }
+              }}
+              title="Browser (defaults to your system default browser)"
+              className={`p-1.5 rounded-sm transition-colors cursor-pointer ${
+                subView === 'session' && workbenchOpen && workbenchTab === 'browser'
+                  ? 'bg-surface text-accent'
+                  : 'text-ink-muted hover:text-ink hover:bg-surface'
+              }`}
+            >
+              <Globe className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => setDrawerTab('mcp')}
               title="MCP, Policies, Agents & Themes"
-              className="p-1.5 rounded-md text-ink-muted hover:text-ink hover:bg-surface transition-colors"
+              className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-surface transition-colors cursor-pointer"
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
             </button>
@@ -818,9 +1049,9 @@ export function WorkspaceView({
             {subView === 'session' && (
               <button
                 type="button"
-                onClick={() => setWorkbenchOpen((v) => !v)}
+                onClick={toggleWorkbench}
                 title={workbenchOpen ? 'Hide right panel' : 'Show right panel'}
-                className="p-1.5 rounded-md text-ink-muted hover:text-ink hover:bg-surface transition-colors"
+                className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-surface transition-colors cursor-pointer"
               >
                 {workbenchOpen ? (
                   <PanelRightClose className="h-4 w-4" />
@@ -839,9 +1070,19 @@ export function WorkspaceView({
             harnessConfig={harnessConfig}
             sessions={sessions}
             pendingApprovals={pendingApprovals}
+            pendingQuestions={pendingQuestions}
             onOpenSession={(id) => {
               setActiveSessionId(id);
               setSubView('session');
+              // Ensure any pending question modal for that session opens immediately
+              const q = pendingQuestions.find((pq) => pq.sessionId === id);
+              if (q) {
+                setMinimizedQuestionIds((prev) => {
+                  const copy = { ...prev };
+                  delete copy[q.id];
+                  return copy;
+                });
+              }
             }}
             onSpawnMission={async ({ prompt, agentId, mode, modelAlias }) => {
               const created = await onCreateSession({
@@ -868,148 +1109,195 @@ export function WorkspaceView({
               <LlameroIcon className="h-72 w-72 sm:h-96 sm:w-96 text-accent opacity-[0.05]" />
             </div>
 
-            {/* Airy OpenCode Conversation Stream */}
-            <div className="relative z-10 flex-1 overflow-y-auto px-5 sm:px-8 py-6">
-              {!activeSession || activeSession.messages.length === 0 ? (
-                <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto space-y-2.5">
-                  <div className="kinetic-heading text-xl text-ink flex items-center gap-2">
-                    <span>{workspaceBasename(harnessConfig.activeWorkspace)}</span>
-                    <KineticSlashes size="xs" />
+            {/* Full-Height Flush-Right Scrollable Workspace Container (Conversation + Sticky Composer) */}
+            <div className="relative z-10 flex-1 overflow-y-auto w-full flex flex-col">
+              {/* Airy OpenCode Conversation Stream */}
+              <div className="flex-1 px-5 sm:px-8 py-6">
+                {!activeSession || activeSession.messages.length === 0 ? (
+                  <div className="h-full min-h-[45vh] flex flex-col items-center justify-center text-center max-w-md mx-auto space-y-2.5">
+                    <div className="kinetic-heading text-xl text-ink flex items-center gap-2">
+                      <span>{workspaceBasename(harnessConfig.activeWorkspace)}</span>
+                      <KineticSlashes size="xs" />
+                    </div>
+                    <p className="text-xs text-ink-muted font-mono">
+                      Tab switch agent <span className="text-accent/60">/</span> @ attach file <span className="text-accent/60">/</span> / commands
+                    </p>
                   </div>
-                  <p className="text-xs text-ink-muted font-mono">
-                    Tab switch agent <span className="text-accent/60">/</span> @ attach file <span className="text-accent/60">/</span> / commands
-                  </p>
-                </div>
-              ) : (
-                <div className="max-w-3xl mx-auto space-y-6">
-                  {activeSession.messages.map((msg) => (
-                    <div
-                      key={msg.id}
-                      className={
-                        msg.role === 'user'
-                          ? 'rounded-sm border border-border-subtle bg-surface/85 px-4 py-3 space-y-2'
-                          : 'space-y-2'
-                      }
-                    >
-                      <div className="flex items-center justify-between gap-3 text-[11px] text-ink-muted font-mono">
-                        <span className="text-ink-secondary">
-                          {msg.role === 'user'
-                            ? 'you'
-                            : msg.role === 'system'
-                              ? 'system'
-                              : `${activeSession.agentId} · ${activeSession.modelAlias}`}
-                        </span>
-                        <span className="flex items-center gap-2 tabular-nums shrink-0">
-                          {msg.usage && msg.usage.totalTokens > 0 && (
-                            <span
-                              title={
-                                msg.role === 'user'
-                                  ? `Input: ${msg.usage.inputTokens.toLocaleString()} tokens (${msg.usage.source})`
-                                  : `Input: ${msg.usage.inputTokens.toLocaleString()} · Output: ${msg.usage.outputTokens.toLocaleString()} (${msg.usage.source})`
-                              }
-                            >
-                              {msg.usage.source === 'estimated' ? '~' : ''}
-                              {msg.role === 'user'
-                                ? `${formatTokenCount(msg.usage.inputTokens)} in`
-                                : `${formatTokenCount(msg.usage.inputTokens)} in · ${formatTokenCount(msg.usage.outputTokens)} out`}
-                            </span>
-                          )}
-                          <span>{formatTimestamp(msg.timestamp)}</span>
-                        </span>
-                      </div>
-
-                      {msg.attachments && msg.attachments.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-accent">
-                          {msg.attachments.map((f) => (
-                            <span key={f} className="inline-flex items-center gap-1">
-                              <FileCode2 className="h-3 w-3" />@{f}
-                            </span>
-                          ))}
+                ) : (
+                  <div className="max-w-3xl mx-auto space-y-6">
+                    {activeSession.messages.map((msg) => (
+                      <div
+                        key={msg.id}
+                        className={
+                          msg.role === 'user'
+                            ? 'rounded-sm border border-border-subtle bg-surface/85 px-4 py-3 space-y-2'
+                            : 'space-y-2'
+                        }
+                      >
+                        <div className="flex items-center justify-between gap-3 text-[11px] text-ink-muted font-mono">
+                          <span className="text-ink-secondary">
+                            {msg.role === 'user'
+                              ? 'you'
+                              : msg.role === 'system'
+                                ? 'system'
+                                : `${msg.agentId || activeSession.agentId} · ${msg.modelAlias || activeSession.modelAlias}`}
+                          </span>
+                          <span className="flex items-center gap-2 tabular-nums shrink-0">
+                            {msg.usage && msg.usage.totalTokens > 0 && (
+                              <span
+                                title={
+                                  msg.role === 'user'
+                                    ? `Input: ${msg.usage.inputTokens.toLocaleString()} tokens (${msg.usage.source})`
+                                    : `Input: ${msg.usage.inputTokens.toLocaleString()} · Output: ${msg.usage.outputTokens.toLocaleString()} (${msg.usage.source})`
+                                }
+                              >
+                                {msg.usage.source === 'estimated' ? '~' : ''}
+                                {msg.role === 'user'
+                                  ? `${formatTokenCount(msg.usage.inputTokens)} in`
+                                  : `${formatTokenCount(msg.usage.inputTokens)} in · ${formatTokenCount(msg.usage.outputTokens)} out`}
+                              </span>
+                            )}
+                            <span>{formatTimestamp(msg.timestamp)}</span>
+                          </span>
                         </div>
-                      )}
 
-                      {msg.toolCalls && msg.toolCalls.length > 0 && (
-                        <div className="space-y-0.5">
-                          {msg.toolCalls.map((tc) => (
-                            <ToolCallRow
-                              key={tc.id}
-                              tc={tc}
-                              onResolveApproval={onResolveApproval}
-                            />
-                          ))}
-                        </div>
-                      )}
-
-                      {msg.reasoning && (
-                        <details className="rounded-sm border border-border-subtle bg-surface/60 px-3 py-2 text-xs text-ink-muted">
-                          <summary className="cursor-pointer select-none font-mono text-[11px] text-ink-secondary hover:text-ink">
-                            Thoughts
-                          </summary>
-                          <div className="mt-2 font-mono text-[11px] whitespace-pre-wrap leading-relaxed text-ink-muted max-h-64 overflow-y-auto">
-                            {msg.reasoning}
+                        {msg.attachments && msg.attachments.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-accent">
+                            {msg.attachments.map((f) => (
+                              <span key={f} className="inline-flex items-center gap-1">
+                                <FileCode2 className="h-3 w-3" />@{f}
+                              </span>
+                            ))}
                           </div>
-                        </details>
-                      )}
+                        )}
 
-                      {msg.content && (
-                        <div className="text-sm text-ink whitespace-pre-wrap leading-relaxed">
-                          {msg.content}
+                        {msg.toolCalls && msg.toolCalls.length > 0 && (
+                          <div className="space-y-0.5">
+                            {msg.toolCalls.map((tc) => (
+                              <ToolCallRow
+                                key={tc.id}
+                                tc={tc}
+                                onResolveApproval={onResolveApproval}
+                                onOpenQuestion={(qid) =>
+                                  setMinimizedQuestionIds((prev) => {
+                                    const copy = { ...prev };
+                                    delete copy[qid];
+                                    return copy;
+                                  })
+                                }
+                              />
+                            ))}
+                          </div>
+                        )}
+
+                        {msg.reasoning && (
+                          <details className="rounded-sm border border-border-subtle bg-surface/60 px-3 py-2 text-xs text-ink-muted">
+                            <summary className="cursor-pointer select-none font-mono text-[11px] text-ink-secondary hover:text-ink">
+                              Thoughts
+                            </summary>
+                            <div className="mt-2 font-mono text-[11px] whitespace-pre-wrap leading-relaxed text-ink-muted max-h-64 overflow-y-auto">
+                              {msg.reasoning}
+                            </div>
+                          </details>
+                        )}
+
+                        {msg.content && (
+                          <div className="text-sm text-ink whitespace-pre-wrap leading-relaxed">
+                            {msg.content}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+
+                    {/* Minimized Pending Question Banner */}
+                    {activeSessionQuestion && !showQuestionModal && (
+                      <div className="kinetic-card rounded-sm border border-accent/60 bg-surface p-3.5 flex items-center justify-between gap-3">
+                        <span className="text-xs text-ink flex items-center gap-2 min-w-0">
+                          <KineticSlashes size="xs" />
+                          <span className="truncate">
+                            Agent asked {activeSessionQuestion.questions.length}{' '}
+                            {activeSessionQuestion.questions.length === 1
+                              ? 'question'
+                              : 'questions'}{' '}
+                            — waiting for your answer.
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setMinimizedQuestionIds((prev) => {
+                              const copy = { ...prev };
+                              delete copy[activeSessionQuestion.id];
+                              return copy;
+                            })
+                          }
+                          className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <MessageSquare className="h-3 w-3" />
+                          Answer Questions
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Quiet Plan Review Bar */}
+                    {activeSession.status === 'awaiting_plan_review' && (
+                      <div className="rounded-sm border border-border-strong hover:border-accent bg-surface p-3.5 flex items-center justify-between gap-3 transition-colors">
+                        <span className="text-xs text-ink-secondary flex items-center gap-2">
+                          <KineticSlashes size="xs" />
+                          <span>Plan ready in the right panel.</span>
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setWorkbenchOpen(true)}
+                            className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-xs text-ink hover:bg-elevated whitespace-nowrap"
+                          >
+                            Review
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onApprovePlan(activeSession.id)}
+                            className="kinetic-btn inline-flex items-center gap-1 bg-accent px-3.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap"
+                          >
+                            <Play className="h-3 w-3" />
+                            Approve &amp; Build
+                          </button>
                         </div>
-                      )}
-                    </div>
-                  ))}
-
-                  {/* Quiet Plan Review Bar */}
-                  {activeSession.status === 'awaiting_plan_review' && (
-                    <div className="rounded-sm border border-border-strong hover:border-accent bg-surface p-3.5 flex items-center justify-between gap-3 transition-colors">
-                      <span className="text-xs text-ink-secondary flex items-center gap-2">
-                        <KineticSlashes size="xs" />
-                        <span>Plan ready in the right panel.</span>
-                      </span>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => setWorkbenchOpen(true)}
-                          className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-xs text-ink hover:bg-elevated whitespace-nowrap"
-                        >
-                          Review
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void onApprovePlan(activeSession.id)}
-                          className="kinetic-btn inline-flex items-center gap-1 bg-accent px-3.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap"
-                        >
-                          <Play className="h-3 w-3" />
-                          Approve &amp; Build
-                        </button>
                       </div>
-                    </div>
-                  )}
+                    )}
 
-                  {activeSession.status === 'running' && (() => {
-                    const lastMsg = activeSession.messages[activeSession.messages.length - 1];
-                    const activeTool = lastMsg?.toolCalls?.find((tc) => tc.status === 'running');
-                    return (
-                      <div className="text-xs font-mono text-ink-muted">
-                        {activeTool ? `Running ${activeTool.name}...` : 'Generating...'}
-                      </div>
-                    );
-                  })()}
-                  {activeSession.status === 'queued' && (
-                    <div className="text-xs font-mono text-status-warn">Queued for GPU...</div>
-                  )}
-                  {activeSession.error && (
-                    <div className="text-xs text-status-err">{activeSession.error}</div>
-                  )}
+                    {activeSession.status === 'running' && (() => {
+                      const lastMsg = activeSession.messages[activeSession.messages.length - 1];
+                      const activeTool = lastMsg?.toolCalls?.find((tc) => tc.status === 'running');
+                      const activeLabel = activeTool
+                        ? `[${activeTool.sourceLabel || 'Tool'}] ${activeTool.displayName || activeTool.name}`
+                        : null;
+                      return (
+                        <div className="text-xs font-mono text-ink-muted flex items-center gap-2">
+                          <span className="text-accent">///</span>
+                          <span>
+                            {activeLabel
+                              ? `Running ${activeLabel}...`
+                              : `Generating with ${activeSession.agentId} · ${activeSession.modelAlias}...`}
+                          </span>
+                        </div>
+                      );
+                    })()}
+                    {activeSession.status === 'queued' && (
+                      <div className="text-xs font-mono text-status-warn">Queued for GPU...</div>
+                    )}
+                    {activeSession.error && (
+                      <div className="text-xs text-status-err">{activeSession.error}</div>
+                    )}
 
-                  <div ref={streamEndRef} />
-                </div>
-              )}
-            </div>
+                    <div ref={streamEndRef} />
+                  </div>
+                )}
+              </div>
 
-            {/* Sleek OpenCode Composer */}
-            <div className="relative z-10 px-5 sm:px-8 pb-5 pt-2 shrink-0">
-              <div className="max-w-3xl mx-auto relative space-y-2">
+              {/* Sticky Sleek OpenCode Composer (stays pinned inside full-height scroll view) */}
+              <div className="sticky bottom-0 z-20 px-5 sm:px-8 pb-5 pt-2 bg-canvas/95 backdrop-blur-xs">
+                <div className="max-w-3xl mx-auto relative space-y-2">
                 {atMatches.length > 0 && (
                   <div className="absolute bottom-full left-0 mb-2 w-full max-w-md rounded-sm border border-border-strong bg-surface shadow-xl overflow-hidden z-20">
                     <div className="max-h-48 overflow-y-auto py-1">
@@ -1111,16 +1399,8 @@ export function WorkspaceView({
                   <div className="px-3 pb-2.5 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <select
-                        value={activeSession?.agentId || 'build'}
-                        onChange={async (e) => {
-                          const sess = await ensureActiveSession();
-                          const prof = harnessConfig.agents.find((a) => a.id === e.target.value);
-                          await onUpdateSessionMeta(sess.id, {
-                            agentId: e.target.value,
-                            mode: prof?.mode || sess.mode,
-                            modelAlias: prof?.modelAlias || sess.modelAlias,
-                          });
-                        }}
+                        value={activeSession?.agentId || harnessConfig.workspacePrefs?.lastAgentId || 'build'}
+                        onChange={(e) => void handleSwitchAgent(e.target.value)}
                         title="Select agent (Tab toggles Plan / Build)"
                         className="rounded-sm border border-border-subtle bg-elevated/80 px-2 py-1 text-[11px] font-medium text-ink focus:outline-none focus:border-accent hover:bg-elevated cursor-pointer"
                       >
@@ -1133,10 +1413,7 @@ export function WorkspaceView({
 
                       <select
                         value={activeModelAlias}
-                        onChange={async (e) => {
-                          const sess = await ensureActiveSession();
-                          await onUpdateSessionMeta(sess.id, { modelAlias: e.target.value });
-                        }}
+                        onChange={(e) => void handleSwitchModel(e.target.value)}
                         className="rounded-sm bg-transparent px-2 py-1 font-mono text-[11px] text-ink-muted hover:text-ink focus:outline-none max-w-[200px] truncate cursor-pointer"
                       >
                         {modelAliases.length === 0 && remoteModels.length === 0 ? (
@@ -1148,6 +1425,9 @@ export function WorkspaceView({
                                 {modelAliases.map((m) => (
                                   <option key={m} value={m}>
                                     {m}
+                                    {daemonStatus.state === 'running' && daemonStatus.activeAlias === m
+                                      ? ' (loaded)'
+                                      : ''}
                                   </option>
                                 ))}
                               </optgroup>
@@ -1164,10 +1444,65 @@ export function WorkspaceView({
                           modelAliases.map((m) => (
                             <option key={m} value={m}>
                               {m}
+                              {daemonStatus.state === 'running' && daemonStatus.activeAlias === m
+                                ? ' (loaded)'
+                                : ''}
                             </option>
                           ))
                         )}
                       </select>
+
+                      {/* Quick Load / Unload Local Model Controls */}
+                      {!activeRemoteModel &&
+                        activeModelAlias &&
+                        daemonStatus.activeAlias !== activeModelAlias &&
+                        onLoadModel && (
+                          <button
+                            type="button"
+                            disabled={modelActionBusy}
+                            onClick={async () => {
+                              setModelActionBusy(true);
+                              try {
+                                await onLoadModel(activeModelAlias);
+                              } finally {
+                                setModelActionBusy(false);
+                              }
+                            }}
+                            title={`Load ${activeModelAlias} into llama-server`}
+                            className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-elevated/70 px-1.5 py-0.5 font-mono text-[10px] text-ink-secondary hover:text-ink hover:border-accent disabled:opacity-40 whitespace-nowrap shrink-0"
+                          >
+                            <Power className="h-2.5 w-2.5 text-accent" />
+                            Load
+                          </button>
+                        )}
+                      {daemonStatus.state === 'running' &&
+                        daemonStatus.activeAlias &&
+                        onUnloadActive && (
+                          <button
+                            type="button"
+                            disabled={modelActionBusy}
+                            onClick={async () => {
+                              setModelActionBusy(true);
+                              try {
+                                if (
+                                  activeSession &&
+                                  (activeSession.status === 'running' ||
+                                    activeSession.status === 'queued')
+                                ) {
+                                  await onStopSession(activeSession.id);
+                                }
+                                await onUnloadActive();
+                              } finally {
+                                setModelActionBusy(false);
+                              }
+                            }}
+                            title={`Unload ${daemonStatus.activeAlias} to free VRAM`}
+                            className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-elevated/50 px-1.5 py-0.5 font-mono text-[10px] text-ink-muted hover:text-status-err hover:border-status-err/50 disabled:opacity-40 whitespace-nowrap shrink-0"
+                          >
+                            <PowerOff className="h-2.5 w-2.5" />
+                            Unload
+                          </button>
+                        )}
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0 relative">
@@ -1275,29 +1610,49 @@ export function WorkspaceView({
                       )}
 
                       {activeSession &&
-                      (activeSession.status === 'running' || activeSession.status === 'queued') ? (
+                      (activeSession.status === 'running' ||
+                        activeSession.status === 'queued' ||
+                        activeSession.status === 'awaiting_question') ? (
                         <button
                           type="button"
                           onClick={() => void onStopSession(activeSession.id)}
-                          title="Stop"
+                          title="Stop / Interrupt"
                           className="kinetic-btn inline-flex items-center justify-center h-7 w-8 bg-status-err text-white hover:opacity-90"
                         >
                           <Square className="h-3 w-3" />
                         </button>
                       ) : (
-                        <button
-                          type="button"
-                          disabled={sending || !input.trim()}
-                          onClick={() => void executeSlashOrPrompt(input)}
-                          title="Send (Enter)"
-                          className="kinetic-btn inline-flex items-center justify-center h-7 w-8 bg-accent text-accent-ink hover:bg-accent-hover disabled:opacity-35"
-                        >
-                          <Send className="h-3.5 w-3.5" />
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          {activeSession &&
+                            activeSession.messages.length > 0 &&
+                            activeSession.status === 'idle' &&
+                            !input.trim() && (
+                              <button
+                                type="button"
+                                disabled={sending}
+                                onClick={() => void handleContinueSession()}
+                                title={`Continue session with ${activeSession.agentId} · ${activeModelAlias}`}
+                                className="inline-flex items-center gap-1 h-7 px-2.5 rounded-sm border border-accent/60 bg-accent-soft/50 text-accent hover:bg-accent hover:text-accent-ink text-[11px] font-medium transition-colors disabled:opacity-40 whitespace-nowrap"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                Continue
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            disabled={sending || !input.trim()}
+                            onClick={() => void executeSlashOrPrompt(input)}
+                            title="Send (Enter)"
+                            className="kinetic-btn inline-flex items-center justify-center h-7 w-8 bg-accent text-accent-ink hover:bg-accent-hover disabled:opacity-35"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       )}
                     </div>
                   </div>
                 </div>
+              </div>
               </div>
             </div>
           </div>
@@ -1306,13 +1661,19 @@ export function WorkspaceView({
 
       {/* Right-Hand Workbench (Only other pane visible in Workspace) */}
       {subView === 'session' && workbenchOpen && (
-        <div className="hidden lg:block w-[390px] xl:w-[430px] shrink-0 h-full">
+        <div
+          className={`hidden lg:block shrink-0 h-full transition-all ${
+            workbenchTab === 'browser' ? 'w-[420px] xl:w-[480px]' : 'w-[390px] xl:w-[430px]'
+          }`}
+        >
           <ArtifactsWorkbench
             session={activeSession}
             workspacePath={harnessConfig.activeWorkspace}
             tree={tree}
             gitBranch={gitBranch}
             gitChanges={gitChanges}
+            activeTab={workbenchTab}
+            onTabChange={setWorkbenchTab}
             onRefreshWorkspace={refreshWorkspace}
             onAttachFile={handleAttachFile}
             onAddComment={onAddComment}
@@ -1320,6 +1681,7 @@ export function WorkspaceView({
             onApprovePlan={onApprovePlan}
             onRevisePlan={onRevisePlan}
             onRevertFile={handleRevertFile}
+            onToast={onToast}
           />
         </div>
       )}
@@ -1378,11 +1740,11 @@ export function WorkspaceView({
                     <div
                       key={s.id}
                       onClick={() => {
-                        setActiveSessionId(s.id);
+                        selectSession(s.id);
                         setSubView('session');
                         setSessionsDrawerOpen(false);
                       }}
-                      className={`group rounded-lg px-3 py-2 cursor-pointer transition-colors ${
+                      className={`group rounded-sm px-3 py-2 cursor-pointer transition-colors ${
                         active
                           ? 'bg-elevated text-ink'
                           : 'text-ink-secondary hover:bg-elevated/50 hover:text-ink'
@@ -1411,6 +1773,20 @@ export function WorkspaceView({
             </div>
           </aside>
         </div>
+      )}
+
+      {/* Multi-Question Interactive Agent Popup */}
+      {showQuestionModal && activeSessionQuestion && (
+        <AgentQuestionModal
+          pendingQuestion={activeSessionQuestion}
+          onSubmit={onResolveQuestion}
+          onMinimize={() =>
+            setMinimizedQuestionIds((prev) => ({
+              ...prev,
+              [activeSessionQuestion.id]: true,
+            }))
+          }
+        />
       )}
 
       {/* MCP, Policies, Agents & Themes Slide-Over Drawer */}

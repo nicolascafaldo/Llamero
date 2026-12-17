@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DaemonConfig, LocalGgufFile } from '../shared/types.ts';
+import type { DaemonConfig, GgufSecurityReport, LocalGgufFile } from '../shared/types.ts';
 import { estimateVramGb, extractQuantization } from './hfService.ts';
+import { getCachedGgufScan, scanGgufFile } from './ggufSecurityScanner.ts';
 
 const MAX_SCAN_DEPTH = 3;
 const MAX_FILES = 200;
@@ -98,6 +99,17 @@ export function scanLocalGgufFiles(config: DaemonConfig): {
             ...(aliasByFilename.get(entry.name.toLowerCase()) || []),
           ]);
 
+          let securityScan: GgufSecurityReport | undefined;
+          try {
+            if (config.ggufSecurityScan) {
+              securityScan = scanGgufFile(fullPath, { displayPath: relativePath });
+            } else {
+              securityScan = getCachedGgufScan(fullPath) ?? undefined;
+            }
+          } catch {
+            // Keep file entry even if passive scan could not open file
+          }
+
           found.push({
             filename: entry.name,
             relativePath,
@@ -110,6 +122,7 @@ export function scanLocalGgufFiles(config: DaemonConfig): {
             suggestedAlias: suggestLocalAlias(entry.name),
             registeredAliases: Array.from(matched),
             modifiedAt: stat.mtimeMs,
+            securityScan,
           });
         } catch {
           // ignore unreadable file

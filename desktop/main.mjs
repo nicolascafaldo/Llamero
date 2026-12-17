@@ -160,6 +160,13 @@ ipcMain.handle('llamad:open-external', async (_event, rawUrl) => {
   }
 });
 
+ipcMain.handle('llamad:relaunch', async () => {
+  stopLocalDaemon();
+  app.relaunch();
+  app.exit(0);
+  return true;
+});
+
 app.whenReady().then(async () => {
   const port = await findFreePort(Number.parseInt(process.env.PORT || '3000', 10) || 3000);
   startLocalDaemon(port);

@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, Plus } from 'lucide-react';
 import type {
+  BackendBuildState,
+  ComputeBackendId,
   DaemonConfig,
   DaemonLogEntry,
   HostTelemetrySnapshot,
@@ -17,8 +19,11 @@ import type {
   HarnessConfig,
   McpServerRuntime,
   PendingApproval,
+  PendingQuestion,
+  QuestionAnswerPayload,
 } from '../shared/harnessTypes';
 import type { OAuthStateSnapshot } from '../shared/oauthTypes';
+import type { NetworkStateSnapshot } from '../shared/networkTypes';
 import { HomeView, type HomeDestination } from './components/HomeView';
 import { ModelConfigView } from './components/ModelConfigView';
 import type { LocalScanResult } from './components/RegistryView';
@@ -47,7 +52,11 @@ const SECTION_TITLES: Record<Exclude<AppSection, 'home' | 'workspace'>, string> 
   logs: 'Logs',
 };
 
-export default function App() {
+interface AppProps {
+  onOpenPublicSite?: () => void;
+}
+
+export default function App({ onOpenPublicSite }: AppProps = {}) {
   const [section, setSection] = useState<AppSection>('home');
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>('appearance');
   const [themeId, setThemeId] = useState<ThemeId>(() => loadSavedTheme());
@@ -65,7 +74,10 @@ export default function App() {
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [mcpRuntimes, setMcpRuntimes] = useState<McpServerRuntime[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+  const [pendingQuestions, setPendingQuestions] = useState<PendingQuestion[]>([]);
   const [oauthState, setOauthState] = useState<OAuthStateSnapshot | null>(null);
+  const [backendBuild, setBackendBuild] = useState<BackendBuildState | null>(null);
+  const [networkState, setNetworkState] = useState<NetworkStateSnapshot | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -116,11 +128,35 @@ export default function App() {
     }
   }, []);
 
+  const refreshBackendState = useCallback(async () => {
+    try {
+      const res = await fetch('/api/runtime/backend');
+      if (res.ok) {
+        setBackendBuild((await res.json()) as BackendBuildState);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshNetworkState = useCallback(async () => {
+    try {
+      const res = await fetch('/api/network/state');
+      if (res.ok) {
+        setNetworkState((await res.json()) as NetworkStateSnapshot);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const fetchInitialState = async () => {
     try {
-      const [daemonRes, harnessRes] = await Promise.all([
+      const [daemonRes, harnessRes, backendRes, networkRes] = await Promise.all([
         fetch('/api/state'),
         fetch('/api/harness/state'),
+        fetch('/api/runtime/backend').catch(() => null),
+        fetch('/api/network/state').catch(() => null),
       ]);
       if (!daemonRes.ok) throw new Error(`HTTP ${daemonRes.status}`);
       const data = await daemonRes.json();
@@ -138,7 +174,16 @@ export default function App() {
         setSessions(hData.sessions || []);
         setMcpRuntimes(hData.mcpRuntimes || []);
         setPendingApprovals(hData.pendingApprovals || []);
+        setPendingQuestions(hData.pendingQuestions || []);
         if (hData.oauth) setOauthState(hData.oauth);
+      }
+
+      if (backendRes && backendRes.ok) {
+        setBackendBuild((await backendRes.json()) as BackendBuildState);
+      }
+
+      if (networkRes && networkRes.ok) {
+        setNetworkState((await networkRes.json()) as NetworkStateSnapshot);
       }
 
       setLoadError(null);
@@ -279,6 +324,13 @@ export default function App() {
         // ignore
       }
     });
+    es.addEventListener('questions-update', (evt) => {
+      try {
+        setPendingQuestions(JSON.parse((evt as MessageEvent).data));
+      } catch {
+        // ignore
+      }
+    });
     es.addEventListener('mcp-update', (evt) => {
       try {
         setMcpRuntimes(JSON.parse((evt as MessageEvent).data));
@@ -289,6 +341,20 @@ export default function App() {
     es.addEventListener('oauth-update', (evt) => {
       try {
         setOauthState(JSON.parse((evt as MessageEvent).data));
+      } catch {
+        // ignore
+      }
+    });
+    es.addEventListener('backend-build', (evt) => {
+      try {
+        setBackendBuild(JSON.parse((evt as MessageEvent).data));
+      } catch {
+        // ignore
+      }
+    });
+    es.addEventListener('network-update', (evt) => {
+      try {
+        setNetworkState(JSON.parse((evt as MessageEvent).data));
       } catch {
         // ignore
       }
@@ -407,10 +473,16 @@ export default function App() {
     setConfig(data.config);
     setRawYaml(data.rawYaml);
     if (data.status) setStatus(data.status);
-    if (patch.modelsDir !== undefined) {
+    if (patch.modelsDir !== undefined || patch.ggufSecurityScan !== undefined) {
       await refreshLocalScan();
     }
-    pushToast('Settings saved');
+    pushToast(
+      patch.ggufSecurityScan !== undefined
+        ? patch.ggufSecurityScan
+          ? 'GGUF security scanning enabled'
+          : 'GGUF security scanning turned off (on-demand only)'
+        : 'Settings saved'
+    );
   };
 
   const handleStartPull = async (payload: {
@@ -420,6 +492,7 @@ export default function App() {
     alias: string;
     method: PullMethod;
     sizeBytes: number;
+    scanAfterPull?: boolean;
   }) => {
     const res = await fetch('/api/hf/pull', {
       method: 'POST',
@@ -453,6 +526,48 @@ export default function App() {
     await fetch('/api/logs', { method: 'DELETE' });
     setLogs([]);
     pushToast('Cleared log buffer');
+  };
+
+  const handleRebuildBackend = async (backend: ComputeBackendId, sourceDir?: string) => {
+    const res = await fetch('/api/runtime/backend/rebuild', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ backend, sourceDir }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      pushToast(data.error || 'Could not start backend rebuild', 'error');
+      return;
+    }
+    if (data.state) setBackendBuild(data.state);
+    pushToast(`Rebuilding llama-server for ${backend.toUpperCase()}...`);
+  };
+
+  const handleCancelBackendBuild = async () => {
+    const res = await fetch('/api/runtime/backend/cancel', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (data.state) setBackendBuild(data.state);
+    pushToast('Cancelled backend build');
+  };
+
+  const handleRestartApp = async () => {
+    pushToast('Restarting Llamero...');
+    if (window.llamadDesktop?.relaunchApp) {
+      await window.llamadDesktop.relaunchApp();
+      return;
+    }
+    await fetch('/api/runtime/restart', { method: 'POST' }).catch(() => null);
+    const poll = setInterval(async () => {
+      try {
+        const res = await fetch('/api/state', { cache: 'no-store' });
+        if (res.ok) {
+          clearInterval(poll);
+          window.location.reload();
+        }
+      } catch {
+        // waiting for restarted server
+      }
+    }, 600);
   };
 
   // Harness / IDE handlers
@@ -660,6 +775,21 @@ export default function App() {
     });
   };
 
+  const handleResolveQuestion = async (
+    questionId: string,
+    payload: QuestionAnswerPayload
+  ) => {
+    const res = await fetch(`/api/questions/${encodeURIComponent(questionId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      pushToast(data.error || 'Could not submit answers', 'error');
+    }
+  };
+
   const handleConnectMcp = async (id: string) => {
     const res = await fetch(`/api/mcp/${encodeURIComponent(id)}/connect`, { method: 'POST' });
     const data = await res.json();
@@ -793,6 +923,7 @@ export default function App() {
           logs={logs}
           themeId={themeId}
           onNavigate={handleHomeNavigate}
+          onOpenPublicSite={onOpenPublicSite}
         />
         {toastPortal}
       </>
@@ -806,7 +937,7 @@ export default function App() {
   // 2. WORKSPACE (Full-Viewport Clean OpenCode UI)
   if (section === 'workspace') {
     return (
-      <div className="min-h-screen bg-canvas text-ink">
+      <div className="h-screen w-full overflow-hidden bg-canvas text-ink">
         <WorkspaceView
           daemonConfig={config}
           daemonStatus={status}
@@ -814,10 +945,13 @@ export default function App() {
           sessions={sessions}
           mcpRuntimes={mcpRuntimes}
           pendingApprovals={pendingApprovals}
+          pendingQuestions={pendingQuestions}
           remoteModels={connectedRemoteModels}
           themeId={themeId}
           onSelectTheme={handleSelectTheme}
           onExitWorkspace={() => setSection('home')}
+          onLoadModel={handleLoadModel}
+          onUnloadActive={handleUnloadActive}
           onUpdateHarnessConfig={handleUpdateHarnessConfig}
           onCreateSession={handleCreateSession}
           onUpdateSessionMeta={handleUpdateSessionMeta}
@@ -831,6 +965,7 @@ export default function App() {
           onApprovePlan={handleApprovePlan}
           onRevisePlan={handleRevisePlan}
           onResolveApproval={handleResolveApproval}
+          onResolveQuestion={handleResolveQuestion}
           onConnectMcp={handleConnectMcp}
           onDisconnectMcp={handleDisconnectMcp}
           onToast={pushToast}
@@ -840,13 +975,13 @@ export default function App() {
     );
   }
 
-  // 3. SUB-PAGES (Model Config, Hugging Face, Tooling, Settings, Logs) — Clean 44px Header, Zero Sidebar Bloat
+  // 3. SUB-PAGES (Model Config, Hugging Face, Tooling, Settings, Logs) — Clean 44px Header, Flush-Right Viewport Scrollbar
   const sectionTitle = SECTION_TITLES[section];
 
   return (
-    <div className="min-h-screen bg-canvas kinetic-canvas-bg text-ink flex flex-col">
+    <div className="h-screen w-full overflow-hidden bg-canvas kinetic-canvas-bg text-ink flex flex-col">
       {/* Kinetic Slash Minimal 44px Sub-Page Header */}
-      <header className="sticky top-0 z-30 h-11 px-5 sm:px-6 border-b border-border-subtle bg-canvas/90 backdrop-blur-xs flex items-center justify-between gap-4 shrink-0">
+      <header className="z-30 h-11 px-5 sm:px-6 border-b border-border-subtle bg-canvas/90 backdrop-blur-xs flex items-center justify-between gap-4 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
@@ -880,82 +1015,94 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content Canvas */}
-      <main className="flex-1 w-full max-w-6xl mx-auto px-5 sm:px-8 py-7">
-        {section === 'models' && (
-          <ModelConfigView
-            config={config}
-            status={status}
-            telemetry={telemetry}
-            localScan={localScan}
-            onRescanLocal={refreshLocalScan}
-            onUpdateModelsDir={(dir) => handleUpdateSettings({ modelsDir: dir })}
-            onRegisterLocalFile={openRegisterFromLocalFile}
-            onEditModel={openEditModal}
-            onDuplicateModel={openDuplicateModal}
-            onCreateModel={openCreateModal}
-            onDeleteModel={handleDeleteModel}
-            onLoadModel={handleLoadModel}
-            onUnloadActive={handleUnloadActive}
-            onOpenHuggingFace={() => setSection('huggingface')}
-          />
-        )}
+      {/* Main Content Canvas — Full-Width Flush-Right Scroll Container */}
+      <div className="flex-1 overflow-y-auto w-full">
+        <main className="w-full max-w-6xl mx-auto px-5 sm:px-8 py-7">
+          {section === 'models' && (
+            <ModelConfigView
+              config={config}
+              status={status}
+              telemetry={telemetry}
+              localScan={localScan}
+              onRescanLocal={refreshLocalScan}
+              onUpdateModelsDir={(dir) => handleUpdateSettings({ modelsDir: dir })}
+              onToggleGgufScan={(enabled) => handleUpdateSettings({ ggufSecurityScan: enabled })}
+              onRegisterLocalFile={openRegisterFromLocalFile}
+              onEditModel={openEditModal}
+              onDuplicateModel={openDuplicateModal}
+              onCreateModel={openCreateModal}
+              onDeleteModel={handleDeleteModel}
+              onLoadModel={handleLoadModel}
+              onUnloadActive={handleUnloadActive}
+              onOpenHuggingFace={() => setSection('huggingface')}
+            />
+          )}
 
-        {section === 'huggingface' && (
-          <HuggingFaceView
-            config={config}
-            pulls={pulls}
-            hostInfo={status.hostInfo}
-            onStartPull={handleStartPull}
-            onCancelPull={handleCancelPull}
-            onEditModel={openEditModal}
-            onLoadModel={handleLoadModel}
-            onOpenRegistry={() => setSection('models')}
-          />
-        )}
+          {section === 'huggingface' && (
+            <HuggingFaceView
+              config={config}
+              pulls={pulls}
+              hostInfo={status.hostInfo}
+              onStartPull={handleStartPull}
+              onCancelPull={handleCancelPull}
+              onToggleGgufScan={(enabled) => handleUpdateSettings({ ggufSecurityScan: enabled })}
+              onEditModel={openEditModal}
+              onLoadModel={handleLoadModel}
+              onOpenRegistry={() => setSection('models')}
+            />
+          )}
 
-        {section === 'tooling' && (
-          <ToolingView
-            harnessConfig={harnessConfig}
-            mcpRuntimes={mcpRuntimes}
-            oauthState={oauthState}
-            onRefreshOAuth={refreshOAuthState}
-            onUpdateHarnessConfig={handleUpdateHarnessConfig}
-            onRescanExtensions={() => handleRescanExtensions(false)}
-            onCreateCustomTool={handleCreateCustomTool}
-            onDeleteCustomTool={handleDeleteCustomTool}
-            onConnectMcp={handleConnectMcp}
-            onDisconnectMcp={handleDisconnectMcp}
-            onOpenSettingsTab={(tab) => {
-              setSettingsTab(tab);
-              setSection('settings');
-            }}
-            onToast={pushToast}
-          />
-        )}
+          {section === 'tooling' && (
+            <ToolingView
+              harnessConfig={harnessConfig}
+              mcpRuntimes={mcpRuntimes}
+              oauthState={oauthState}
+              onRefreshOAuth={refreshOAuthState}
+              onUpdateHarnessConfig={handleUpdateHarnessConfig}
+              onRescanExtensions={() => handleRescanExtensions(false)}
+              onCreateCustomTool={handleCreateCustomTool}
+              onDeleteCustomTool={handleDeleteCustomTool}
+              onConnectMcp={handleConnectMcp}
+              onDisconnectMcp={handleDisconnectMcp}
+              onOpenSettingsTab={(tab) => {
+                setSettingsTab(tab);
+                setSection('settings');
+              }}
+              onToast={pushToast}
+            />
+          )}
 
-        {section === 'settings' && (
-          <SettingsView
-            initialTab={settingsTab}
-            themeId={themeId}
-            onSelectTheme={handleSelectTheme}
-            config={config}
-            rawYaml={rawYaml}
-            hostInfo={status.hostInfo}
-            harnessConfig={harnessConfig}
-            oauthState={oauthState}
-            onRefreshOAuth={refreshOAuthState}
-            onSaveRawYaml={handleSaveRawYaml}
-            onUpdateSettings={handleUpdateSettings}
-            onUpdateHarnessConfig={handleUpdateHarnessConfig}
-            onToast={pushToast}
-          />
-        )}
+          {section === 'settings' && (
+            <SettingsView
+              initialTab={settingsTab}
+              themeId={themeId}
+              onSelectTheme={handleSelectTheme}
+              config={config}
+              rawYaml={rawYaml}
+              hostInfo={status.hostInfo}
+              harnessConfig={harnessConfig}
+              oauthState={oauthState}
+              backendBuild={backendBuild}
+              networkState={networkState}
+              onUpdateNetworkState={setNetworkState}
+              onRefreshNetwork={refreshNetworkState}
+              onRefreshOAuth={refreshOAuthState}
+              onRefreshBackend={refreshBackendState}
+              onRebuildBackend={handleRebuildBackend}
+              onCancelBackendBuild={handleCancelBackendBuild}
+              onRestartApp={handleRestartApp}
+              onSaveRawYaml={handleSaveRawYaml}
+              onUpdateSettings={handleUpdateSettings}
+              onUpdateHarnessConfig={handleUpdateHarnessConfig}
+              onToast={pushToast}
+            />
+          )}
 
-        {section === 'logs' && (
-          <LogsView logs={logs} onClearLogs={handleClearLogs} />
-        )}
-      </main>
+          {section === 'logs' && (
+            <LogsView logs={logs} onClearLogs={handleClearLogs} />
+          )}
+        </main>
+      </div>
 
       {/* Model Configuration Slide-Over Drawer */}
       {drawerOpen && (

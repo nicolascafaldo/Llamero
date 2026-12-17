@@ -11,6 +11,7 @@ import type {
   PullMethod,
 } from '../shared/types.ts';
 import { createDefaultLlamaArgs, sanitizeAlias } from './configStore.ts';
+import { scanGgufFile } from './ggufSecurityScanner.ts';
 
 const REPO_ID_PATTERN = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
 const ALLOWED_HF_HOSTS = new Set([
@@ -260,6 +261,7 @@ export class HfPullManager {
     method: PullMethod;
     sizeBytes: number;
     hfCliPath: string | null;
+    scanAfterPull?: boolean;
   }): PullJob {
     const safeRepo = validateRepoId(params.repoId);
     const safeAlias = sanitizeAlias(params.alias || suggestAlias(safeRepo, params.quant));
@@ -342,10 +344,32 @@ export class HfPullManager {
     this.controllers.set(id, controller);
     this.onUpdate({ ...job });
 
+    const shouldScan =
+      typeof params.scanAfterPull === 'boolean'
+        ? params.scanAfterPull
+        : Boolean(params.config.ggufSecurityScan);
+
     if (params.method === 'huggingface-cli' && params.hfCliPath) {
-      void this.runHfCliPull(job, params.hfCliPath, params.filePath, targetPath, controller, params.config, isEmbed);
+      void this.runHfCliPull(
+        job,
+        params.hfCliPath,
+        params.filePath,
+        targetPath,
+        controller,
+        params.config,
+        isEmbed,
+        shouldScan
+      );
     } else {
-      void this.runDirectHttpPull(job, params.filePath, targetPath, controller, params.config, isEmbed);
+      void this.runDirectHttpPull(
+        job,
+        params.filePath,
+        targetPath,
+        controller,
+        params.config,
+        isEmbed,
+        shouldScan
+      );
     }
 
     return job;
@@ -374,6 +398,50 @@ export class HfPullManager {
     this.onRegisterModel(entry);
   }
 
+  private verifyPulledGguf(job: PullJob, diskPath: string): boolean {
+    if (!fs.existsSync(diskPath)) return true;
+    try {
+      const report = scanGgufFile(diskPath, { force: true, displayPath: job.targetPath });
+      job.securityScan = report;
+
+      if (report.verdict === 'blocked') {
+        const primary = report.findings.find((f) => f.severity === 'critical') || report.findings[0];
+        const reason = primary
+          ? `${primary.title} (${primary.region}${primary.offset !== undefined ? ` @ 0x${primary.offset.toString(16)}` : ''})`
+          : 'suspicious binary structure';
+        job.status = 'failed';
+        job.completedAt = Date.now();
+        job.speedBytesPerSec = 0;
+        job.error = `Blocked by GGUF security scanner: ${reason}. Model was not registered in models.yaml.`;
+        this.onLog('error', 'gguf-security', `Post-pull scan BLOCKED "${job.filename}": ${reason}`);
+        return false;
+      }
+
+      if (report.verdict === 'warning') {
+        this.onLog(
+          'warn',
+          'gguf-security',
+          `Post-pull scan WARNING for "${job.filename}": ${report.findings.length} finding(s) in ${report.scanDurationMs}ms.`
+        );
+        return true;
+      }
+
+      this.onLog(
+        'info',
+        'gguf-security',
+        `Post-pull scan CLEAN for "${job.filename}": head/metadata/tail verified in ${report.scanDurationMs}ms.`
+      );
+      return true;
+    } catch (err) {
+      this.onLog(
+        'warn',
+        'gguf-security',
+        `Could not run post-pull GGUF scan on "${job.filename}": ${err instanceof Error ? err.message : 'unknown error'}`
+      );
+      return true;
+    }
+  }
+
   private async runHfCliPull(
     job: PullJob,
     hfCliPath: string,
@@ -381,7 +449,8 @@ export class HfPullManager {
     targetPath: string,
     controller: AbortController,
     config: DaemonConfig,
-    isEmbed: boolean
+    isEmbed: boolean,
+    shouldScan: boolean
   ): Promise<void> {
     const localDir = path.dirname(targetPath);
     const args = ['download', job.repoId, filePath, '--local-dir', localDir];
@@ -428,11 +497,20 @@ export class HfPullManager {
           return;
         }
         if (code === 0) {
-          job.status = 'completed';
-          job.bytesDownloaded = job.totalBytes;
-          job.completedAt = Date.now();
-          this.registerLocalPulledModel(job, config, isEmbed);
-          this.onLog('info', 'hf-pull', `Pull completed for "${job.alias}" -> ${job.targetPath}`);
+          const nestedPath = path.resolve(localDir, filePath);
+          const scannedPath = fs.existsSync(targetPath)
+            ? targetPath
+            : nestedPath.startsWith(localDir + path.sep) && fs.existsSync(nestedPath)
+              ? nestedPath
+              : targetPath;
+          const safeToRegister = shouldScan ? this.verifyPulledGguf(job, scannedPath) : true;
+          if (safeToRegister) {
+            job.status = 'completed';
+            job.bytesDownloaded = job.totalBytes;
+            job.completedAt = Date.now();
+            this.registerLocalPulledModel(job, config, isEmbed);
+            this.onLog('info', 'hf-pull', `Pull completed for "${job.alias}" -> ${job.targetPath}`);
+          }
         } else {
           job.status = 'failed';
           job.error = `huggingface-cli exited with code ${code}`;
@@ -451,7 +529,8 @@ export class HfPullManager {
     targetPath: string,
     controller: AbortController,
     config: DaemonConfig,
-    isEmbed: boolean
+    isEmbed: boolean,
+    shouldScan: boolean
   ): Promise<void> {
     const encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
     const downloadUrl = `https://huggingface.co/${job.repoId}/resolve/main/${encodedPath}`;
@@ -517,13 +596,16 @@ export class HfPullManager {
 
       fs.renameSync(tempPath, targetPath);
 
-      job.status = 'completed';
-      job.completedAt = Date.now();
-      job.speedBytesPerSec = 0;
       this.controllers.delete(job.id);
-      this.registerLocalPulledModel(job, config, isEmbed);
+      const safeToRegister = shouldScan ? this.verifyPulledGguf(job, targetPath) : true;
+      if (safeToRegister) {
+        job.status = 'completed';
+        job.completedAt = Date.now();
+        job.speedBytesPerSec = 0;
+        this.registerLocalPulledModel(job, config, isEmbed);
+        this.onLog('info', 'hf-pull', `Saved GGUF to ${job.targetPath} and registered alias "${job.alias}".`);
+      }
       this.onUpdate({ ...job });
-      this.onLog('info', 'hf-pull', `Saved GGUF to ${job.targetPath} and registered alias "${job.alias}".`);
     } catch (err) {
       const tempPath = `${targetPath}.part`;
       try {

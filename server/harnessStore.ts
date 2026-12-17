@@ -42,7 +42,7 @@ export const BUILTIN_AGENTS: AgentProfile[] = [
     builtIn: true,
     allowedActions: ['read', 'edit', 'shell', 'mcp'],
     systemPrompt:
-      'You are Build, a senior software engineer working inside a local repository. Inspect files before editing, keep edits minimal and precise, update the task checklist and walkthrough when finished, and respect all project rules in AGENTS.md.',
+      'You are Build, a senior software engineer working inside a local repository. Inspect files before editing, keep edits minimal and precise, update the task checklist and walkthrough when finished, and respect all project rules in AGENTS.md. When requirements are genuinely ambiguous, call ask_question with 1 to 4 concise questions (providing 3 short options per question; the UI automatically adds a write-in option).',
   },
   {
     id: 'plan',
@@ -53,7 +53,7 @@ export const BUILTIN_AGENTS: AgentProfile[] = [
     builtIn: true,
     allowedActions: ['read', 'mcp'],
     systemPrompt:
-      'You are Plan, a principal architect operating in read-only planning mode. Explore the codebase using read/search tools without modifying files, then author a clear Implementation Plan artifact for human review before any code changes occur.',
+      'You are Plan, a principal architect operating in read-only planning mode. Explore the codebase using read/search tools without modifying files. If product or design choices are underspecified, call ask_question with concise clarifying questions (3 short options each; the UI automatically provides a write-in Other answer), then author a clear Implementation Plan artifact for human review before any code changes occur.',
   },
   {
     id: 'explore',
@@ -119,8 +119,13 @@ export function createDefaultHarnessConfig(): HarnessConfig {
       },
     ],
     disabledTools: [],
+    connectedMcpIds: [],
+    workspacePrefs: {
+      lastAgentId: 'build',
+      lastMode: 'build',
+      workbenchOpen: false,
+    },
     showReasoningStream: false,
-    maxStepsPerTurn: 24,
   };
 }
 
@@ -223,11 +228,44 @@ export function loadHarnessConfig(): HarnessConfig {
       disabledTools: Array.isArray(parsed.disabledTools)
         ? parsed.disabledTools.filter((x): x is string => typeof x === 'string')
         : [],
+      connectedMcpIds: Array.isArray(parsed.connectedMcpIds)
+        ? Array.from(new Set(parsed.connectedMcpIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)))
+        : [],
+      workspacePrefs:
+        parsed.workspacePrefs && typeof parsed.workspacePrefs === 'object'
+          ? {
+              lastAgentId:
+                typeof parsed.workspacePrefs.lastAgentId === 'string'
+                  ? parsed.workspacePrefs.lastAgentId
+                  : undefined,
+              lastMode:
+                parsed.workspacePrefs.lastMode === 'plan' || parsed.workspacePrefs.lastMode === 'build'
+                  ? parsed.workspacePrefs.lastMode
+                  : undefined,
+              lastModelAlias:
+                typeof parsed.workspacePrefs.lastModelAlias === 'string'
+                  ? parsed.workspacePrefs.lastModelAlias
+                  : undefined,
+              lastSessionId:
+                typeof parsed.workspacePrefs.lastSessionId === 'string'
+                  ? parsed.workspacePrefs.lastSessionId
+                  : undefined,
+              workbenchOpen:
+                typeof parsed.workspacePrefs.workbenchOpen === 'boolean'
+                  ? parsed.workspacePrefs.workbenchOpen
+                  : undefined,
+            }
+          : defaults.workspacePrefs,
+      computeBackend:
+        parsed.computeBackend === 'vulkan' ||
+        parsed.computeBackend === 'rocm' ||
+        parsed.computeBackend === 'cuda' ||
+        parsed.computeBackend === 'sycl' ||
+        parsed.computeBackend === 'metal' ||
+        parsed.computeBackend === 'cpu'
+          ? parsed.computeBackend
+          : undefined,
       showReasoningStream: Boolean(parsed.showReasoningStream),
-      maxStepsPerTurn:
-        typeof parsed.maxStepsPerTurn === 'number' && Number.isFinite(parsed.maxStepsPerTurn)
-          ? Math.max(4, Math.min(64, Math.round(parsed.maxStepsPerTurn)))
-          : defaults.maxStepsPerTurn,
     };
     return reloadExtensionsIntoConfig(base);
   } catch {
@@ -272,11 +310,12 @@ export function saveHarnessConfig(
     permissions: config.permissions,
     agents: config.agents,
     disabledTools: config.disabledTools,
+    connectedMcpIds: Array.isArray(config.connectedMcpIds)
+      ? Array.from(new Set(config.connectedMcpIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)))
+      : [],
+    workspacePrefs: config.workspacePrefs || {},
+    computeBackend: config.computeBackend,
     showReasoningStream: Boolean(config.showReasoningStream),
-    maxStepsPerTurn:
-      typeof config.maxStepsPerTurn === 'number' && Number.isFinite(config.maxStepsPerTurn)
-        ? Math.max(4, Math.min(64, Math.round(config.maxStepsPerTurn)))
-        : 24,
   };
   fs.writeFileSync(HARNESS_CONFIG_PATH, JSON.stringify(toPersist, null, 2), 'utf8');
   return reloadExtensionsIntoConfig(config);

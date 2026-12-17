@@ -7,7 +7,7 @@ export interface OAuthLaunchResult {
 /**
  * Launch an OAuth sign-in flow safely across BOTH:
  * - Local Electron desktop GUI (opens provider auth URL in the user's real OS browser via IPC)
- * - Web / AI Studio iframe preview (opens provider auth URL directly in a popup, validates exact
+ * - Browser popup mode (opens provider auth URL directly in a popup, validates exact
  *   same-origin postMessage, and polls popup.closed so cancellation never hangs UI state).
  */
 export async function launchOAuthFlow(

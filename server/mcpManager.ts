@@ -45,6 +45,16 @@ function sanitizeToolIdentifier(value: string): string {
   return normalizeUniversalName(value, 'tool');
 }
 
+function sanitizeSnakeIdentifier(value: string): string {
+  const cleaned = value
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || 'tool';
+}
+
 function expandEnvPlaceholders(value: string): string {
   return value.replace(/\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, varName: string) => {
     return process.env[varName] ?? '';
@@ -435,17 +445,18 @@ export class McpManager extends EventEmitter {
       }>;
     };
 
-    const serverSlug = sanitizeToolIdentifier(cfg.id);
+    const serverSlug = sanitizeSnakeIdentifier(cfg.id);
     runtime.tools = (listRes?.tools || [])
       .map((t) => {
         const normalizedToolName = sanitizeToolIdentifier(t.name);
+        const toolSnake = sanitizeSnakeIdentifier(t.name);
         return {
           serverId: cfg.id,
           serverName: cfg.name,
           name: normalizedToolName,
           rawName: t.name,
-          namespacedName: `mcp-${serverSlug}-${normalizedToolName}`,
-          description: t.description || `MCP tool ${normalizedToolName} from ${cfg.name}`,
+          namespacedName: `mcp__${serverSlug}__${toolSnake}`,
+          description: t.description || `MCP tool ${t.name} from ${cfg.name}`,
           inputSchema: t.inputSchema || { type: 'object', properties: {} },
         };
       })
@@ -525,17 +536,18 @@ export class McpManager extends EventEmitter {
       }>;
     };
 
-    const serverSlug = sanitizeToolIdentifier(cfg.id);
+    const serverSlug = sanitizeSnakeIdentifier(cfg.id);
     runtime.tools = (listRes?.tools || [])
       .map((t) => {
         const normalizedToolName = sanitizeToolIdentifier(t.name);
+        const toolSnake = sanitizeSnakeIdentifier(t.name);
         return {
           serverId: cfg.id,
           serverName: cfg.name,
           name: normalizedToolName,
           rawName: t.name,
-          namespacedName: `mcp-${serverSlug}-${normalizedToolName}`,
-          description: t.description || `MCP tool ${normalizedToolName} from ${cfg.name}`,
+          namespacedName: `mcp__${serverSlug}__${toolSnake}`,
+          description: t.description || `MCP tool ${t.name} from ${cfg.name}`,
           inputSchema: t.inputSchema || { type: 'object', properties: {} },
         };
       })
@@ -594,14 +606,54 @@ export class McpManager extends EventEmitter {
     return parsed.result;
   }
 
-  public async callTool(namespacedName: string, args: Record<string, unknown>): Promise<string> {
+  public findTool(requestedName: string): McpToolInfo | null {
     const allTools = this.listAllTools();
-    const normalizedLookup = sanitizeToolIdentifier(namespacedName);
-    const match = allTools.find(
+    const trimmed = requestedName.trim();
+    if (!trimmed) return null;
+    const lower = trimmed.toLowerCase();
+    const normKebab = sanitizeToolIdentifier(trimmed);
+    const normSnake = sanitizeSnakeIdentifier(trimmed);
+
+    // 1. Exact or normalized match against canonical namespacedName (`mcp__server__tool` or legacy `mcp-server-tool`)
+    const direct = allTools.find((t) => {
+      const legacyKebab = `mcp-${sanitizeToolIdentifier(t.serverId)}-${t.name}`;
+      return (
+        t.namespacedName === trimmed ||
+        t.namespacedName.toLowerCase() === lower ||
+        sanitizeToolIdentifier(t.namespacedName) === normKebab ||
+        legacyKebab === normKebab ||
+        sanitizeSnakeIdentifier(t.namespacedName) === normSnake
+      );
+    });
+    if (direct) return direct;
+
+    // 2. Match `server:tool`, `server.tool`, or `server/tool` conventions
+    const sepMatch = trimmed.match(/^([a-zA-Z0-9_-]+)[:./]([a-zA-Z0-9_.-]+)$/);
+    if (sepMatch) {
+      const srvSlug = sanitizeSnakeIdentifier(sepMatch[1]);
+      const toolSlug = sanitizeSnakeIdentifier(sepMatch[2]);
+      const byPair = allTools.find(
+        (t) =>
+          (sanitizeSnakeIdentifier(t.serverId) === srvSlug ||
+            sanitizeSnakeIdentifier(t.serverName) === srvSlug) &&
+          (sanitizeSnakeIdentifier(t.rawName || t.name) === toolSlug ||
+            sanitizeSnakeIdentifier(t.name) === toolSlug)
+      );
+      if (byPair) return byPair;
+    }
+
+    // 3. Match bare MCP tool name if unambiguous (or first connected match)
+    const byBare = allTools.find(
       (t) =>
-        t.namespacedName === namespacedName ||
-        sanitizeToolIdentifier(t.namespacedName) === normalizedLookup
+        (t.rawName && t.rawName.toLowerCase() === lower) ||
+        t.name === normKebab ||
+        sanitizeSnakeIdentifier(t.rawName || t.name) === normSnake
     );
+    return byBare || null;
+  }
+
+  public async callTool(namespacedName: string, args: Record<string, unknown>): Promise<string> {
+    const match = this.findTool(namespacedName);
     if (!match) {
       throw new Error(`MCP tool "${namespacedName}" is not currently connected.`);
     }
