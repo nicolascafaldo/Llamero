@@ -36,8 +36,19 @@ export interface ComputeBackendSpec {
   notes: string;
 }
 
+export interface DocTabItem {
+  id: string;
+  label: string;
+  meta: string;
+  summary: string;
+  filename: string;
+  language: string;
+  code: string;
+  notes?: string[];
+}
+
 export interface DocBlock {
-  type: 'paragraph' | 'heading' | 'code' | 'list' | 'table';
+  type: 'paragraph' | 'heading' | 'code' | 'list' | 'table' | 'tabs';
   text?: string;
   title?: string;
   language?: string;
@@ -45,6 +56,7 @@ export interface DocBlock {
   items?: string[];
   headers?: string[];
   rows?: string[][];
+  tabs?: DocTabItem[];
 }
 
 export interface DocChapter {

@@ -1,10 +1,79 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, ArrowRight, Search, X } from 'lucide-react';
 import { DOC_CHAPTERS } from '../siteData';
+import type { DocTabItem } from '../types';
 import { CodeBlock } from '../components/CodeBlock';
 
 interface DocsPageProps {
   initialChapterId?: string;
+}
+
+function DocTabsBlock({ title, tabs }: { title?: string; tabs: DocTabItem[] }) {
+  const [selectedId, setSelectedId] = useState<string>(tabs[0]?.id || '');
+  const activeTab = tabs.find((t) => t.id === selectedId) || tabs[0];
+
+  if (!activeTab) return null;
+
+  return (
+    <div className="border border-border-subtle bg-surface overflow-hidden">
+      <div
+        role="tablist"
+        aria-label={title || 'Platform options'}
+        className="flex items-center gap-1 overflow-x-auto border-b border-border-subtle bg-elevated/50 px-3 pt-2"
+      >
+        {tabs.map((tab) => {
+          const active = tab.id === activeTab.id;
+          return (
+            <button
+              key={tab.id}
+              role="tab"
+              type="button"
+              aria-selected={active}
+              onClick={() => setSelectedId(tab.id)}
+              className={`px-3.5 py-2.5 text-xs font-mono border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent ${
+                active
+                  ? 'border-accent text-ink font-semibold bg-surface'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:border-border-strong'
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      <div role="tabpanel" className="p-5 sm:p-6 space-y-5">
+        <div className="space-y-2">
+          <div className="text-xs font-mono text-ink-muted">{activeTab.meta}</div>
+          <p className="text-sm sm:text-[15px] text-ink-secondary leading-relaxed max-w-3xl">
+            {activeTab.summary}
+          </p>
+        </div>
+
+        <CodeBlock
+          code={activeTab.code}
+          filename={activeTab.filename}
+          language={activeTab.language}
+        />
+
+        {activeTab.notes && activeTab.notes.length > 0 && (
+          <ul className="space-y-2.5 pt-2 border-t border-border-subtle">
+            {activeTab.notes.map((note, idx) => (
+              <li
+                key={idx}
+                className="flex items-start gap-3 text-xs sm:text-sm text-ink-muted leading-relaxed"
+              >
+                <span className="font-mono text-[11px] text-accent-secondary tabular-nums pt-0.5 shrink-0">
+                  {String(idx + 1).padStart(2, '0')}
+                </span>
+                <span>{note}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
 }
 
 export function DocsPage({ initialChapterId }: DocsPageProps) {
@@ -35,6 +104,18 @@ export function DocsPage({ initialChapterId }: DocsPageProps) {
         if (b.text?.toLowerCase().includes(q)) return true;
         if (b.items?.some((item) => item.toLowerCase().includes(q))) return true;
         if (b.rows?.some((row) => row.some((cell) => cell.toLowerCase().includes(q)))) {
+          return true;
+        }
+        if (
+          b.tabs?.some(
+            (tab) =>
+              tab.label.toLowerCase().includes(q) ||
+              tab.meta.toLowerCase().includes(q) ||
+              tab.summary.toLowerCase().includes(q) ||
+              tab.code.toLowerCase().includes(q) ||
+              tab.notes?.some((n) => n.toLowerCase().includes(q))
+          )
+        ) {
           return true;
         }
         return false;
@@ -129,7 +210,8 @@ export function DocsPage({ initialChapterId }: DocsPageProps) {
             <div className="border border-border-subtle bg-surface p-10 text-center space-y-3">
               <div className="kinetic-heading text-xl text-ink">No matching documentation</div>
               <p className="text-sm text-ink-muted">
-                Try searching for models.yaml, Vulkan, MCP, OAuth, systemd, or proxy.
+                Try searching for macOS, Arch, Proxmox, openSUSE, NixOS, models.yaml, GGUF,
+                personas, WireGuard, or MCP.
               </p>
               <button
                 type="button"
@@ -190,6 +272,10 @@ export function DocsPage({ initialChapterId }: DocsPageProps) {
                         language={block.language}
                       />
                     );
+                  }
+
+                  if (block.type === 'tabs' && block.tabs && block.tabs.length > 0) {
+                    return <DocTabsBlock key={idx} title={block.title} tabs={block.tabs} />;
                   }
 
                   if (block.type === 'list' && block.items) {

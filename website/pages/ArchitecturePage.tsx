@@ -24,18 +24,19 @@ export function ArchitecturePage({ onNavigate, onOpenStudio }: ArchitecturePageP
           <div className="flex items-center gap-2.5 text-xs font-mono text-ink-muted">
             <span>System Architecture</span>
             <span aria-hidden="true">/</span>
-            <span>Control Plane · Proxy · Orchestrator</span>
+            <span>Control Plane · Proxy · Orchestrator · Security · Tunnels</span>
           </div>
 
           <div className="max-w-3xl space-y-4">
             <h1 className="kinetic-heading text-balance text-[clamp(2.3rem,4.2vw,3.75rem)] leading-[1.06] text-ink">
-              One Express server coordinating bare-metal inference, tools, and live telemetry.
+              One Express server coordinating bare-metal inference, governed agents, and private tunnels.
             </h1>
             <p className="text-base sm:text-lg text-ink-secondary leading-relaxed">
-              Llamero eliminates sidecar sprawl. A single Node.js control plane binds port 3000,
-              supervises one active llama-server child process on upstreamPort 8081, fans out live
-              SSE updates, manages local and remote MCP servers, and enforces human approvals before
-              workspace mutations.
+              Llamero eliminates sidecar sprawl. A single Node.js control plane binds loopback port
+              3000, supervises one active llama-server child process on upstreamPort 8081, inspects
+              GGUF weights before load, orchestrates Plan/Build sessions across 17 specialist
+              personas with live browser preview, manages local and remote MCP servers, and exposes
+              optional WireGuard and Tor private tunnels.
             </p>
           </div>
         </div>
@@ -57,12 +58,12 @@ export function ArchitecturePage({ onNavigate, onOpenStudio }: ArchitecturePageP
             viewBox="0 0 1040 370"
             className="w-full min-w-[740px] h-auto"
             role="img"
-            aria-label="Llamero system architecture diagram showing clients connecting to the Express control plane, which supervises llama-server, MCP bridges, and plain-text config manifests."
+            aria-label="Llamero system architecture diagram showing Studio, OpenAI/IDE clients, Ollama tools, and WireGuard or Tor remote clients connecting to the Express control plane, which supervises llama-server, GGUF security scanning, 17 specialist personas, MCP bridges, and plain-text config manifests."
           >
             {/* Column 1: Clients */}
             <rect x="16" y="24" width="230" height="84" fill="var(--bg-elevated)" stroke="var(--border-strong)" strokeWidth="1" />
             <text x="32" y="52" fill="var(--text-primary)" fontSize="13" fontWeight="600" fontFamily="var(--font-sans)">Llamero Studio / Electron</text>
-            <text x="32" y="74" fill="var(--text-muted)" fontSize="11" fontFamily="var(--font-mono)">Workspace · Diffs · Telemetry</text>
+            <text x="32" y="74" fill="var(--text-muted)" fontSize="11" fontFamily="var(--font-mono)">Workspace · Browser · Telemetry</text>
             <text x="32" y="92" fill="var(--accent-primary)" fontSize="10" fontFamily="var(--font-mono)">SSE /api/events + REST</text>
 
             <rect x="16" y="142" width="230" height="84" fill="var(--bg-elevated)" stroke="var(--border-subtle)" strokeWidth="1" />
@@ -71,9 +72,9 @@ export function ArchitecturePage({ onNavigate, onOpenStudio }: ArchitecturePageP
             <text x="32" y="210" fill="var(--accent-secondary)" fontSize="10" fontFamily="var(--font-mono)">POST /v1/chat/completions</text>
 
             <rect x="16" y="260" width="230" height="84" fill="var(--bg-elevated)" stroke="var(--border-subtle)" strokeWidth="1" />
-            <text x="32" y="288" fill="var(--text-primary)" fontSize="13" fontWeight="600" fontFamily="var(--font-sans)">Ollama-Compatible Tools</text>
-            <text x="32" y="310" fill="var(--text-muted)" fontSize="11" fontFamily="var(--font-mono)">Model &amp; VRAM probers</text>
-            <text x="32" y="328" fill="var(--text-muted)" fontSize="10" fontFamily="var(--font-mono)">GET /api/tags · /api/ps</text>
+            <text x="32" y="288" fill="var(--text-primary)" fontSize="13" fontWeight="600" fontFamily="var(--font-sans)">Ollama &amp; Private Tunnels</text>
+            <text x="32" y="310" fill="var(--text-muted)" fontSize="11" fontFamily="var(--font-mono)">WireGuard QR · Tor .onion</text>
+            <text x="32" y="328" fill="var(--text-muted)" fontSize="10" fontFamily="var(--font-mono)">GET /api/tags · /api/network</text>
 
             {/* Arrows from Clients -> Control Plane */}
             <line x1="246" y1="66" x2="328" y2="120" stroke="var(--border-strong)" strokeWidth="1.25" />
@@ -90,15 +91,15 @@ export function ArchitecturePage({ onNavigate, onOpenStudio }: ArchitecturePageP
             <text x="362" y="132" fill="var(--text-muted)" fontSize="10.5" fontFamily="var(--font-mono)">Auto-swap · /health poll · idle SIGTERM</text>
 
             <rect x="348" y="156" width="280" height="52" fill="var(--bg-surface)" stroke="var(--border-subtle)" strokeWidth="1" />
-            <text x="362" y="178" fill="var(--text-primary)" fontSize="12" fontWeight="600" fontFamily="var(--font-sans)">AgentOrchestrator &amp; Approvals</text>
-            <text x="362" y="196" fill="var(--text-muted)" fontSize="10.5" fontFamily="var(--font-mono)">Plan/Build · 10 workspace tools · diffs</text>
+            <text x="362" y="178" fill="var(--text-primary)" fontSize="12" fontWeight="600" fontFamily="var(--font-sans)">AgentOrchestrator &amp; 17 Personas</text>
+            <text x="362" y="196" fill="var(--text-muted)" fontSize="10.5" fontFamily="var(--font-mono)">Plan/Build · 10 tools · Browser · diffs</text>
 
             <rect x="348" y="220" width="280" height="52" fill="var(--bg-surface)" stroke="var(--border-subtle)" strokeWidth="1" />
             <text x="362" y="242" fill="var(--text-primary)" fontSize="12" fontWeight="600" fontFamily="var(--font-sans)">McpManager &amp; OAuth 2.1 PKCE</text>
-            <text x="362" y="260" fill="var(--text-muted)" fontSize="10.5" fontFamily="var(--font-mono)">stdio + HTTP MCP · remote provider router</text>
+            <text x="362" y="260" fill="var(--text-muted)" fontSize="10.5" fontFamily="var(--font-mono)">13 MCPs · 49 skills · remote router</text>
 
             <rect x="348" y="284" width="280" height="44" fill="var(--bg-surface)" stroke="var(--border-subtle)" strokeWidth="1" />
-            <text x="362" y="310" fill="var(--text-muted)" fontSize="10.5" fontFamily="var(--font-mono)">HfPullManager · Telemetry · BackendBuilder</text>
+            <text x="362" y="310" fill="var(--text-muted)" fontSize="10.5" fontFamily="var(--font-mono)">HfPull · GGUF Scanner · Tunnels · Builder</text>
 
             {/* Arrows Control Plane -> Execution Targets */}
             <line x1="648" y1="118" x2="734" y2="70" stroke="var(--accent-primary)" strokeWidth="1.5" />
@@ -109,7 +110,7 @@ export function ArchitecturePage({ onNavigate, onOpenStudio }: ArchitecturePageP
             <rect x="734" y="24" width="290" height="96" fill="var(--bg-elevated)" stroke="var(--border-strong)" strokeWidth="1" />
             <text x="752" y="52" fill="var(--text-primary)" fontSize="13" fontWeight="600" fontFamily="var(--font-sans)">llama-server (:8081)</text>
             <text x="752" y="72" fill="var(--text-muted)" fontSize="11" fontFamily="var(--font-mono)">Vulkan · CUDA · ROCm · SYCL · Metal</text>
-            <text x="752" y="92" fill="var(--accent-primary)" fontSize="10.5" fontFamily="var(--font-mono)">./models/*.gguf · numactl / taskset</text>
+            <text x="752" y="92" fill="var(--accent-primary)" fontSize="10.5" fontFamily="var(--font-mono)">./models/*.gguf (GGUF-verified)</text>
 
             <rect x="734" y="138" width="290" height="92" fill="var(--bg-elevated)" stroke="var(--border-subtle)" strokeWidth="1" />
             <text x="752" y="166" fill="var(--text-primary)" fontSize="13" fontWeight="600" fontFamily="var(--font-sans)">Plain-Text Manifests</text>
@@ -117,9 +118,9 @@ export function ArchitecturePage({ onNavigate, onOpenStudio }: ArchitecturePageP
             <text x="752" y="206" fill="var(--text-muted)" fontSize="10.5" fontFamily="var(--font-mono)">./extensions/&#123;mcps,tools,plugins&#125;</text>
 
             <rect x="734" y="248" width="290" height="96" fill="var(--bg-elevated)" stroke="var(--border-subtle)" strokeWidth="1" />
-            <text x="752" y="276" fill="var(--text-primary)" fontSize="13" fontWeight="600" fontFamily="var(--font-sans)">13 Bundled MCPs &amp; Remotes</text>
+            <text x="752" y="276" fill="var(--text-primary)" fontSize="13" fontWeight="600" fontFamily="var(--font-sans)">13 MCPs, Remotes &amp; Tunnels</text>
             <text x="752" y="296" fill="var(--text-muted)" fontSize="11" fontFamily="var(--font-mono)">code-safety-scan · swarm · comfyui</text>
-            <text x="752" y="316" fill="var(--accent-secondary)" fontSize="10.5" fontFamily="var(--font-mono)">GitHub · GitLab · Onshape · Firebase</text>
+            <text x="752" y="316" fill="var(--accent-secondary)" fontSize="10.5" fontFamily="var(--font-mono)">GitHub · WireGuard · Tor · VPN</text>
           </svg>
         </div>
       </section>
@@ -160,7 +161,7 @@ export function ArchitecturePage({ onNavigate, onOpenStudio }: ArchitecturePageP
           {filteredMcps.map((server) => (
             <div
               key={server.id}
-              className="border border-border-subtle bg-surface p-5 flex flex-col justify-between gap-4"
+              className="kinetic-card border border-border-subtle bg-surface p-5 flex flex-col justify-between gap-4"
             >
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2 text-xs font-mono">

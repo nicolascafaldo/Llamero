@@ -32,6 +32,8 @@
   --color-accent-soft: var(--accent-subtle);
   --color-accent-ink: var(--accent-ink);
   --color-accent-blue: var(--accent-secondary);
+  --color-accent-secondary: var(--accent-secondary);
+  --color-accent-secondary-soft: color-mix(in srgb, var(--accent-secondary) 16%, transparent);
   --color-status-ok: var(--status-ok);
   --color-status-warn: var(--status-warn);
   --color-status-err: var(--status-err);
@@ -64,8 +66,8 @@
   --status-err: #F87171;
 }
 
-/* 2. Llamero Light */
-[data-theme="llamero-light"] {
+/* 2. Local Light */
+[data-theme="local-light"] {
   color-scheme: light;
   --bg-canvas: #FAFAFB;
   --bg-surface: #FFFFFF;
@@ -81,10 +83,10 @@
   --accent-hover: #1E40AF;
   --accent-subtle: rgba(29, 78, 216, 0.08);
   --accent-ink: #FFFFFF;
-  --accent-secondary: #15803D;
+  --accent-secondary: #E86A5B;
   --slash-1: #1D4ED8;
   --slash-2: #0F172A;
-  --slash-3: #15803D;
+  --slash-3: #E86A5B;
   --status-ok: #15803D;
   --status-warn: #B45309;
   --status-err: #B91C1C;
@@ -416,6 +418,14 @@
     transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.kinetic-card:hover:not(:has(.kinetic-card:hover)) {
+  border-color: var(--accent-primary);
+}
+
+.kinetic-card[class*="hover:border-status-err"]:hover:not(:has(.kinetic-card:hover)) {
+  border-color: var(--status-err);
+}
+
 .kinetic-card::after {
   content: "";
   position: absolute;
@@ -435,7 +445,7 @@
     background 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.kinetic-card:hover::after {
+.kinetic-card:hover:not(:has(.kinetic-card:hover))::after {
   background: linear-gradient(
     225deg,
     var(--accent-primary) 0%,
@@ -443,6 +453,23 @@
     transparent 50%
   );
   opacity: 0.9;
+}
+
+.kinetic-card[class*="hover:border-status-err"]:hover:not(:has(.kinetic-card:hover))::after {
+  background: linear-gradient(
+    225deg,
+    var(--status-err) 0%,
+    var(--status-err) 48%,
+    transparent 50%
+  );
+  opacity: 0.9;
+}
+
+/* Uniform hover border highlight on bordered inputs, selects, and textareas */
+input.border:hover:not(:focus):not(:disabled),
+select.border:hover:not(:focus):not(:disabled),
+textarea.border:hover:not(:focus):not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent-primary) 75%, var(--border-strong));
 }
 
 .kinetic-canvas-bg {
@@ -500,12 +527,13 @@
   );
 }
 
-/* Theme-specific Easter Egg Logo Swaps (free-intelligence ~ flag, grand-prix Camaro, cluster-amber Mini PC, acidwave-69 Liquid Llama & bedrock Voxel Llama) */
+/* Theme-specific Easter Egg Logo Swaps (free-intelligence ~ flag, grand-prix Camaro, cluster-amber Mini PC, acidwave-69 Liquid Llama, bedrock Voxel Llama & tokyo-night Godzilla Llama) */
 .llamero-mark-fi,
 .llamero-mark-gp,
 .llamero-mark-ca,
 .llamero-mark-aw,
-.llamero-mark-br {
+.llamero-mark-br,
+.llamero-mark-tn {
   display: none;
 }
 
@@ -548,6 +576,14 @@
 }
 
 [data-theme="bedrock"] .llamero-mark-br {
+  display: inline-block;
+}
+
+[data-theme="tokyo-night"] .llamero-mark-default {
+  display: none;
+}
+
+[data-theme="tokyo-night"] .llamero-mark-tn {
   display: inline-block;
 }
 

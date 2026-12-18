@@ -33,11 +33,12 @@ export function PhilosophyPage({ onNavigate }: PhilosophyPageProps) {
             </h1>
 
             <p className="text-base sm:text-lg text-ink-secondary leading-relaxed">
-              Modern developer tooling increasingly trades local control for opaque endpoints,
-              undocumented prompt pipelines, and silent cloud telemetry. Llamero is engineered from
-              the opposite premise: open weights compiled natively against your workstation, plain-text
-              manifests you can audit in seconds, and strict operational boundaries whenever an agent
-              approaches security, firmware, or irreversible state.
+              Modern AI tooling increasingly trades local control for opaque cloud endpoints,
+              undocumented prompt pipelines, and silent telemetry. Llamero is built from the
+              opposite premise: open weights compiled natively against your workstation, static GGUF
+              verification before anything hits GPU memory, plain-text manifests you can audit in
+              seconds, 17 focused specialist personas under explicit human approvals, and loopback
+              binding with optional encrypted WireGuard or Tor tunnels when you need remote access.
             </p>
           </div>
 

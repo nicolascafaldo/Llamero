@@ -12,12 +12,12 @@ import {
   Check,
   Terminal,
   Slash,
+  UserCog,
 } from 'lucide-react';
 import type { DaemonConfig } from '../../../shared/types';
 import {
   compareAlphaNum,
   normalizeUniversalName,
-  type AgentMode,
   type AgentProfile,
   type CustomSlashCommand,
   type HarnessConfig,
@@ -112,12 +112,13 @@ export function HarnessDrawers({
   const [ruleResource, setRuleResource] = useState('');
   const [ruleEffect, setRuleEffect] = useState<PermissionEffect>('ask');
 
-  // Custom sub-agent form state
-  const [agentName, setAgentName] = useState('');
-  const [agentDesc, setAgentDesc] = useState('');
-  const [agentMode, setAgentMode] = useState<AgentMode>('build');
-  const [agentModel, setAgentModel] = useState('');
-  const [agentPrompt, setAgentPrompt] = useState('');
+  // Custom persona form & inline prompt editor state
+  const [personaName, setPersonaName] = useState('');
+  const [personaDesc, setPersonaDesc] = useState('');
+  const [personaModel, setPersonaModel] = useState('');
+  const [personaPrompt, setPersonaPrompt] = useState('');
+  const [editingPromptId, setEditingPromptId] = useState<string | null>(null);
+  const [promptDraft, setPromptDraft] = useState('');
 
   // Custom slash command form state
   const [cmdName, setCmdName] = useState('');
@@ -219,38 +220,62 @@ export function HarnessDrawers({
     await onUpdateHarnessConfig({ agents: nextAgents });
   };
 
-  const handleAddAgent = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!agentName.trim()) return;
-    const id = agentName
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9-_]+/g, '-')
-      .replace(/^-|-$/g, '') || `agent-${Date.now()}`;
-    const nextAgent: AgentProfile = {
-      id,
-      name: agentName.trim(),
-      description: agentDesc.trim() || 'Custom local sub-agent',
-      mode: agentMode,
-      modelAlias: agentModel || null,
-      systemPrompt: agentPrompt.trim() || `You are ${agentName.trim()}, a focused local engineering sub-agent.`,
-      builtIn: false,
-      allowedActions: agentMode === 'plan' ? ['read', 'mcp'] : ['read', 'edit', 'shell', 'mcp'],
-    };
+  const handleSaveSystemPrompt = async (agentId: string) => {
+    const trimmed = promptDraft.trim();
+    if (!trimmed) return;
     setSaving(true);
     try {
-      await onUpdateHarnessConfig({
-        agents: [...harnessConfig.agents, nextAgent],
-      });
-      setAgentName('');
-      setAgentDesc('');
-      setAgentPrompt('');
+      const nextAgents = harnessConfig.agents.map((a) =>
+        a.id === agentId ? { ...a, systemPrompt: trimmed } : a
+      );
+      await onUpdateHarnessConfig({ agents: nextAgents });
+      setEditingPromptId(null);
+      setPromptDraft('');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleDeleteAgent = async (id: string) => {
+  const handleAddPersona = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!personaName.trim()) return;
+    const baseId =
+      personaName
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]+/g, '-')
+        .replace(/^-|-$/g, '') || `persona-${Date.now()}`;
+    const id =
+      baseId === 'build' || baseId === 'plan' || harnessConfig.agents.some((a) => a.id === baseId)
+        ? `${baseId}-${Date.now().toString(36).slice(-4)}`
+        : baseId;
+    const nextPersona: AgentProfile = {
+      id,
+      name: personaName.trim(),
+      description: personaDesc.trim() || 'Custom system prompt persona',
+      mode: 'build',
+      modelAlias: personaModel || null,
+      systemPrompt:
+        personaPrompt.trim() ||
+        `You are ${personaName.trim()}, a domain specialist refining the active Build/Plan session.`,
+      builtIn: false,
+      allowedActions: ['read', 'edit', 'shell', 'mcp'],
+    };
+    setSaving(true);
+    try {
+      await onUpdateHarnessConfig({
+        agents: [...harnessConfig.agents, nextPersona],
+      });
+      setPersonaName('');
+      setPersonaDesc('');
+      setPersonaModel('');
+      setPersonaPrompt('');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeletePersona = async (id: string) => {
     await onUpdateHarnessConfig({
       agents: harnessConfig.agents.filter((a) => a.id !== id),
     });
@@ -288,7 +313,7 @@ export function HarnessDrawers({
   const TABS: { id: HarnessDrawerTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'mcp', label: 'MCP Plugins', icon: Plug },
     { id: 'policies', label: 'Policies & Rules', icon: Shield },
-    { id: 'agents', label: 'Agents & Commands', icon: Bot },
+    { id: 'agents', label: 'Modes, Personas & Commands', icon: Bot },
     { id: 'themes', label: 'Themes', icon: Palette },
   ];
 
@@ -310,7 +335,7 @@ export function HarnessDrawers({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-elevated transition-colors cursor-pointer"
+            className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:bg-elevated hover:border-accent transition-colors cursor-pointer"
             aria-label="Close drawer"
           >
             <X className="h-4 w-4" />
@@ -330,7 +355,7 @@ export function HarnessDrawers({
                 className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs border-b-2 -mb-px transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active
                     ? 'border-accent text-ink font-semibold'
-                    : 'border-transparent text-ink-muted hover:text-ink'
+                    : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" />
@@ -372,6 +397,7 @@ export function HarnessDrawers({
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0">
                               <div className="flex items-center gap-2 text-xs">
+                                <Plug className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
                                 <span className="font-semibold text-ink">{srv.name}</span>
                                 <span className="font-mono text-ink-muted">{srv.type}</span>
                                 <span aria-hidden="true" className="text-ink-muted">·</span>
@@ -439,7 +465,7 @@ export function HarnessDrawers({
                                 type="button"
                                 disabled={busy}
                                 onClick={() => void handleDeleteMcp(srv.id)}
-                                className="p-1.5 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated transition-colors cursor-pointer"
+                                className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-status-err hover:border-status-err hover:bg-elevated transition-colors cursor-pointer"
                                 title="Remove MCP server"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
@@ -476,16 +502,16 @@ export function HarnessDrawers({
                     <KineticSlashes size="xs" />
                     Add MCP Server
                   </h4>
-                  <div className="inline-flex rounded-sm border border-border-subtle bg-canvas p-0.5 text-xs">
+                  <div className="inline-flex rounded-sm border border-border-subtle hover:border-accent/70 bg-canvas p-0.5 text-xs transition-colors">
                     {(['stdio', 'http'] as const).map((t) => (
                       <button
                         key={t}
                         type="button"
                         onClick={() => setMcpType(t)}
-                        className={`px-2.5 py-0.5 rounded-sm font-mono transition-colors cursor-pointer ${
+                        className={`px-2.5 py-0.5 rounded-sm border font-mono transition-colors cursor-pointer ${
                           mcpType === t
-                            ? 'bg-accent text-accent-ink font-semibold'
-                            : 'text-ink-muted hover:text-ink'
+                            ? 'border-accent bg-accent text-accent-ink font-semibold'
+                            : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
                         }`}
                       >
                         {t}
@@ -595,7 +621,7 @@ export function HarnessDrawers({
               <section className="space-y-2.5">
                 <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
                   <KineticSlashes size="xs" />
-                  <Terminal className="h-3.5 w-3.5 text-accent" />
+                  <Terminal className="h-3.5 w-3.5 text-accent-secondary" />
                   Terminal Execution Policy
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -635,13 +661,14 @@ export function HarnessDrawers({
                   </p>
                 </div>
 
-                <div className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 divide-y divide-border-subtle overflow-hidden">
+                <div className="space-y-2">
                   {harnessConfig.permissions.map((rule) => (
                     <div
                       key={rule.id}
-                      className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                      className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs overflow-hidden"
                     >
                       <div className="flex items-center gap-3 min-w-0 font-mono">
+                        <Shield className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
                         <span className="text-ink-muted w-12 shrink-0">{rule.action}</span>
                         <span className="text-ink truncate">{rule.resource}</span>
                       </div>
@@ -660,7 +687,7 @@ export function HarnessDrawers({
                         <button
                           type="button"
                           onClick={() => void handleDeleteRule(rule.id)}
-                          className="text-ink-muted hover:text-status-err cursor-pointer"
+                          className="p-1 rounded-sm border border-transparent text-ink-muted hover:text-status-err hover:border-status-err hover:bg-elevated transition-colors cursor-pointer"
                           title="Delete rule"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -723,151 +750,232 @@ export function HarnessDrawers({
             </>
           )}
 
-          {/* 3. AGENTS & CUSTOM SLASH COMMANDS TAB */}
-          {openTab === 'agents' && (
-            <>
-              <section className="space-y-3">
-                <div>
-                  <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
-                    <KineticSlashes size="xs" />
-                    Agents &amp; Per-Agent Local Model Routing
-                  </h3>
-                  <p className="text-xs text-ink-muted mt-0.5">
-                    Bind any agent profile to a specific model preset from <code className="font-mono">models.yaml</code>.
-                  </p>
-                </div>
+          {/* 3. CORE MODES, PERSONAS & CUSTOM SLASH COMMANDS TAB */}
+          {openTab === 'agents' && (() => {
+            const coreModes = harnessConfig.agents.filter((a) => a.id === 'build' || a.id === 'plan');
+            const personas = harnessConfig.agents.filter((a) => a.id !== 'build' && a.id !== 'plan');
 
-                <div className="space-y-2">
-                  {harnessConfig.agents.map((agent) => (
-                    <div
-                      key={agent.id}
-                      className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 overflow-hidden"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 text-xs">
-                          <span className="font-semibold text-ink">{agent.name}</span>
-                          <span className="font-mono text-ink-muted">{agent.mode}</span>
-                          {agent.builtIn && (
-                            <span className="text-[11px] text-ink-muted">· built-in</span>
-                          )}
-                        </div>
-                        <p className="text-xs text-ink-muted mt-0.5">{agent.description}</p>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        <select
-                          value={agent.modelAlias || ''}
-                          onChange={(e) => void handleUpdateAgentModel(agent.id, e.target.value)}
-                          className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
-                        >
-                          <option value="">Use active model</option>
-                          {modelAliases.map((m) => (
-                            <option key={m} value={m}>
-                              {m}
-                            </option>
-                          ))}
-                        </select>
-                        {!agent.builtIn && (
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteAgent(agent.id)}
-                            className="p-1.5 text-ink-muted hover:text-status-err cursor-pointer"
-                            title="Delete sub-agent"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+            const renderProfileCard = (profile: AgentProfile, isPersona: boolean) => {
+              const isEditing = editingPromptId === profile.id;
+              return (
+                <div
+                  key={profile.id}
+                  className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 p-3.5 space-y-2.5 overflow-hidden"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 text-xs">
+                        {isPersona ? (
+                          <UserCog className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+                        ) : (
+                          <Bot className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+                        )}
+                        <span className="font-semibold text-ink">{profile.name}</span>
+                        <span className="font-mono text-[11px] text-ink-muted">
+                          {isPersona ? 'persona' : profile.mode}
+                        </span>
+                        {profile.builtIn && (
+                          <span className="text-[11px] text-ink-muted">· built-in</span>
                         )}
                       </div>
+                      <p className="text-xs text-ink-muted mt-0.5 pl-5.5">{profile.description}</p>
                     </div>
-                  ))}
-                </div>
 
-                <form
-                  onSubmit={handleAddAgent}
-                  className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 p-4 space-y-3 overflow-hidden"
-                >
-                  <h4 className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
-                    <KineticSlashes size="xs" />
-                    Create Custom Sub-Agent
-                  </h4>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="flex items-center gap-2 shrink-0">
+                      <select
+                        value={profile.modelAlias || ''}
+                        onChange={(e) => void handleUpdateAgentModel(profile.id, e.target.value)}
+                        className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                      >
+                        <option value="">Use active model</option>
+                        {modelAliases.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isEditing) {
+                            setEditingPromptId(null);
+                            setPromptDraft('');
+                          } else {
+                            setEditingPromptId(profile.id);
+                            setPromptDraft(profile.systemPrompt);
+                          }
+                        }}
+                        className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-[11px] text-ink-secondary hover:text-ink hover:border-accent transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        {isEditing ? 'Close' : 'Prompt'}
+                      </button>
+                      {!profile.builtIn && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDeletePersona(profile.id)}
+                          className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-status-err hover:border-status-err hover:bg-elevated transition-colors cursor-pointer"
+                          title="Delete persona"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {isEditing && (
+                    <div className="pt-2 border-t border-border-subtle space-y-2">
+                      <label className="block text-[11px] text-ink-muted">
+                        System Prompt {isPersona ? '(layered on top of active Build / Plan mode)' : '(base mode instructions)'}
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={promptDraft}
+                        onChange={(e) => setPromptDraft(e.target.value)}
+                        className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none transition-colors resize-y"
+                      />
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPromptId(null);
+                            setPromptDraft('');
+                          }}
+                          className="rounded-sm border border-border-strong bg-canvas px-3 py-1 text-xs text-ink-muted hover:text-ink hover:border-accent transition-colors cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving || !promptDraft.trim()}
+                          onClick={() => void handleSaveSystemPrompt(profile.id)}
+                          className="kinetic-btn bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
+                        >
+                          Save Prompt
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            };
+
+            return (
+              <>
+                <section className="space-y-3">
+                  <div>
+                    <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+                      <KineticSlashes size="xs" />
+                      Core Execution Modes (Tab)
+                    </h3>
+                    <p className="text-xs text-ink-muted mt-0.5">
+                      Build and Plan govern tool permissions and workflow. Personas refine their system prompt without changing mode.
+                    </p>
+                  </div>
+
+                  <div className="space-y-2">
+                    {coreModes.map((agent) => renderProfileCard(agent, false))}
+                  </div>
+                </section>
+
+                <section className="space-y-3 pt-2 border-t border-border-subtle">
+                  <div>
+                    <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+                      <KineticSlashes size="xs" />
+                      Personas — System Prompt Refinements (Shift+Tab)
+                    </h3>
+                    <p className="text-xs text-ink-muted mt-0.5">
+                      Layer domain expertise (e.g. NetAdmin, Reviewer, Explore) onto Build or Plan by refining the model&apos;s system prompt.
+                    </p>
+                  </div>
+
+                  <div className="space-y-2">
+                    {personas.map((persona) => renderProfileCard(persona, true))}
+                  </div>
+
+                  <form
+                    onSubmit={handleAddPersona}
+                    className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 p-4 space-y-3 overflow-hidden"
+                  >
+                    <h4 className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
+                      <KineticSlashes size="xs" />
+                      Create Custom Persona
+                    </h4>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <input
+                        type="text"
+                        value={personaName}
+                        onChange={(e) => setPersonaName(e.target.value)}
+                        placeholder="Persona name (e.g. Security Auditor, Kernel Dev)"
+                        className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
+                      />
+                      <select
+                        value={personaModel}
+                        onChange={(e) => setPersonaModel(e.target.value)}
+                        className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                      >
+                        <option value="">Keep active model</option>
+                        {modelAliases.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                     <input
                       type="text"
-                      value={agentName}
-                      onChange={(e) => setAgentName(e.target.value)}
-                      placeholder="Agent name (e.g. Security Auditor)"
-                      className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
+                      value={personaDesc}
+                      onChange={(e) => setPersonaDesc(e.target.value)}
+                      placeholder="Short description of domain focus..."
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
                     />
-                    <select
-                      value={agentMode}
-                      onChange={(e) => setAgentMode(e.target.value as AgentMode)}
-                      className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
-                    >
-                      <option value="plan">Mode: plan (read-only)</option>
-                      <option value="build">Mode: build (full tools)</option>
-                    </select>
-                    <select
-                      value={agentModel}
-                      onChange={(e) => setAgentModel(e.target.value)}
-                      className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
-                    >
-                      <option value="">Default active model</option>
-                      {modelAliases.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <input
-                    type="text"
-                    value={agentDesc}
-                    onChange={(e) => setAgentDesc(e.target.value)}
-                    placeholder="Short description..."
-                    className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
-                  />
-                  <textarea
-                    rows={2}
-                    value={agentPrompt}
-                    onChange={(e) => setAgentPrompt(e.target.value)}
-                    placeholder="System prompt instructions for this sub-agent..."
-                    className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors resize-none"
-                  />
-                  <div className="flex justify-end">
-                    <button
-                      type="submit"
-                      disabled={saving || !agentName.trim()}
-                      className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      Add Sub-Agent
-                    </button>
-                  </div>
-                </form>
-              </section>
+                    <textarea
+                      rows={3}
+                      value={personaPrompt}
+                      onChange={(e) => setPersonaPrompt(e.target.value)}
+                      placeholder='System prompt refinement (e.g. "You are a senior network administrator specializing in...")'
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors resize-none"
+                    />
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={saving || !personaName.trim()}
+                        className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        Add Persona
+                      </button>
+                    </div>
+                  </form>
+                </section>
 
               {/* Custom Slash Commands */}
               <section className="space-y-3 pt-2 border-t border-border-subtle">
                 <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
                   <KineticSlashes size="xs" />
-                  <Slash className="h-3.5 w-3.5 text-accent" />
+                  <Slash className="h-3.5 w-3.5 text-accent-secondary" />
                   Custom Slash Commands
                 </h3>
 
                 {harnessConfig.slashCommands.length > 0 && (
-                  <div className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 divide-y divide-border-subtle overflow-hidden">
+                  <div className="space-y-2">
                     {[...harnessConfig.slashCommands]
                       .sort((a, b) => compareAlphaNum(a.name, b.name))
                       .map((cmd) => (
-                      <div key={cmd.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                      <div
+                        key={cmd.id}
+                        className="kinetic-card rounded-sm border border-border-subtle bg-canvas/40 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs overflow-hidden"
+                      >
                         <div className="min-w-0">
-                          <div className="font-mono font-semibold text-accent">/{cmd.name}</div>
-                          <div className="text-ink-muted truncate">{cmd.description}</div>
+                          <div className="flex items-center gap-2">
+                            <Slash className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+                            <span className="font-mono font-semibold text-ink">/{cmd.name}</span>
+                          </div>
+                          <div className="text-ink-muted truncate pl-5.5">{cmd.description}</div>
                         </div>
                         <button
                           type="button"
                           onClick={() => void handleDeleteSlashCommand(cmd.id)}
-                          className="text-ink-muted hover:text-status-err shrink-0 cursor-pointer"
+                          className="p-1 rounded-sm border border-transparent text-ink-muted hover:text-status-err hover:border-status-err hover:bg-elevated transition-colors shrink-0 cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -915,8 +1023,9 @@ export function HarnessDrawers({
                   </div>
                 </form>
               </section>
-            </>
-          )}
+              </>
+            );
+          })()}
 
           {/* 4. OFFLINE MULTI-THEME PICKER TAB */}
           {openTab === 'themes' && (

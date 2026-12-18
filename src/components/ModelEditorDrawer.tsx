@@ -559,7 +559,7 @@ export function ModelEditorDrawer({
           <button
             type="button"
             onClick={onClose}
-            className="flex h-8 w-8 items-center justify-center rounded-sm text-ink-muted hover:bg-elevated hover:text-ink transition-colors cursor-pointer"
+            className="flex h-8 w-8 items-center justify-center rounded-sm border border-transparent text-ink-muted hover:bg-elevated hover:text-ink hover:border-accent transition-colors cursor-pointer"
             aria-label="Close editor"
           >
             <X className="h-4 w-4" />
@@ -592,7 +592,7 @@ export function ModelEditorDrawer({
             className={`px-3 py-2.5 text-xs border-b-2 -mb-px transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'model'
                 ? 'border-accent text-ink font-semibold'
-                : 'border-transparent text-ink-muted hover:text-ink'
+                : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
             }`}
           >
             Model
@@ -603,7 +603,7 @@ export function ModelEditorDrawer({
             className={`px-3 py-2.5 text-xs border-b-2 -mb-px transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'flags'
                 ? 'border-accent text-ink font-semibold'
-                : 'border-transparent text-ink-muted hover:text-ink'
+                : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
             }`}
           >
             {addedFlagCount > 0 ? `llama-server Flags (${addedFlagCount})` : 'llama-server Flags'}
@@ -651,14 +651,14 @@ export function ModelEditorDrawer({
 
               {/* Model Source */}
               <div className="space-y-3">
-                <div className="inline-flex rounded-sm border border-border-subtle bg-canvas p-0.5">
+                <div className="inline-flex rounded-sm border border-border-subtle hover:border-accent/70 bg-canvas p-0.5 transition-colors">
                   <button
                     type="button"
                     onClick={() => setDraft((p) => ({ ...p, source: 'local' }))}
-                    className={`px-3 py-1 text-xs rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`px-3 py-1 text-xs rounded-sm border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       draft.source === 'local'
-                        ? 'bg-accent text-accent-ink font-semibold'
-                        : 'text-ink-muted hover:text-ink'
+                        ? 'border-accent bg-accent text-accent-ink font-semibold'
+                        : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
                     }`}
                   >
                     Local GGUF (-m)
@@ -666,10 +666,10 @@ export function ModelEditorDrawer({
                   <button
                     type="button"
                     onClick={() => setDraft((p) => ({ ...p, source: 'huggingface' }))}
-                    className={`px-3 py-1 text-xs rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`px-3 py-1 text-xs rounded-sm border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       draft.source === 'huggingface'
-                        ? 'bg-accent text-accent-ink font-semibold'
-                        : 'text-ink-muted hover:text-ink'
+                        ? 'border-accent bg-accent text-accent-ink font-semibold'
+                        : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
                     }`}
                   >
                     Hugging Face (-hf)

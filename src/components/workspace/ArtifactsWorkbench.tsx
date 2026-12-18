@@ -275,7 +275,7 @@ export function ArtifactsWorkbench({
                 className={`px-2.5 text-xs border-b-2 -mb-px transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
                   active
                     ? 'border-accent text-ink font-semibold'
-                    : 'border-transparent text-ink-muted hover:text-ink'
+                    : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
                 }`}
               >
                 <span>{item.label}</span>
@@ -293,7 +293,7 @@ export function ArtifactsWorkbench({
           type="button"
           onClick={() => void onRefreshWorkspace()}
           title="Refresh files & git diff"
-          className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-elevated transition-colors shrink-0"
+          className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:bg-elevated hover:border-accent transition-colors shrink-0 cursor-pointer"
         >
           <RefreshCw className="h-3.5 w-3.5" />
         </button>

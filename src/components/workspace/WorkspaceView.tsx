@@ -78,11 +78,18 @@ interface WorkspaceViewProps {
     workspacePath?: string;
     agentId?: string;
     mode?: AgentMode;
+    personaId?: string | null;
     modelAlias?: string;
   }) => Promise<AgentSession>;
   onUpdateSessionMeta: (
     sessionId: string,
-    patch: { title?: string; agentId?: string; mode?: AgentMode; modelAlias?: string }
+    patch: {
+      title?: string;
+      agentId?: string;
+      mode?: AgentMode;
+      personaId?: string | null;
+      modelAlias?: string;
+    }
   ) => Promise<void>;
   onDeleteSession: (sessionId: string) => Promise<void>;
   onSendPrompt: (sessionId: string, content: string, attachments: string[]) => Promise<void>;
@@ -438,9 +445,74 @@ export function WorkspaceView({
     });
   }, [harnessConfig.workspacePrefs, onUpdateHarnessConfig]);
 
+  // Independent optimistic tracking so rapid Tab (Build/Plan) and Shift+Tab (Persona)
+  // switches respond instantly and never overwrite each other
+  const [optimisticMode, setOptimisticMode] = useState<AgentMode | null>(null);
+  const [optimisticPersonaId, setOptimisticPersonaId] = useState<string | null | undefined>(
+    undefined
+  );
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) || null,
     [sessions, activeSessionId]
+  );
+
+  const coreAgents = useMemo(
+    () => harnessConfig.agents.filter((a) => a.id === 'build' || a.id === 'plan'),
+    [harnessConfig.agents]
+  );
+  const personaAgents = useMemo(
+    () => harnessConfig.agents.filter((a) => a.id !== 'build' && a.id !== 'plan'),
+    [harnessConfig.agents]
+  );
+  const personaNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of personaAgents) map.set(p.id, p.name);
+    return map;
+  }, [personaAgents]);
+
+  const sessionMode: AgentMode = activeSession
+    ? activeSession.mode === 'plan'
+      ? 'plan'
+      : 'build'
+    : harnessConfig.workspacePrefs?.lastMode === 'plan'
+      ? 'plan'
+      : 'build';
+  const effectiveMode: AgentMode = optimisticMode ?? sessionMode;
+  const effectiveModeRef = useRef<AgentMode>(effectiveMode);
+  effectiveModeRef.current = effectiveMode;
+
+  const sessionPersonaId: string | null = activeSession
+    ? activeSession.personaId !== undefined
+      ? activeSession.personaId
+      : activeSession.agentId !== 'build' && activeSession.agentId !== 'plan'
+        ? activeSession.agentId
+        : null
+    : harnessConfig.workspacePrefs?.lastPersonaId ?? null;
+  const effectivePersonaId: string | null =
+    optimisticPersonaId !== undefined ? optimisticPersonaId : sessionPersonaId;
+  const effectivePersonaRef = useRef<string | null>(effectivePersonaId);
+  effectivePersonaRef.current = effectivePersonaId;
+
+  useEffect(() => {
+    if (optimisticMode && sessionMode === optimisticMode) {
+      setOptimisticMode(null);
+    }
+  }, [sessionMode, optimisticMode]);
+
+  useEffect(() => {
+    if (optimisticPersonaId !== undefined && sessionPersonaId === optimisticPersonaId) {
+      setOptimisticPersonaId(undefined);
+    }
+  }, [sessionPersonaId, optimisticPersonaId]);
+
+  useEffect(() => {
+    setOptimisticMode(null);
+    setOptimisticPersonaId(undefined);
+  }, [activeSessionId]);
+
+  const activePersonaProfile = useMemo(
+    () => (effectivePersonaId ? personaAgents.find((a) => a.id === effectivePersonaId) || null : null),
+    [personaAgents, effectivePersonaId]
   );
 
   const modelAliases = useMemo(() => Object.keys(daemonConfig.models), [daemonConfig.models]);
@@ -610,16 +682,15 @@ export function WorkspaceView({
     handleAttachFile(relativePath);
   };
 
-  const ensureActiveSession = async (): Promise<AgentSession> => {
+  const ensureActiveSession = useCallback(async (): Promise<AgentSession> => {
     if (activeSession) return activeSession;
-    const defaultAgentId = harnessConfig.workspacePrefs?.lastAgentId || 'build';
-    const defaultProf = harnessConfig.agents.find((a) => a.id === defaultAgentId);
-    const defaultMode: AgentMode =
-      defaultProf?.mode || harnessConfig.workspacePrefs?.lastMode || 'build';
+    const modeToUse: AgentMode = effectiveModeRef.current || 'build';
+    const personaToUse: string | null = effectivePersonaRef.current ?? null;
     const created = await onCreateSession({
       workspacePath: harnessConfig.activeWorkspace,
-      agentId: defaultProf?.id || defaultAgentId,
-      mode: defaultMode,
+      agentId: modeToUse,
+      mode: modeToUse,
+      personaId: personaToUse,
       modelAlias:
         daemonStatus.activeAlias ||
         harnessConfig.workspacePrefs?.lastModelAlias ||
@@ -629,25 +700,109 @@ export function WorkspaceView({
     });
     selectSession(created.id);
     return created;
-  };
+  }, [
+    activeSession,
+    onCreateSession,
+    harnessConfig.activeWorkspace,
+    harnessConfig.workspacePrefs?.lastModelAlias,
+    daemonStatus.activeAlias,
+    modelAliases,
+    remoteModels,
+    selectSession,
+  ]);
 
-  const handleSwitchAgent = async (agentId: string) => {
-    const sess = await ensureActiveSession();
-    const prof = harnessConfig.agents.find((a) => a.id === agentId);
-    const wasRunning = sess.status === 'running' || sess.status === 'queued';
-    if (wasRunning) {
-      await onStopSession(sess.id);
+  const handleSwitchMode = useCallback(
+    async (nextMode: AgentMode) => {
+      effectiveModeRef.current = nextMode;
+      setOptimisticMode(nextMode);
+      const sess = await ensureActiveSession();
+      const modeProf = harnessConfig.agents.find((a) => a.id === nextMode);
+      const wasRunning = sess.status === 'running' || sess.status === 'queued';
+      if (wasRunning) {
+        await onStopSession(sess.id);
+      }
+      await onUpdateSessionMeta(sess.id, {
+        agentId: nextMode,
+        mode: nextMode,
+        ...(modeProf?.modelAlias ? { modelAlias: modeProf.modelAlias } : {}),
+      });
+      if (wasRunning) {
+        onToast(`Paused & switched to ${modeProf?.name || nextMode} mode — click Continue to resume.`);
+      }
+    },
+    [ensureActiveSession, harnessConfig.agents, onStopSession, onUpdateSessionMeta, onToast]
+  );
+
+  const handleSwitchPersona = useCallback(
+    async (nextPersonaId: string | null) => {
+      effectivePersonaRef.current = nextPersonaId;
+      setOptimisticPersonaId(nextPersonaId);
+      const sess = await ensureActiveSession();
+      const personaProf = nextPersonaId
+        ? harnessConfig.agents.find((a) => a.id === nextPersonaId) || null
+        : null;
+      const wasRunning = sess.status === 'running' || sess.status === 'queued';
+      if (wasRunning) {
+        await onStopSession(sess.id);
+      }
+      await onUpdateSessionMeta(sess.id, {
+        personaId: personaProf?.id ?? null,
+        ...(personaProf?.modelAlias ? { modelAlias: personaProf.modelAlias } : {}),
+      });
+      if (wasRunning) {
+        onToast(
+          `Paused & switched persona to ${personaProf?.name || 'Default'} — click Continue to resume.`
+        );
+      }
+    },
+    [ensureActiveSession, harnessConfig.agents, onStopSession, onUpdateSessionMeta, onToast]
+  );
+
+  const handleToggleBuildPlan = useCallback(async () => {
+    const nextMode: AgentMode = effectiveModeRef.current === 'build' ? 'plan' : 'build';
+    await handleSwitchMode(nextMode);
+  }, [handleSwitchMode]);
+
+  const handleCyclePersona = useCallback(async () => {
+    if (personaAgents.length === 0) return;
+    // Cycle: Default (null) -> Persona 1 -> Persona 2 -> ... -> Default (null)
+    const cycle: Array<string | null> = [null, ...personaAgents.map((p) => p.id)];
+    const currentId = effectivePersonaRef.current ?? null;
+    const currentIdx = cycle.indexOf(currentId);
+    const nextPersonaId = cycle[(currentIdx + 1) % cycle.length];
+    await handleSwitchPersona(nextPersonaId);
+  }, [personaAgents, handleSwitchPersona]);
+
+  // Allow Tab (Build/Plan) and Shift+Tab (Persona cycle) when canvas body has focus
+  useEffect(() => {
+    if (subView !== 'session' || drawerTab || sessionsDrawerOpen || showQuestionModal || editingPath) {
+      return;
     }
-    const nextModel = prof?.modelAlias || sess.modelAlias || daemonStatus.activeAlias || modelAliases[0] || '';
-    await onUpdateSessionMeta(sess.id, {
-      agentId,
-      mode: prof?.mode || sess.mode,
-      modelAlias: nextModel,
-    });
-    if (wasRunning) {
-      onToast(`Paused & switched to ${prof?.name || agentId} — click Continue to resume.`);
-    }
-  };
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab' || e.ctrlKey || e.metaKey || e.altKey) return;
+      const activeEl = document.activeElement;
+      if (activeEl && activeEl !== document.body && activeEl !== document.documentElement) {
+        return;
+      }
+      e.preventDefault();
+      if (e.shiftKey) {
+        void handleCyclePersona();
+      } else {
+        void handleToggleBuildPlan();
+      }
+      composerRef.current?.focus();
+    };
+    window.addEventListener('keydown', onWindowKeyDown);
+    return () => window.removeEventListener('keydown', onWindowKeyDown);
+  }, [
+    subView,
+    drawerTab,
+    sessionsDrawerOpen,
+    showQuestionModal,
+    editingPath,
+    handleToggleBuildPlan,
+    handleCyclePersona,
+  ]);
 
   const handleSwitchModel = async (nextModelAlias: string) => {
     const sess = await ensureActiveSession();
@@ -702,19 +857,14 @@ export function WorkspaceView({
         return;
       }
 
-      const sess = await ensureActiveSession();
       if (cmd === 'plan' || cmd === 'build') {
-        const prof = harnessConfig.agents.find((a) => a.id === cmd);
-        await onUpdateSessionMeta(sess.id, {
-          agentId: prof?.id || cmd,
-          mode: cmd,
-          ...(prof?.modelAlias ? { modelAlias: prof.modelAlias } : {}),
-        });
+        await handleSwitchMode(cmd);
         setInput('');
         if (!trailing) {
-          onToast(`Switched to ${cmd === 'plan' ? 'Plan' : 'Build'} agent`);
+          onToast(`Switched to ${cmd === 'plan' ? 'Plan' : 'Build'} mode`);
           return;
         }
+        const sess = await ensureActiveSession();
         setSending(true);
         const filesToSend = [...attachments];
         setAttachments([]);
@@ -725,6 +875,7 @@ export function WorkspaceView({
         }
         return;
       }
+      const sess = await ensureActiveSession();
       if (cmd === 'compact') {
         await onCompactSession(sess.id);
         onToast('Compacted context');
@@ -880,16 +1031,16 @@ export function WorkspaceView({
     }
 
     // 3. Default composer shortcuts
+    // Shift+Tab cycles specialist personas (Explore, Reviewer, and any added personas)
+    if (e.key === 'Tab' && e.shiftKey) {
+      e.preventDefault();
+      await handleCyclePersona();
+      return;
+    }
+    // Tab toggles between Build and Plan
     if (e.key === 'Tab' && !e.shiftKey) {
       e.preventDefault();
-      const sess = await ensureActiveSession();
-      const nextMode: AgentMode = sess.mode === 'plan' ? 'build' : 'plan';
-      const prof = harnessConfig.agents.find((a) => a.id === nextMode);
-      await onUpdateSessionMeta(sess.id, {
-        agentId: prof?.id || nextMode,
-        mode: nextMode,
-        ...(prof?.modelAlias ? { modelAlias: prof.modelAlias } : {}),
-      });
+      await handleToggleBuildPlan();
       return;
     }
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -925,7 +1076,7 @@ export function WorkspaceView({
               type="button"
               onClick={onExitWorkspace}
               title="Back to Home"
-              className="inline-flex items-center gap-1.5 rounded-sm px-2 py-1 text-xs text-ink-muted hover:text-ink hover:bg-surface transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-sm border border-transparent px-2 py-1 text-xs text-ink-muted hover:text-ink hover:bg-surface hover:border-accent transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               <LlameroIcon className="h-4 w-4 text-accent" />
@@ -940,7 +1091,7 @@ export function WorkspaceView({
               type="button"
               onClick={() => setSessionsDrawerOpen(true)}
               title="Switch or create sessions"
-              className="inline-flex items-center gap-1.5 rounded-sm px-2 py-1 text-xs font-medium text-ink hover:bg-surface transition-colors max-w-[200px] sm:max-w-xs"
+              className="inline-flex items-center gap-1.5 rounded-sm border border-transparent px-2 py-1 text-xs font-medium text-ink hover:bg-surface hover:border-accent transition-colors max-w-[200px] sm:max-w-xs cursor-pointer"
             >
               <MessageSquare className="h-3.5 w-3.5 text-accent shrink-0" />
               <span className="truncate">
@@ -966,7 +1117,7 @@ export function WorkspaceView({
                 type="button"
                 onClick={() => void handlePickFolder()}
                 title={harnessConfig.activeWorkspace}
-                className="hidden md:inline-flex items-center gap-1 text-xs font-mono text-ink-muted hover:text-ink transition-colors truncate max-w-[180px]"
+                className="hidden md:inline-flex items-center gap-1 rounded-sm border border-transparent px-1.5 py-0.5 text-xs font-mono text-ink-muted hover:text-ink hover:bg-surface hover:border-accent transition-colors truncate max-w-[180px] cursor-pointer"
               >
                 <FolderOpen className="h-3 w-3 shrink-0" />
                 <span className="truncate">{workspaceBasename(harnessConfig.activeWorkspace)}</span>
@@ -989,7 +1140,7 @@ export function WorkspaceView({
                 setSubView('session');
               }}
               title="New session"
-              className="p-1.5 rounded-md text-ink-muted hover:text-ink hover:bg-surface transition-colors"
+              className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:bg-surface hover:border-accent transition-colors cursor-pointer"
             >
               <Plus className="h-4 w-4" />
             </button>
@@ -998,10 +1149,10 @@ export function WorkspaceView({
               type="button"
               onClick={() => setSubView((v) => (v === 'mission' ? 'session' : 'mission'))}
               title="Mission Control (parallel agents)"
-              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs transition-colors ${
+              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-sm border text-xs transition-colors cursor-pointer ${
                 subView === 'mission'
-                  ? 'bg-surface text-ink font-medium'
-                  : 'text-ink-muted hover:text-ink hover:bg-surface'
+                  ? 'border-accent/60 bg-surface text-ink font-medium hover:border-accent'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:bg-surface hover:border-accent'
               }`}
             >
               <LayoutGrid className="h-3.5 w-3.5" />
@@ -1028,10 +1179,10 @@ export function WorkspaceView({
                 }
               }}
               title="Browser (defaults to your system default browser)"
-              className={`p-1.5 rounded-sm transition-colors cursor-pointer ${
+              className={`p-1.5 rounded-sm border transition-colors cursor-pointer ${
                 subView === 'session' && workbenchOpen && workbenchTab === 'browser'
-                  ? 'bg-surface text-accent'
-                  : 'text-ink-muted hover:text-ink hover:bg-surface'
+                  ? 'border-accent/60 bg-surface text-accent hover:border-accent'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:bg-surface hover:border-accent'
               }`}
             >
               <Globe className="h-3.5 w-3.5" />
@@ -1041,7 +1192,7 @@ export function WorkspaceView({
               type="button"
               onClick={() => setDrawerTab('mcp')}
               title="MCP, Policies, Agents & Themes"
-              className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-surface transition-colors cursor-pointer"
+              className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:bg-surface hover:border-accent transition-colors cursor-pointer"
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
             </button>
@@ -1051,7 +1202,7 @@ export function WorkspaceView({
                 type="button"
                 onClick={toggleWorkbench}
                 title={workbenchOpen ? 'Hide right panel' : 'Show right panel'}
-                className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-surface transition-colors cursor-pointer"
+                className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:bg-surface hover:border-accent transition-colors cursor-pointer"
               >
                 {workbenchOpen ? (
                   <PanelRightClose className="h-4 w-4" />
@@ -1084,12 +1235,13 @@ export function WorkspaceView({
                 });
               }
             }}
-            onSpawnMission={async ({ prompt, agentId, mode, modelAlias }) => {
+            onSpawnMission={async ({ prompt, agentId, mode, personaId, modelAlias }) => {
               const created = await onCreateSession({
                 title: prompt.slice(0, 56),
                 workspacePath: harnessConfig.activeWorkspace,
                 agentId,
                 mode,
+                personaId,
                 modelAlias,
               });
               setActiveSessionId(created.id);
@@ -1120,7 +1272,9 @@ export function WorkspaceView({
                       <KineticSlashes size="xs" />
                     </div>
                     <p className="text-xs text-ink-muted font-mono">
-                      Tab switch agent <span className="text-accent/60">/</span> @ attach file <span className="text-accent/60">/</span> / commands
+                      Tab build/plan <span className="text-accent/60">/</span> Shift+Tab persona{' '}
+                      <span className="text-accent/60">/</span> @ attach file{' '}
+                      <span className="text-accent/60">/</span> / commands
                     </p>
                   </div>
                 ) : (
@@ -1135,12 +1289,26 @@ export function WorkspaceView({
                         }
                       >
                         <div className="flex items-center justify-between gap-3 text-[11px] text-ink-muted font-mono">
-                          <span className="text-ink-secondary">
-                            {msg.role === 'user'
-                              ? 'you'
-                              : msg.role === 'system'
-                                ? 'system'
-                                : `${msg.agentId || activeSession.agentId} · ${msg.modelAlias || activeSession.modelAlias}`}
+                          <span className="text-ink-secondary flex items-center gap-1.5 min-w-0 truncate">
+                            {msg.role === 'user' ? (
+                              'you'
+                            ) : msg.role === 'system' ? (
+                              'system'
+                            ) : (
+                              <>
+                                <span>{msg.agentId || activeSession.mode}</span>
+                                {msg.personaId && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-accent-secondary">
+                                      {personaNameMap.get(msg.personaId) || msg.personaId}
+                                    </span>
+                                  </>
+                                )}
+                                <span aria-hidden="true">·</span>
+                                <span className="truncate">{msg.modelAlias || activeSession.modelAlias}</span>
+                              </>
+                            )}
                           </span>
                           <span className="flex items-center gap-2 tabular-nums shrink-0">
                             {msg.usage && msg.usage.totalTokens > 0 && (
@@ -1250,7 +1418,7 @@ export function WorkspaceView({
                           <button
                             type="button"
                             onClick={() => setWorkbenchOpen(true)}
-                            className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-xs text-ink hover:bg-elevated whitespace-nowrap"
+                            className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-xs text-ink hover:bg-elevated hover:border-accent transition-colors whitespace-nowrap cursor-pointer"
                           >
                             Review
                           </button>
@@ -1278,7 +1446,11 @@ export function WorkspaceView({
                           <span>
                             {activeLabel
                               ? `Running ${activeLabel}...`
-                              : `Generating with ${activeSession.agentId} · ${activeSession.modelAlias}...`}
+                              : `Generating with ${activeSession.mode}${
+                                  activeSession.personaId
+                                    ? ` / ${personaNameMap.get(activeSession.personaId) || activeSession.personaId}`
+                                    : ''
+                                } · ${activeSession.modelAlias}...`}
                           </span>
                         </div>
                       );
@@ -1299,7 +1471,7 @@ export function WorkspaceView({
               <div className="sticky bottom-0 z-20 px-5 sm:px-8 pb-5 pt-2 bg-canvas/95 backdrop-blur-xs">
                 <div className="max-w-3xl mx-auto relative space-y-2">
                 {atMatches.length > 0 && (
-                  <div className="absolute bottom-full left-0 mb-2 w-full max-w-md rounded-sm border border-border-strong bg-surface shadow-xl overflow-hidden z-20">
+                  <div className="absolute bottom-full left-0 mb-2 w-full max-w-md rounded-sm border border-border-strong hover:border-accent bg-surface shadow-xl overflow-hidden z-20 transition-colors">
                     <div className="max-h-48 overflow-y-auto py-1">
                       {atMatches.map((f, idx) => {
                         const selected = idx === atSelectedIdx;
@@ -1325,7 +1497,7 @@ export function WorkspaceView({
                 )}
 
                 {slashMatches.length > 0 && (
-                  <div className="absolute bottom-full left-0 mb-2 w-full max-w-lg rounded-sm border border-border-strong bg-surface shadow-xl overflow-hidden z-20">
+                  <div className="absolute bottom-full left-0 mb-2 w-full max-w-lg rounded-sm border border-border-strong hover:border-accent bg-surface shadow-xl overflow-hidden z-20 transition-colors">
                     <div className="max-h-64 overflow-y-auto py-1">
                       {slashMatches.map((c, idx) => {
                         const selected = idx === slashSelectedIdx;
@@ -1392,29 +1564,77 @@ export function WorkspaceView({
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
                     onKeyDown={(e) => void handleComposerKeyDown(e)}
-                    placeholder="Ask anything... (@file, /command, Tab to switch agent)"
+                    placeholder="Ask anything... (Tab: Build/Plan · Shift+Tab: Persona · @file · /command)"
                     className="w-full bg-transparent px-4 pt-3 pb-2 text-sm text-ink placeholder:text-ink-muted focus:outline-none resize-none"
                   />
 
                   <div className="px-3 pb-2.5 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      <select
-                        value={activeSession?.agentId || harnessConfig.workspacePrefs?.lastAgentId || 'build'}
-                        onChange={(e) => void handleSwitchAgent(e.target.value)}
-                        title="Select agent (Tab toggles Plan / Build)"
-                        className="rounded-sm border border-border-subtle bg-elevated/80 px-2 py-1 text-[11px] font-medium text-ink focus:outline-none focus:border-accent hover:bg-elevated cursor-pointer"
+                      {/* Build / Plan Mode Tab (Tab) — Primary Theme Accent (Independent of Persona) */}
+                      <div
+                        title="Switch Build / Plan mode (Tab) — independent of persona"
+                        className="relative inline-flex items-center gap-1 rounded-sm border border-accent bg-accent-soft px-2 py-1 text-[11px] font-semibold text-ink whitespace-nowrap shrink-0 focus-within:ring-1 focus-within:ring-accent transition-colors"
                       >
-                        {harnessConfig.agents.map((a) => (
-                          <option key={a.id} value={a.id}>
-                            {a.name}
+                        <span>{effectiveMode === 'plan' ? 'Plan' : 'Build'}</span>
+                        <ChevronDown className="h-3 w-3 opacity-70 shrink-0" />
+                        <select
+                          value={effectiveMode}
+                          onChange={(e) => {
+                            const next = e.target.value;
+                            if (next === 'build' || next === 'plan') {
+                              void handleSwitchMode(next);
+                            }
+                          }}
+                          aria-label="Build or Plan mode"
+                          className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
+                        >
+                          {coreAgents.map((a) => (
+                            <option key={a.id} value={a.id} className="bg-surface text-ink">
+                              {a.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {/* Persona Refinement Tab (Shift+Tab) — Secondary Theme Accent (Refines System Prompt) */}
+                      <div
+                        title={
+                          activePersonaProfile
+                            ? `${activePersonaProfile.name} — ${activePersonaProfile.description} (Shift+Tab to cycle)`
+                            : 'Select a persona to refine the Build/Plan system prompt (Shift+Tab to cycle)'
+                        }
+                        className={`relative inline-flex items-center gap-1 rounded-sm border px-2 py-1 text-[11px] whitespace-nowrap shrink-0 focus-within:ring-1 focus-within:ring-accent-secondary transition-colors ${
+                          effectivePersonaId
+                            ? 'border-accent-secondary bg-accent-secondary-soft text-ink font-semibold'
+                            : 'border-accent-secondary/50 bg-accent-secondary-soft/45 text-ink-secondary font-medium hover:border-accent-secondary hover:text-ink'
+                        }`}
+                      >
+                        <span>{activePersonaProfile ? activePersonaProfile.name : 'Default'}</span>
+                        <ChevronDown className="h-3 w-3 opacity-70 shrink-0" />
+                        <select
+                          value={effectivePersonaId || ''}
+                          onChange={(e) => {
+                            const next = e.target.value;
+                            void handleSwitchPersona(next || null);
+                          }}
+                          aria-label="Persona system prompt refinement"
+                          className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
+                        >
+                          <option value="" className="bg-surface text-ink">
+                            Default
                           </option>
-                        ))}
-                      </select>
+                          {personaAgents.map((a) => (
+                            <option key={a.id} value={a.id} className="bg-surface text-ink">
+                              {a.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
 
                       <select
                         value={activeModelAlias}
                         onChange={(e) => void handleSwitchModel(e.target.value)}
-                        className="rounded-sm bg-transparent px-2 py-1 font-mono text-[11px] text-ink-muted hover:text-ink focus:outline-none max-w-[200px] truncate cursor-pointer"
+                        className="rounded-sm border border-transparent hover:border-accent bg-transparent px-2 py-1 font-mono text-[11px] text-ink-muted hover:text-ink focus:border-accent focus:outline-none max-w-[200px] truncate transition-colors cursor-pointer"
                       >
                         {modelAliases.length === 0 && remoteModels.length === 0 ? (
                           <option value="">No models configured</option>
@@ -1512,7 +1732,7 @@ export function WorkspaceView({
                             type="button"
                             onClick={() => setUsagePopoverOpen((v) => !v)}
                             title="Input, output, and total context tokens"
-                            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-sm font-mono text-[11px] text-ink-muted hover:text-ink hover:bg-elevated/60 tabular-nums transition-colors whitespace-nowrap"
+                            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-sm border border-transparent hover:border-accent font-mono text-[11px] text-ink-muted hover:text-ink hover:bg-elevated/60 tabular-nums transition-colors whitespace-nowrap cursor-pointer"
                           >
                             <span>{formatTokenCount(sessionUsage.totalInputTokens)} in</span>
                             <span aria-hidden="true" className="text-accent/55">/</span>
@@ -1532,7 +1752,7 @@ export function WorkspaceView({
                           </button>
 
                           {usagePopoverOpen && (
-                            <div className="absolute bottom-full right-0 mb-2 w-72 rounded-sm border border-border-strong bg-surface shadow-xl p-3.5 space-y-3 z-30 text-xs">
+                            <div className="absolute bottom-full right-0 mb-2 w-72 rounded-sm border border-border-strong hover:border-accent bg-surface shadow-xl p-3.5 space-y-3 z-30 text-xs transition-colors">
                               <div className="flex items-center justify-between">
                                 <span className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
                                   <span>Token Usage</span>
@@ -1598,7 +1818,7 @@ export function WorkspaceView({
                                     setUsagePopoverOpen(false);
                                     void executeSlashOrPrompt('/compact');
                                   }}
-                                  className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-elevated"
+                                  className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-elevated hover:border-accent transition-colors cursor-pointer"
                                 >
                                   <Minimize2 className="h-3 w-3" />
                                   Compact
@@ -1631,7 +1851,9 @@ export function WorkspaceView({
                                 type="button"
                                 disabled={sending}
                                 onClick={() => void handleContinueSession()}
-                                title={`Continue session with ${activeSession.agentId} · ${activeModelAlias}`}
+                                title={`Continue session with ${effectiveMode}${
+                                  activePersonaProfile ? ` / ${activePersonaProfile.name}` : ''
+                                } · ${activeModelAlias}`}
                                 className="inline-flex items-center gap-1 h-7 px-2.5 rounded-sm border border-accent/60 bg-accent-soft/50 text-accent hover:bg-accent hover:text-accent-ink text-[11px] font-medium transition-colors disabled:opacity-40 whitespace-nowrap"
                               >
                                 <RotateCcw className="h-3 w-3" />
@@ -1714,21 +1936,21 @@ export function WorkspaceView({
                     setSessionsDrawerOpen(false);
                   }}
                   title="New session"
-                  className="p-1.5 rounded-md text-ink-muted hover:text-ink hover:bg-elevated"
+                  className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:bg-elevated hover:border-accent transition-colors cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
                   onClick={() => setSessionsDrawerOpen(false)}
-                  className="p-1.5 rounded-md text-ink-muted hover:text-ink hover:bg-elevated"
+                  className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:bg-elevated hover:border-accent transition-colors cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
+            <div className="flex-1 overflow-y-auto p-2 space-y-1">
               {sessions.length === 0 ? (
                 <div className="px-3 py-8 text-center text-xs text-ink-muted">
                   No sessions yet.
@@ -1744,10 +1966,10 @@ export function WorkspaceView({
                         setSubView('session');
                         setSessionsDrawerOpen(false);
                       }}
-                      className={`group rounded-sm px-3 py-2 cursor-pointer transition-colors ${
+                      className={`group rounded-sm border px-3 py-2 cursor-pointer transition-colors ${
                         active
-                          ? 'bg-elevated text-ink'
-                          : 'text-ink-secondary hover:bg-elevated/50 hover:text-ink'
+                          ? 'border-accent/60 bg-elevated text-ink hover:border-accent'
+                          : 'border-transparent text-ink-secondary hover:bg-elevated/50 hover:text-ink hover:border-accent'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -1764,7 +1986,8 @@ export function WorkspaceView({
                         </button>
                       </div>
                       <div className="mt-0.5 font-mono text-[10px] text-ink-muted truncate">
-                        {s.agentId} · {s.modelAlias}
+                        {s.mode}
+                        {s.personaId ? ` · ${personaNameMap.get(s.personaId) || s.personaId}` : ''} · {s.modelAlias}
                       </div>
                     </div>
                   );

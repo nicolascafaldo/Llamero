@@ -168,7 +168,7 @@ export function HomeView({
       index: '04',
       title: 'Tooling',
       description:
-        'Inspect active and inactive agent tools, MCP servers, plugins, and error diagnostics.',
+        'Manage agent tools, MCP servers, skills, plugins, and system-prompt personas.',
       icon: Wrench,
       meta: (
         <span className="flex items-center gap-2 font-mono text-[11px] tabular-nums">

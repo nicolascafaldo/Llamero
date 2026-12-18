@@ -197,8 +197,9 @@ export function PublicSite({
               </span>
             </div>
             <p className="text-xs text-ink-muted leading-relaxed max-w-sm">
-              Bare-metal llama.cpp model daemon, OpenAI and Ollama API proxy, and local coding
-              agent harness. Released under the Apache License 2.0.
+              Sovereign local AI workstation: bare-metal llama.cpp runtime, pre-load GGUF security
+              scanner, governed Plan/Build agent studio with 17 specialist personas, and
+              WireGuard/Tor private tunnels. Released under the Apache License 2.0.
             </p>
           </div>
 
@@ -235,19 +236,19 @@ export function PublicSite({
                 <li>
                   <button
                     type="button"
-                    onClick={() => handleNavClick('docs', 'models-yaml')}
+                    onClick={() => handleNavClick('docs', 'huggingface')}
                     className="hover:text-ink transition-colors cursor-pointer"
                   >
-                    models.yaml
+                    GGUF Security
                   </button>
                 </li>
                 <li>
                   <button
                     type="button"
-                    onClick={() => handleNavClick('docs', 'api-proxy')}
+                    onClick={() => handleNavClick('docs', 'workspace-modes')}
                     className="hover:text-ink transition-colors cursor-pointer"
                   >
-                    OpenAI Proxy
+                    Workspace &amp; Personas
                   </button>
                 </li>
                 <li>
@@ -257,6 +258,15 @@ export function PublicSite({
                     className="hover:text-ink transition-colors cursor-pointer"
                   >
                     MCP &amp; Extensions
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => handleNavClick('docs', 'private-networking')}
+                    className="hover:text-ink transition-colors cursor-pointer"
+                  >
+                    Private Tunnels
                   </button>
                 </li>
               </ul>

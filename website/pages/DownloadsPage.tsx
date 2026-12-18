@@ -160,9 +160,11 @@ chmod +x setup-fedora45.sh
               <div>
                 <h2 className="kinetic-heading text-2xl sm:text-3xl text-ink">llamero.zip</h2>
                 <p className="mt-2 text-sm sm:text-[15px] text-ink-secondary leading-relaxed">
-                  Complete standalone archive containing the Llamero daemon, web studio, Electron
-                  desktop launcher, starter models.yaml and llamero.jsonc, setup-fedora45.sh, and the
-                  bundled extensions suite (13 MCP servers + 49 SKILL.md plugins).
+                  Complete standalone archive containing the Llamero daemon, web studio with live
+                  browser preview, Electron desktop launcher, 17 built-in specialist personas,
+                  pre-load GGUF security scanner, WireGuard/Tor tunnel manager, starter models.yaml
+                  and llamero.jsonc, setup-fedora45.sh, and the bundled extensions suite (13 MCP
+                  servers + 49 SKILL.md plugins).
                 </p>
               </div>
 

@@ -1347,14 +1347,25 @@ async function startServer() {
 
   app.post('/api/sessions', (req, res) => {
     try {
-      const body = req.body as {
+      const body = (req.body || {}) as {
         title?: string;
         workspacePath?: string;
         agentId?: string;
         mode?: AgentMode;
+        personaId?: string | null;
         modelAlias?: string;
       };
-      const session = orchestrator.createSession(body);
+      const session = orchestrator.createSession({
+        title: typeof body.title === 'string' ? body.title : undefined,
+        workspacePath: typeof body.workspacePath === 'string' ? body.workspacePath : undefined,
+        agentId: typeof body.agentId === 'string' ? body.agentId : undefined,
+        mode: body.mode === 'build' || body.mode === 'plan' ? body.mode : undefined,
+        personaId:
+          typeof body.personaId === 'string' || body.personaId === null
+            ? body.personaId
+            : undefined,
+        modelAlias: typeof body.modelAlias === 'string' ? body.modelAlias : undefined,
+      });
       res.json({ session });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Could not create session.' });
@@ -1363,7 +1374,16 @@ async function startServer() {
 
   app.patch('/api/sessions/:id', (req, res) => {
     try {
-      const session = orchestrator.updateSessionMeta(req.params.id, req.body || {});
+      const body = (req.body || {}) as Record<string, unknown>;
+      const session = orchestrator.updateSessionMeta(req.params.id, {
+        ...(typeof body.title === 'string' ? { title: body.title } : {}),
+        ...(typeof body.agentId === 'string' ? { agentId: body.agentId } : {}),
+        ...(body.mode === 'build' || body.mode === 'plan' ? { mode: body.mode } : {}),
+        ...(typeof body.personaId === 'string' || body.personaId === null
+          ? { personaId: body.personaId }
+          : {}),
+        ...(typeof body.modelAlias === 'string' ? { modelAlias: body.modelAlias } : {}),
+      });
       res.json({ session });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update session.' });

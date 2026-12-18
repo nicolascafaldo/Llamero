@@ -12,6 +12,11 @@ import {
   AlertTriangle,
   Zap,
   Check,
+  Database,
+  Box,
+  Layers,
+  HardDrive,
+  Package,
 } from 'lucide-react';
 import type {
   DaemonConfig,
@@ -239,22 +244,26 @@ export function HuggingFaceView({
 
       {/* Active & Recent Pulls (Hidden when empty) */}
       {pulls.length > 0 && (
-        <section className="kinetic-card rounded-sm border border-border-subtle bg-surface overflow-hidden">
-          <div className="flex items-center justify-between border-b border-border-subtle px-4 py-2.5">
-            <span className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
+        <section className="space-y-2.5">
+          <div className="h-8 pb-2 border-b border-border-subtle flex items-center justify-between gap-3">
+            <span className="kinetic-heading text-xs text-ink flex items-center gap-2">
+              <Download className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
               <span>Downloads &amp; Pulls</span>
               <KineticSlashes size="xs" />
+              <span className="font-mono text-[11px] font-normal text-ink-muted tabular-nums">
+                {pulls.length}
+              </span>
             </span>
             <button
               type="button"
               onClick={onOpenRegistry}
-              className="inline-flex items-center gap-1 text-xs text-ink-muted hover:text-ink cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap cursor-pointer"
             >
               Model Config
               <ArrowRight className="h-3 w-3" />
             </button>
           </div>
-          <div className="divide-y divide-border-subtle">
+          <div className="space-y-2">
             {pulls.slice(0, 6).map((job) => {
               const pct =
                 job.totalBytes > 0
@@ -265,10 +274,11 @@ export function HuggingFaceView({
               return (
                 <div
                   key={job.id}
-                  className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  className="kinetic-card rounded-sm border border-border-subtle bg-surface overflow-hidden transition-colors px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <Package className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
                       <span className="font-mono font-semibold text-ink">{job.alias}</span>
                       <span aria-hidden="true" className="text-border-strong">·</span>
                       <span
@@ -323,12 +333,12 @@ export function HuggingFaceView({
                       )}
                     </div>
 
-                    <div className="mt-0.5 font-mono text-[11px] text-ink-muted truncate">
+                    <div className="mt-1 pl-5.5 font-mono text-[11px] text-ink-muted truncate">
                       {job.repoId} / {job.filename}
                     </div>
 
                     {job.status === 'downloading' && (
-                      <div className="mt-2 flex items-center gap-3">
+                      <div className="mt-2 pl-5.5 flex items-center gap-3">
                         <div className="h-1.5 flex-1 max-w-md bg-elevated overflow-hidden">
                           <div className="h-full kinetic-meter-fill transition-all" style={{ width: `${pct}%` }} />
                         </div>
@@ -382,12 +392,13 @@ export function HuggingFaceView({
         </section>
       )}
 
-      {/* Clean 2-Pane Split: Repositories + Quantizations (Pixel-Aligned Headers & Rows) */}
-      <section className="kinetic-card rounded-sm border border-border-subtle bg-surface overflow-hidden grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-border-subtle">
+      {/* Spaced 2-Pane Card Stacks: Repositories + Quantizations */}
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Left: Repositories */}
-        <div className="lg:col-span-5 flex flex-col min-w-0">
-          <div className="h-10 px-4 border-b border-border-subtle flex items-center justify-between gap-3 text-xs shrink-0">
-            <span className="kinetic-heading text-xs leading-none text-ink flex items-center gap-1.5">
+        <div className="lg:col-span-5 flex flex-col min-w-0 space-y-2.5">
+          <div className="h-8 pb-2 border-b border-border-subtle flex items-center justify-between gap-3 text-xs shrink-0">
+            <span className="kinetic-heading text-xs leading-none text-ink flex items-center gap-2">
+              <Database className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
               <span>Repositories</span>
               <KineticSlashes size="xs" />
             </span>
@@ -397,13 +408,15 @@ export function HuggingFaceView({
           </div>
 
           {searchError ? (
-            <div className="p-5 text-xs text-status-err">{searchError}</div>
+            <div className="kinetic-card rounded-sm border border-status-err/45 bg-surface px-4 py-5 text-xs text-status-err">
+              {searchError}
+            </div>
           ) : searching && results.length === 0 ? (
-            <div className="max-h-[576px] overflow-y-auto">
+            <div className="max-h-[600px] overflow-y-auto pr-1 space-y-2">
               {[1, 2, 3, 4, 5].map((i) => (
                 <div
                   key={i}
-                  className="h-16 px-4 border-b border-border-subtle flex flex-col justify-center gap-1.5 animate-pulse"
+                  className="rounded-sm border border-border-subtle bg-surface px-4 py-3 flex flex-col justify-center gap-1.5 animate-pulse"
                 >
                   <div className="h-3.5 w-3/4 rounded bg-elevated" />
                   <div className="h-3 w-1/2 rounded bg-elevated" />
@@ -411,11 +424,11 @@ export function HuggingFaceView({
               ))}
             </div>
           ) : results.length === 0 ? (
-            <div className="p-8 text-center text-xs text-ink-muted">
+            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface px-4 py-8 text-center text-xs text-ink-muted">
               No matching GGUF repositories found.
             </div>
           ) : (
-            <div className="max-h-[576px] overflow-y-auto">
+            <div className="max-h-[600px] overflow-y-auto pr-1 space-y-2">
               {results.map((repo) => {
                 const active = selectedRepo === repo.id;
                 return (
@@ -423,17 +436,22 @@ export function HuggingFaceView({
                     key={repo.id}
                     type="button"
                     onClick={() => void inspectRepo(repo.id)}
-                    className={`w-full h-16 px-4 border-b border-border-subtle flex flex-col justify-center gap-1 text-left transition-colors cursor-pointer ${
-                      active ? 'bg-accent-soft/60' : 'hover:bg-elevated/50'
+                    className={`kinetic-card w-full rounded-sm border px-4 py-3 flex flex-col justify-center gap-1 text-left overflow-hidden transition-colors cursor-pointer ${
+                      active
+                        ? 'border-accent bg-accent-soft/35'
+                        : 'border-border-subtle bg-surface hover:border-accent'
                     }`}
                   >
                     <div className="w-full flex items-center justify-between gap-2 min-w-0">
-                      <span
-                        className={`font-mono text-xs leading-4 font-medium truncate ${
-                          active ? 'text-accent' : 'text-ink'
-                        }`}
-                      >
-                        {repo.id}
+                      <span className="inline-flex items-center gap-2 min-w-0">
+                        <Box className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+                        <span
+                          className={`font-mono text-xs leading-4 font-medium truncate ${
+                            active ? 'text-accent' : 'text-ink'
+                          }`}
+                        >
+                          {repo.id}
+                        </span>
                       </span>
                       {repo.gated && (
                         <span className="text-[11px] leading-4 text-status-warn shrink-0">
@@ -441,7 +459,7 @@ export function HuggingFaceView({
                         </span>
                       )}
                     </div>
-                    <div className="w-full flex items-center gap-2 text-[11px] leading-4 text-ink-muted font-mono tabular-nums truncate">
+                    <div className="w-full flex items-center gap-2 pl-5.5 text-[11px] leading-4 text-ink-muted font-mono tabular-nums truncate">
                       <span>{formatCount(repo.downloads)} pulls</span>
                       <span aria-hidden="true">·</span>
                       <span>{formatCount(repo.likes)} likes</span>
@@ -454,16 +472,24 @@ export function HuggingFaceView({
         </div>
 
         {/* Right: Quantizations */}
-        <div className="lg:col-span-7 flex flex-col min-w-0">
-          <div className="h-10 px-4 border-b border-border-subtle flex items-center justify-between gap-3 text-xs shrink-0">
-            <span className="font-mono text-xs leading-none font-medium text-ink truncate">
-              {selectedRepo || 'Select a repository'}
+        <div className="lg:col-span-7 flex flex-col min-w-0 space-y-2.5">
+          <div className="h-8 pb-2 border-b border-border-subtle flex items-center justify-between gap-3 text-xs shrink-0">
+            <span className="inline-flex items-center gap-2 min-w-0">
+              <Layers className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+              <span className="font-mono text-xs leading-none font-semibold text-ink truncate">
+                {selectedRepo || 'Select a repository'}
+              </span>
+              {selectedRepo && !loadingFiles && !filesError && (
+                <span className="font-mono text-[11px] leading-none text-ink-muted tabular-nums shrink-0">
+                  {files.length}
+                </span>
+              )}
             </span>
             {selectedRepo && (
               <button
                 type="button"
                 onClick={() => void inspectRepo(selectedRepo)}
-                className="inline-flex items-center gap-1 text-[11px] leading-none text-ink-muted hover:text-ink shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2 py-0.5 text-[11px] font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors shrink-0 cursor-pointer"
               >
                 <RefreshCw className={`h-3 w-3 ${loadingFiles ? 'animate-spin' : ''}`} />
                 Refresh
@@ -472,15 +498,15 @@ export function HuggingFaceView({
           </div>
 
           {!selectedRepo ? (
-            <div className="p-10 text-center text-xs text-ink-muted">
+            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface px-5 py-10 text-center text-xs text-ink-muted">
               Select a repository to inspect GGUF quantizations and estimated VRAM.
             </div>
           ) : loadingFiles ? (
-            <div className="max-h-[576px] overflow-y-auto">
+            <div className="max-h-[600px] overflow-y-auto pr-1 space-y-2">
               {[1, 2, 3, 4, 5].map((i) => (
                 <div
                   key={i}
-                  className="h-16 px-4 border-b border-border-subtle flex items-center justify-between gap-4 animate-pulse"
+                  className="rounded-sm border border-border-subtle bg-surface px-4 py-3 flex items-center justify-between gap-4 animate-pulse"
                 >
                   <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="h-3.5 w-1/2 rounded bg-elevated" />
@@ -491,20 +517,23 @@ export function HuggingFaceView({
               ))}
             </div>
           ) : filesError ? (
-            <div className="p-5 text-xs text-status-err">{filesError}</div>
+            <div className="kinetic-card rounded-sm border border-status-err/45 bg-surface px-4 py-5 text-xs text-status-err">
+              {filesError}
+            </div>
           ) : files.length === 0 ? (
-            <div className="p-10 text-center text-xs text-ink-muted">
+            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface px-5 py-10 text-center text-xs text-ink-muted">
               No <code className="font-mono">.gguf</code> files found in this repository.
             </div>
           ) : (
-            <div className="max-h-[576px] overflow-y-auto">
+            <div className="max-h-[600px] overflow-y-auto pr-1 space-y-2">
               {files.map((file) => (
                 <div
                   key={file.path}
-                  className="h-16 px-4 border-b border-border-subtle flex items-center justify-between gap-4 hover:bg-elevated/40 transition-colors"
+                  className="kinetic-card rounded-sm border border-border-subtle bg-surface overflow-hidden px-4 py-3 flex items-center justify-between gap-4 hover:border-accent transition-colors"
                 >
                   <div className="min-w-0 flex-1 flex flex-col justify-center gap-1">
                     <div className="flex items-center gap-2 text-xs leading-4 whitespace-nowrap overflow-hidden">
+                      <HardDrive className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
                       <span className="font-mono font-semibold text-ink shrink-0">
                         {file.quant}
                         {file.isSplit && file.splitPart && file.splitTotal ? (
@@ -527,7 +556,7 @@ export function HuggingFaceView({
                       )}
                     </div>
                     <div
-                      className="font-mono text-[11px] leading-4 text-ink-muted truncate"
+                      className="pl-5.5 font-mono text-[11px] leading-4 text-ink-muted truncate"
                       title={file.path}
                     >
                       {file.filename}
@@ -592,7 +621,7 @@ export function HuggingFaceView({
                 disabled={submitting}
                 onClick={() => setPullModalFile(null)}
                 aria-label="Close pull dialog"
-                className="p-1 rounded-sm text-ink-muted hover:text-ink hover:bg-elevated transition-colors cursor-pointer"
+                className="p-1 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:border-accent hover:bg-elevated transition-colors cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -629,7 +658,7 @@ export function HuggingFaceView({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
-                        <Download className="h-3.5 w-3.5 text-accent" />
+                        <Download className="h-3.5 w-3.5 text-accent-secondary" />
                         Download GGUF
                       </span>
                       {pullChoice === 'download' && (
@@ -653,7 +682,7 @@ export function HuggingFaceView({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
-                        <Zap className="h-3.5 w-3.5 text-accent" />
+                        <Zap className="h-3.5 w-3.5 text-accent-secondary" />
                         -hf Instant
                       </span>
                       {pullChoice === 'hf-flag' && (

@@ -6,7 +6,7 @@ export type ThemeId =
   | 'free-intelligence'
   | 'grand-prix'
   | 'gruvbox-dark'
-  | 'llamero-light'
+  | 'local-light'
   | 'nord-frost'
   | 'solarized-paper'
   | 'tokyo-night';
@@ -62,10 +62,10 @@ export const THEMES: ThemeOption[] = [
     swatches: ['#1D2021', '#FABD2F', '#FE8019', '#B8BB26'],
   },
   {
-    id: 'llamero-light',
-    name: 'llamero-light',
+    id: 'local-light',
+    name: 'local-light',
     mode: 'light',
-    swatches: ['#FAFAFB', '#1D4ED8', '#0F172A', '#15803D'],
+    swatches: ['#FAFAFB', '#1D4ED8', '#0F172A', '#E86A5B'],
   },
   {
     id: 'nord-frost',
@@ -94,7 +94,8 @@ const LEGACY_THEME_MAP: Record<string, ThemeId> = {
   'carbon-amber': 'cluster-amber',
   'antigravity-obsidian': 'bedrock',
   'obsidian-dark': 'bedrock',
-  'llamad-light': 'llamero-light',
+  'llamad-light': 'local-light',
+  'llamero-light': 'local-light',
   'synthwave-84': 'acidwave-69',
   'catppuccin-mocha': 'free-intelligence',
   'catawampus': 'free-intelligence',

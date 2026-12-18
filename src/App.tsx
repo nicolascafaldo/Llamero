@@ -645,6 +645,7 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
     workspacePath?: string;
     agentId?: string;
     mode?: AgentMode;
+    personaId?: string | null;
     modelAlias?: string;
   }): Promise<AgentSession> => {
     const res = await fetch('/api/sessions', {
@@ -663,7 +664,13 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
 
   const handleUpdateSessionMeta = async (
     sessionId: string,
-    patch: { title?: string; agentId?: string; mode?: AgentMode; modelAlias?: string }
+    patch: {
+      title?: string;
+      agentId?: string;
+      mode?: AgentMode;
+      personaId?: string | null;
+      modelAlias?: string;
+    }
   ) => {
     const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
       method: 'PATCH',
@@ -986,7 +993,7 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
           <button
             type="button"
             onClick={() => setSection('home')}
-            className="inline-flex items-center gap-1.5 rounded-sm px-2 py-1 text-xs text-ink-muted hover:text-ink hover:bg-surface transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-sm border border-transparent px-2 py-1 text-xs text-ink-muted hover:text-ink hover:bg-surface hover:border-accent transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             <LlameroIcon className="h-4 w-4 text-accent" />
@@ -1056,6 +1063,7 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
             <ToolingView
               harnessConfig={harnessConfig}
               mcpRuntimes={mcpRuntimes}
+              modelAliases={Object.keys(config.models)}
               oauthState={oauthState}
               onRefreshOAuth={refreshOAuthState}
               onUpdateHarnessConfig={handleUpdateHarnessConfig}

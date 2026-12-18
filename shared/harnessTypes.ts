@@ -213,6 +213,7 @@ export interface CustomSlashCommand {
 export interface WorkspacePrefs {
   lastAgentId?: string;
   lastMode?: AgentMode;
+  lastPersonaId?: string | null;
   lastModelAlias?: string;
   lastSessionId?: string;
   workbenchOpen?: boolean;
@@ -330,8 +331,10 @@ export interface AgentMessage {
   role: 'user' | 'assistant' | 'system';
   content: string;
   reasoning?: string;
-  /** Agent profile active when this message was produced */
+  /** Core mode/agent active when this message was produced */
   agentId?: string;
+  /** Optional persona refinement active when this message was produced */
+  personaId?: string | null;
   /** Model alias active when this message was produced */
   modelAlias?: string;
   attachments?: string[];
@@ -356,6 +359,8 @@ export interface AgentSession {
   workspacePath: string;
   agentId: string;
   mode: AgentMode;
+  /** Optional orthogonal persona that refines the Build/Plan system prompt */
+  personaId?: string | null;
   modelAlias: string;
   status: SessionStatus;
   messages: AgentMessage[];

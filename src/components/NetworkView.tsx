@@ -112,13 +112,13 @@ function formatHandshake(ts: number | null): string {
 function DeviceIcon({ type }: { type: WireGuardDeviceType }) {
   switch (type) {
     case 'phone':
-      return <Smartphone className="h-3.5 w-3.5 text-ink-muted shrink-0" />;
+      return <Smartphone className="h-3.5 w-3.5 text-accent-secondary shrink-0" />;
     case 'tablet':
-      return <Tablet className="h-3.5 w-3.5 text-ink-muted shrink-0" />;
+      return <Tablet className="h-3.5 w-3.5 text-accent-secondary shrink-0" />;
     case 'server':
-      return <Server className="h-3.5 w-3.5 text-ink-muted shrink-0" />;
+      return <Server className="h-3.5 w-3.5 text-accent-secondary shrink-0" />;
     default:
-      return <Laptop className="h-3.5 w-3.5 text-ink-muted shrink-0" />;
+      return <Laptop className="h-3.5 w-3.5 text-accent-secondary shrink-0" />;
   }
 }
 
@@ -783,7 +783,7 @@ export function NetworkView({
               className={`px-3.5 py-2 text-xs transition-colors border-b-2 -mb-px whitespace-nowrap shrink-0 cursor-pointer ${
                 active
                   ? 'border-accent text-ink font-semibold'
-                  : 'border-transparent text-ink-muted hover:text-ink'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
               }`}
             >
               {tab.label}
@@ -802,7 +802,7 @@ export function NetworkView({
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="space-y-1 max-w-2xl">
                 <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
-                  <Shield className="h-4 w-4 text-accent" />
+                  <Shield className="h-4 w-4 text-accent-secondary" />
                   <span>WireGuard Remote Access Server</span>
                   <KineticSlashes size="xs" />
                 </h2>
@@ -857,7 +857,7 @@ export function NetworkView({
             {/* Server X25519 Public Key Bar */}
             <div className="pt-3 border-t border-border-subtle flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-2.5 min-w-0">
-                <KeyRound className="h-3.5 w-3.5 text-accent shrink-0" />
+                <KeyRound className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
                 <span className="text-ink-muted shrink-0">Server Public Key:</span>
                 <code className="font-mono text-[11px] text-ink truncate" title={wg.publicKey}>
                   {wg.publicKey}
@@ -867,7 +867,7 @@ export function NetworkView({
                 <button
                   type="button"
                   onClick={() => void copyText('wg-pub', wg.publicKey, 'server public key')}
-                  className="inline-flex items-center gap-1 text-[11px] text-ink-secondary hover:text-ink px-2 py-1 rounded-sm hover:bg-elevated cursor-pointer"
+                  className="inline-flex items-center gap-1 text-[11px] text-ink-secondary hover:text-ink px-2 py-1 rounded-sm border border-transparent hover:border-accent hover:bg-elevated transition-colors cursor-pointer"
                 >
                   {copiedKey === 'wg-pub' ? (
                     <Check className="h-3.5 w-3.5 text-status-ok" />
@@ -880,7 +880,7 @@ export function NetworkView({
                   type="button"
                   disabled={busyAction === 'wg-keys'}
                   onClick={() => void handleRegenWgKeys()}
-                  className="inline-flex items-center gap-1 text-[11px] text-ink-secondary hover:text-ink px-2 py-1 rounded-sm hover:bg-elevated cursor-pointer"
+                  className="inline-flex items-center gap-1 text-[11px] text-ink-secondary hover:text-ink px-2 py-1 rounded-sm border border-transparent hover:border-accent hover:bg-elevated transition-colors cursor-pointer"
                 >
                   <RotateCw className="h-3.5 w-3.5" />
                   Rotate Keys
@@ -1076,7 +1076,7 @@ export function NetworkView({
                         className={`rounded-sm border py-1.5 text-[11px] capitalize transition-colors cursor-pointer ${
                           peerDevice === dt
                             ? 'border-accent bg-accent-soft/45 text-ink font-semibold'
-                            : 'border-border-subtle bg-canvas text-ink-muted hover:text-ink'
+                            : 'border-border-subtle bg-canvas text-ink-muted hover:text-ink hover:border-accent'
                         }`}
                       >
                         {dt}
@@ -1137,18 +1137,18 @@ export function NetworkView({
             </div>
 
             {wg.peers.length === 0 ? (
-              <div className="rounded-sm border border-border-subtle bg-surface p-8 text-center space-y-2">
+              <div className="kinetic-card rounded-sm border border-border-subtle bg-surface p-8 text-center space-y-2">
                 <div className="text-xs font-medium text-ink">No remote peers provisioned yet</div>
                 <p className="text-xs text-ink-muted max-w-md mx-auto">
                   Add your laptop or phone above to generate an X25519 keypair, tunnel IP, and QR code for remote access to Llamero.
                 </p>
               </div>
             ) : (
-              <div className="kinetic-card rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
+              <div className="space-y-2">
                 {wg.peers.map((peer) => (
                   <div
                     key={peer.id}
-                    className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                    className="kinetic-card rounded-sm border border-border-subtle bg-surface px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs overflow-hidden"
                   >
                     <div className="min-w-0 space-y-1">
                       <div className="flex items-center gap-2">
@@ -1186,7 +1186,7 @@ export function NetworkView({
                         onClick={() => void handleOpenPeerBundle(peer.id)}
                         className="inline-flex items-center gap-1.5 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-xs font-medium text-ink-secondary hover:text-ink hover:border-accent transition-colors whitespace-nowrap cursor-pointer"
                       >
-                        <QrCode className="h-3.5 w-3.5 text-accent" />
+                        <QrCode className="h-3.5 w-3.5 text-accent-secondary" />
                         QR &amp; .conf
                       </button>
                       <PillSwitch
@@ -1198,7 +1198,7 @@ export function NetworkView({
                       <button
                         type="button"
                         onClick={() => void handleDeletePeer(peer.id)}
-                        className="p-1.5 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated transition-colors cursor-pointer"
+                        className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-status-err hover:border-status-err hover:bg-elevated transition-colors cursor-pointer"
                         title="Revoke peer"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -1222,7 +1222,7 @@ export function NetworkView({
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="space-y-1 max-w-2xl">
                 <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
-                  <Globe className="h-4 w-4 text-accent" />
+                  <Globe className="h-4 w-4 text-accent-secondary" />
                   <span>Tor Network, Pluggable Transport Bridges &amp; Onion Service</span>
                   <KineticSlashes size="xs" />
                 </h2>
@@ -1360,7 +1360,7 @@ export function NetworkView({
                         className={`rounded-sm border py-1.5 font-mono text-[11px] transition-colors cursor-pointer ${
                           tor.activeTransport === tr
                             ? 'border-accent bg-accent-soft/45 text-ink font-semibold'
-                            : 'border-border-subtle bg-canvas text-ink-muted hover:text-ink'
+                            : 'border-border-subtle bg-canvas text-ink-muted hover:text-ink hover:border-accent'
                         }`}
                       >
                         {tr}
@@ -1410,20 +1410,21 @@ export function NetworkView({
               </form>
 
               {/* Configured Bridges List */}
-              <div className="kinetic-card rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
-                {tor.bridges.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-ink-muted">
-                    No Tor bridges configured. Paste an obfs4 / WebTunnel bridge line above or click{' '}
-                    <span className="text-ink font-medium">+ Default Snowflake</span>.
-                  </div>
-                ) : (
-                  tor.bridges.map((b) => (
+              {tor.bridges.length === 0 ? (
+                <div className="kinetic-card rounded-sm border border-border-subtle bg-surface p-6 text-center text-xs text-ink-muted overflow-hidden">
+                  No Tor bridges configured. Paste an obfs4 / WebTunnel bridge line above or click{' '}
+                  <span className="text-ink font-medium">+ Default Snowflake</span>.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {tor.bridges.map((b) => (
                     <div
                       key={b.id}
-                      className="px-4 py-3 flex items-center justify-between gap-3 text-xs"
+                      className="kinetic-card rounded-sm border border-border-subtle bg-surface px-4 py-3 flex items-center justify-between gap-3 text-xs overflow-hidden"
                     >
                       <div className="min-w-0 space-y-0.5">
                         <div className="flex items-center gap-2">
+                          <Globe className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
                           <span className="font-mono font-semibold text-accent">{b.transport}</span>
                           <span aria-hidden="true" className="text-border-strong">·</span>
                           <span className="text-ink font-medium truncate">{b.label}</span>
@@ -1433,7 +1434,7 @@ export function NetworkView({
                           </span>
                         </div>
                         <div
-                          className="font-mono text-[10px] text-ink-muted truncate"
+                          className="font-mono text-[10px] text-ink-muted truncate pl-5.5"
                           title={b.bridgeLine}
                         >
                           {b.bridgeLine}
@@ -1449,16 +1450,16 @@ export function NetworkView({
                         <button
                           type="button"
                           onClick={() => void handleDeleteBridge(b.id)}
-                          className="p-1.5 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated cursor-pointer"
+                          className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-status-err hover:border-status-err hover:bg-elevated transition-colors cursor-pointer"
                           title="Remove bridge"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       </div>
                     </div>
-                  ))
-                )}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Tor Daemon, Onion Service & Pluggable Transport Binary Paths */}
@@ -1663,7 +1664,7 @@ export function NetworkView({
             >
               <div>
                 <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
-                  <Network className="h-4 w-4 text-accent" />
+                  <Network className="h-4 w-4 text-accent-secondary" />
                   <span>Add VPN Service Profile</span>
                   <KineticSlashes size="xs" />
                 </h2>
@@ -1885,30 +1886,34 @@ export function NetworkView({
               </div>
 
               {vpn.profiles.length === 0 ? (
-                <div className="rounded-sm border border-border-subtle bg-surface p-8 text-center space-y-2">
+                <div className="kinetic-card rounded-sm border border-border-subtle bg-surface p-8 text-center space-y-2">
                   <div className="text-xs font-medium text-ink">No VPN profiles added yet</div>
                   <p className="text-xs text-ink-muted">
                     Import a WireGuard `.conf` (Mullvad, ProtonVPN, IVPN), an OpenVPN `.ovpn`, a Tailscale mesh profile, or a SOCKS5/HTTP proxy.
                   </p>
                 </div>
               ) : (
-                <div className="kinetic-card rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
+                <div className="space-y-2">
                   {vpn.profiles.map((prof) => {
                     const isActive =
                       vpn.runtime.activeProfileId === prof.id &&
                       vpn.runtime.status !== 'disconnected';
                     return (
-                      <div key={prof.id} className="p-4 space-y-2.5">
+                      <div
+                        key={prof.id}
+                        className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 space-y-2.5 overflow-hidden"
+                      >
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0 space-y-0.5">
                             <div className="flex items-center gap-2 text-xs">
+                              <Network className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
                               <span className="font-semibold text-ink truncate">{prof.name}</span>
                               <span aria-hidden="true" className="text-border-strong">·</span>
                               <span className="font-mono text-[11px] text-accent">
                                 {VPN_PROVIDER_META[prof.providerKind].label}
                               </span>
                             </div>
-                            <div className="font-mono text-[11px] text-ink-muted truncate">
+                            <div className="font-mono text-[11px] text-ink-muted truncate pl-5.5">
                               {prof.serverHost
                                 ? `${prof.serverHost}:${prof.serverPort}`
                                 : prof.providerKind}
@@ -1941,7 +1946,7 @@ export function NetworkView({
                             <button
                               type="button"
                               onClick={() => void handleDeleteVpn(prof.id)}
-                              className="p-1.5 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated cursor-pointer"
+                              className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-status-err hover:border-status-err hover:bg-elevated transition-colors cursor-pointer"
                               title="Delete VPN profile"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -1949,7 +1954,7 @@ export function NetworkView({
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-ink-muted">
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-ink-muted pl-5.5">
                           <span>{prof.protocol.toUpperCase()}</span>
                           {prof.killSwitch && (
                             <>
@@ -2002,7 +2007,7 @@ export function NetworkView({
           <section className="space-y-3">
             <div>
               <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
-                <Lock className="h-4 w-4 text-accent" />
+                <Lock className="h-4 w-4 text-accent-secondary" />
                 <span>Remote Access Exposure Policy</span>
                 <KineticSlashes size="xs" />
               </h2>
@@ -2050,7 +2055,7 @@ export function NetworkView({
                     className={`kinetic-card text-left rounded-sm border p-3.5 transition-colors cursor-pointer ${
                       selected
                         ? 'border-accent bg-surface'
-                        : 'border-border-subtle bg-surface/60 hover:bg-surface hover:border-border-strong'
+                        : 'border-border-subtle bg-surface/60 hover:bg-surface hover:border-accent'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 text-xs font-semibold text-ink">
@@ -2166,7 +2171,7 @@ export function NetworkView({
                     className={`text-left rounded-sm border p-3 transition-colors cursor-pointer ${
                       selected
                         ? 'border-accent bg-elevated/60'
-                        : 'border-border-subtle bg-canvas hover:border-border-strong'
+                        : 'border-border-subtle bg-canvas hover:border-accent'
                     }`}
                   >
                     <div className="flex items-center justify-between text-xs font-semibold text-ink">
@@ -2273,13 +2278,13 @@ export function NetworkView({
           <div className="w-full max-w-2xl rounded-sm border border-border-strong bg-surface shadow-2xl overflow-hidden">
             <div className="px-5 py-3.5 border-b border-border-subtle flex items-center justify-between">
               <div className="flex items-center gap-2 font-mono text-xs text-ink">
-                <FileCode2 className="h-4 w-4 text-accent" />
+                <FileCode2 className="h-4 w-4 text-accent-secondary" />
                 <span>{exportPreview.filename}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setExportPreview(null)}
-                className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-elevated cursor-pointer"
+                className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:border-accent hover:bg-elevated transition-colors cursor-pointer"
                 aria-label="Close export preview"
               >
                 <X className="h-4 w-4" />

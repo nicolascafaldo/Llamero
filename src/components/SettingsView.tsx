@@ -11,6 +11,9 @@ import {
   Square,
   Hammer,
   Loader2,
+  Shield,
+  Bot,
+  UserCog,
 } from 'lucide-react';
 import type {
   BackendBuildState,
@@ -314,7 +317,7 @@ export function SettingsView({
               className={`px-3.5 py-2 text-xs transition-colors border-b-2 -mb-px whitespace-nowrap shrink-0 cursor-pointer ${
                 active
                   ? 'border-accent text-ink font-semibold'
-                  : 'border-transparent text-ink-muted hover:text-ink'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
               }`}
             >
               {tab.label}
@@ -330,7 +333,7 @@ export function SettingsView({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
-                  <Cpu className="h-4 w-4 text-accent" />
+                  <Cpu className="h-4 w-4 text-accent-secondary" />
                   <span>Active llama.cpp Compute Backend</span>
                   <KineticSlashes size="xs" />
                 </h2>
@@ -423,7 +426,7 @@ export function SettingsView({
                     className={`kinetic-card text-left rounded-sm border p-4 transition-colors ${
                       isSelected
                         ? 'border-accent bg-surface'
-                        : 'border-border-subtle bg-surface/60 hover:bg-surface hover:border-border-strong'
+                        : 'border-border-subtle bg-surface/60 hover:bg-surface hover:border-accent'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -651,7 +654,7 @@ export function SettingsView({
 
           <section className="space-y-2.5">
             <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
-              <Terminal className="h-3.5 w-3.5 text-accent" />
+              <Terminal className="h-3.5 w-3.5 text-accent-secondary" />
               <span>Terminal Execution Policy</span>
               <KineticSlashes size="xs" />
             </h2>
@@ -733,13 +736,14 @@ export function SettingsView({
               </p>
             </div>
 
-            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
+            <div className="space-y-2">
               {harnessConfig.permissions.map((rule) => (
                 <div
                   key={rule.id}
-                  className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
+                  className="kinetic-card rounded-sm border border-border-subtle bg-surface px-4 py-2.5 flex items-center justify-between gap-3 text-xs overflow-hidden"
                 >
                   <div className="flex items-center gap-3 min-w-0 font-mono">
+                    <Shield className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
                     <span className="text-ink-muted w-12 shrink-0">{rule.action}</span>
                     <span className="text-ink truncate">{rule.resource}</span>
                   </div>
@@ -758,7 +762,7 @@ export function SettingsView({
                     <button
                       type="button"
                       onClick={() => void handleDeleteRule(rule.id)}
-                      className="p-1 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated transition-colors cursor-pointer"
+                      className="p-1 rounded-sm border border-transparent text-ink-muted hover:text-status-err hover:border-status-err hover:bg-elevated transition-colors cursor-pointer"
                       title="Delete rule"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -835,53 +839,61 @@ export function SettingsView({
               </p>
             </div>
 
-            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
-              {harnessConfig.agents.map((agent) => (
-                <div
-                  key={agent.id}
-                  className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 text-xs">
-                      <span className="font-semibold text-ink">{agent.name}</span>
-                      <span aria-hidden="true" className="text-border-strong">·</span>
-                      <span className="font-mono text-ink-muted">{agent.mode}</span>
-                      {agent.builtIn && (
-                        <>
-                          <span aria-hidden="true" className="text-border-strong">·</span>
-                          <span className="text-[11px] text-ink-muted">built-in</span>
-                        </>
+            <div className="space-y-2">
+              {harnessConfig.agents.map((agent) => {
+                const isCore = agent.id === 'build' || agent.id === 'plan';
+                return (
+                  <div
+                    key={agent.id}
+                    className="kinetic-card rounded-sm border border-border-subtle bg-surface px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 overflow-hidden"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 text-xs">
+                        {isCore ? (
+                          <Bot className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+                        ) : (
+                          <UserCog className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+                        )}
+                        <span className="font-semibold text-ink">{agent.name}</span>
+                        <span aria-hidden="true" className="text-border-strong">·</span>
+                        <span className="font-mono text-ink-muted">{agent.mode}</span>
+                        {agent.builtIn && (
+                          <>
+                            <span aria-hidden="true" className="text-border-strong">·</span>
+                            <span className="text-[11px] text-ink-muted">built-in</span>
+                          </>
+                        )}
+                      </div>
+                      <p className="text-xs text-ink-muted mt-0.5 pl-5.5">{agent.description}</p>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <select
+                        value={agent.modelAlias || ''}
+                        onChange={(e) => void handleUpdateAgentModel(agent.id, e.target.value)}
+                        className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                      >
+                        <option value="">Use active model</option>
+                        {modelAliases.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                      {!agent.builtIn && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteAgent(agent.id)}
+                          className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-status-err hover:border-status-err hover:bg-elevated transition-colors cursor-pointer"
+                          title="Delete sub-agent"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
                       )}
                     </div>
-                    <p className="text-xs text-ink-muted mt-0.5">{agent.description}</p>
                   </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    <select
-                      value={agent.modelAlias || ''}
-                      onChange={(e) => void handleUpdateAgentModel(agent.id, e.target.value)}
-                      className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
-                    >
-                      <option value="">Use active model</option>
-                      {modelAliases.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                    {!agent.builtIn && (
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteAgent(agent.id)}
-                        className="p-1.5 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated transition-colors cursor-pointer"
-                        title="Delete sub-agent"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <form
@@ -950,28 +962,30 @@ export function SettingsView({
 
           <section className="space-y-3">
             <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
-              <Slash className="h-3.5 w-3.5 text-accent" />
+              <Slash className="h-3.5 w-3.5 text-accent-secondary" />
               <span>Custom Slash Commands</span>
               <KineticSlashes size="xs" />
             </h2>
 
             {harnessConfig.slashCommands.length > 0 && (
-              <div className="kinetic-card rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
+              <div className="space-y-2">
                 {[...harnessConfig.slashCommands]
                   .sort((a, b) => compareAlphaNum(a.name, b.name))
                   .map((cmd) => (
                   <div
                     key={cmd.id}
-                    className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
+                    className="kinetic-card rounded-sm border border-border-subtle bg-surface px-4 py-2.5 flex items-center justify-between gap-3 text-xs overflow-hidden"
                   >
-                    <div className="min-w-0">
-                      <span className="font-mono font-semibold text-accent">/{cmd.name}</span>
-                      <span className="ml-2 text-ink-muted">{cmd.description}</span>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Slash className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+                      <span className="font-mono font-semibold text-ink shrink-0">/{cmd.name}</span>
+                      <span aria-hidden="true" className="text-border-strong">·</span>
+                      <span className="text-ink-muted truncate">{cmd.description}</span>
                     </div>
                     <button
                       type="button"
                       onClick={() => void handleDeleteSlashCommand(cmd.id)}
-                      className="p-1 rounded-sm text-ink-muted hover:text-status-err hover:bg-elevated transition-colors shrink-0 cursor-pointer"
+                      className="p-1 rounded-sm border border-transparent text-ink-muted hover:text-status-err hover:border-status-err hover:bg-elevated transition-colors shrink-0 cursor-pointer"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>

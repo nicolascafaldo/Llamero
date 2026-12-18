@@ -286,6 +286,47 @@ function BedrockLlamaSvg({ className }: { className: string }) {
   );
 }
 
+function TokyoNightGodzillaLlamaSvg({ className }: { className: string }) {
+  const tnClass = `${stripWidthUtilities(className)} w-auto llamero-mark-tn`;
+  return (
+    <svg
+      viewBox="0 0 64 44"
+      className={tnClass}
+      fill="none"
+      aria-hidden="true"
+    >
+      {/* 1. Seven Evenly Spaced Ear-Geometry Dorsal Spikes in Matching Kaiju Green */}
+      <path
+        d="M25.0 12.4 L20.4 12.4 L24.5 15.2 Z M24.3 16.5 L18.3 16.5 L23.7 19.9 Z M23.6 20.8 L16.4 20.3 L22.4 24.7 Z M22.1 25.8 L15.7 24.4 L20.5 29.1 Z M19.3 31.1 L14.6 27.8 L16.5 33.1 Z M14.4 34.1 L11.4 30.1 L11.5 34.7 Z M9.2 34.8 L7.4 31.3 L6.8 34.9 Z"
+        fill="#9ECE6A"
+      />
+
+      {/* 2. Unified Godzilla Llama (Free-Intelligence Llama Base + Sweeping Kaiju Tail, Claws & Roaring Jaw) */}
+      <path
+        d="M17.6 39 L18.2 36.2 C12.4 38.6, 5.8 38.2, 2.0 34.8 L3.6 32.8 C7.8 34.6, 13.8 33.6, 18.8 29.8 L21.8 22.8 L23.8 11.8 L25.6 5.2 L28.1 10.6 L30.8 5.0 L32.3 11.2 L38.6 12.1 L37.5 14.8 L32.8 15.2 L37.1 17.3 L35.9 19.3 L31.2 18.2 L30.6 23.5 L37.2 22.3 L38.6 24.0 L36.1 24.4 L37.4 26.2 L34.6 25.9 L30.2 27.9 L30.9 39 H27.3 L25.9 32.0 L21.4 39 Z"
+        fill="#9ECE6A"
+      />
+      <circle cx="32.9" cy="13.3" r="1.35" fill="#16161E" />
+      <circle cx="33.2" cy="13.2" r="0.6" fill="#7AA2F7" />
+
+      {/* 3. Cleanly Detached 3-Layer Atomic Breath Beam Aligned With Roaring Jaw */}
+      <path
+        d="M39.8 15.1 L57.4 9.6 L55.4 12.6 L62.8 11.8 L59.0 16.0 L62.2 20.2 L55.2 19.2 L57.0 22.2 L39.8 16.9 Z"
+        fill="#BB9AF7"
+        fillOpacity="0.9"
+      />
+      <path
+        d="M40.2 15.5 L56.4 12.3 L55.0 14.4 L60.4 16.0 L54.8 17.6 L56.0 19.6 L40.2 16.5 Z"
+        fill="#7AA2F7"
+      />
+      <path
+        d="M40.6 15.8 L53.6 14.8 L52.6 16.0 L56.8 16.0 L52.6 16.5 L53.4 17.2 L40.6 16.2 Z"
+        fill="#C0CAF5"
+      />
+    </svg>
+  );
+}
+
 export function LlameroIcon({
   className = 'h-9 w-9',
   monochrome = false,
@@ -317,6 +358,7 @@ export function LlameroIcon({
       <ClusterAmberMiniPcSvg className={className} />
       <AcidwaveLiquidLlamaSvg className={className} />
       <BedrockLlamaSvg className={className} />
+      <TokyoNightGodzillaLlamaSvg className={className} />
     </>
   );
 }

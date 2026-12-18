@@ -273,14 +273,14 @@ export function WorkspaceBrowserPanel({ onToast }: WorkspaceBrowserPanelProps) {
       {/* Top Browser Mode + Target Bar */}
       <div className="px-3 py-2.5 border-b border-border-subtle bg-surface space-y-2.5 shrink-0">
         <div className="flex items-center justify-between gap-2">
-          <div className="inline-flex rounded-sm border border-border-subtle bg-canvas p-0.5">
+          <div className="inline-flex rounded-sm border border-border-subtle hover:border-accent/70 bg-canvas p-0.5 transition-colors">
             <button
               type="button"
               onClick={() => setMode('default-browser')}
-              className={`px-2 py-0.5 rounded-sm text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
+              className={`px-2 py-0.5 rounded-sm border text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
                 mode === 'default-browser'
-                  ? 'bg-accent text-accent-ink font-semibold'
-                  : 'text-ink-muted hover:text-ink'
+                  ? 'border-accent bg-accent text-accent-ink font-semibold'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
               }`}
             >
               Default Browser
@@ -288,10 +288,10 @@ export function WorkspaceBrowserPanel({ onToast }: WorkspaceBrowserPanelProps) {
             <button
               type="button"
               onClick={() => setMode('preview')}
-              className={`px-2 py-0.5 rounded-sm text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
+              className={`px-2 py-0.5 rounded-sm border text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
                 mode === 'preview'
-                  ? 'bg-accent text-accent-ink font-semibold'
-                  : 'text-ink-muted hover:text-ink'
+                  ? 'border-accent bg-accent text-accent-ink font-semibold'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
               }`}
             >
               Inline Preview

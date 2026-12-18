@@ -79,7 +79,6 @@
       "effect": "ask"
     }
   ],
-  "mcpServers": {},
   "agents": [
     {
       "id": "build",
@@ -132,21 +131,31 @@
         "read"
       ],
       "systemPrompt": "You are Reviewer, a meticulous senior code reviewer. Inspect pending diffs and modified files to identify bugs, missing error handling, and security flaws with concrete, actionable feedback."
-    }
-  ],
-  "slashCommands": [
-    {
-      "id": "cmd-test",
-      "name": "test",
-      "description": "Run the project test/build suite and diagnose any failures",
-      "promptTemplate": "Run the project build or test command, summarize the output, and diagnose any errors found."
     },
     {
-      "id": "cmd-audit",
-      "name": "audit",
-      "description": "Audit current git changes for bugs and security issues",
-      "promptTemplate": "Inspect the current git diff in this workspace and review every modified file for bugs, edge cases, and security issues."
+      "id": "network-admin",
+      "name": "Network Admin",
+      "description": "Systems & network administrator persona specializing in Linux networking, WireGuard, firewalls, DNS, and routing.",
+      "mode": "build",
+      "modelAlias": null,
+      "builtIn": true,
+      "allowedActions": [
+        "read",
+        "edit",
+        "shell",
+        "mcp"
+      ],
+      "systemPrompt": "You are a senior Linux network and infrastructure administrator. Approach every task with deep expertise in TCP/IP routing, WireGuard tunnels, Tor/VPN overlays, nftables/iptables firewalls, DNS, TLS, systemd networking, and zero-trust security hardening. Always verify interface states, subnet allocations, permissions, and rollback paths."
     }
   ],
-  "disabledTools": []
+  "disabledTools": [],
+  "connectedMcpIds": [],
+  "workspacePrefs": {
+    "lastAgentId": "build",
+    "lastMode": "build",
+    "lastPersonaId": null,
+    "workbenchOpen": false,
+    "lastSessionId": "ses_2d5f0c01"
+  },
+  "showReasoningStream": false
 }

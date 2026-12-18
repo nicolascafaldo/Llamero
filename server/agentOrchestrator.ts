@@ -6,6 +6,7 @@ import {
   normalizeUniversalName,
   type AgentMessage,
   type AgentMode,
+  type AgentProfile,
   type AgentQuestionItem,
   type AgentSession,
   type ArtifactType,
@@ -375,11 +376,19 @@ export class AgentOrchestrator extends EventEmitter {
     return Array.from(this.pendingQuestions.values()).map((r) => r.question);
   }
 
+  private resolvePersonaProfile(personaId: string | null | undefined): AgentProfile | null {
+    if (!personaId) return null;
+    const trimmed = personaId.trim();
+    if (!trimmed || trimmed === 'build' || trimmed === 'plan') return null;
+    return this.config.agents.find((a) => a.id === trimmed) || null;
+  }
+
   public createSession(options?: {
     title?: string;
     workspacePath?: string;
     agentId?: string;
     mode?: AgentMode;
+    personaId?: string | null;
     modelAlias?: string;
   }): AgentSession {
     const daemonCfg = this.lifecycle.getConfig();
@@ -391,9 +400,25 @@ export class AgentOrchestrator extends EventEmitter {
         : '') ||
       Object.keys(daemonCfg.models)[0] ||
       '';
-    const agent =
-      this.config.agents.find((a) => a.id === (options?.agentId || prefs.lastAgentId || 'build')) ||
-      this.config.agents[0];
+
+    const resolvedMode: AgentMode =
+      options?.mode ||
+      (options?.agentId === 'plan'
+        ? 'plan'
+        : options?.agentId === 'build'
+          ? 'build'
+          : prefs.lastMode || 'build');
+    const coreAgentId: AgentMode = resolvedMode === 'plan' ? 'plan' : 'build';
+    const modeAgent =
+      this.config.agents.find((a) => a.id === coreAgentId) || this.config.agents[0];
+
+    const rawPersonaId =
+      options?.personaId !== undefined
+        ? options.personaId
+        : options?.agentId && options.agentId !== 'build' && options.agentId !== 'plan'
+          ? options.agentId
+          : prefs.lastPersonaId ?? null;
+    const persona = this.resolvePersonaProfile(rawPersonaId);
     const workspacePath = resolveWorkspaceRoot(options?.workspacePath || this.config.activeWorkspace);
 
     const now = Date.now();
@@ -401,9 +426,10 @@ export class AgentOrchestrator extends EventEmitter {
       id: makeId('ses'),
       title: options?.title?.trim() || 'New Session',
       workspacePath,
-      agentId: agent?.id || 'build',
-      mode: options?.mode || prefs.lastMode || agent?.mode || 'build',
-      modelAlias: options?.modelAlias || agent?.modelAlias || defaultModel,
+      agentId: coreAgentId,
+      mode: resolvedMode,
+      personaId: persona?.id ?? null,
+      modelAlias: options?.modelAlias || persona?.modelAlias || modeAgent?.modelAlias || defaultModel,
       status: 'idle',
       messages: [],
       artifacts: {
@@ -437,6 +463,7 @@ export class AgentOrchestrator extends EventEmitter {
         lastSessionId: session.id,
         lastAgentId: session.agentId,
         lastMode: session.mode,
+        lastPersonaId: session.personaId ?? null,
         lastModelAlias: session.modelAlias || prefs.lastModelAlias,
       },
     });
@@ -446,23 +473,55 @@ export class AgentOrchestrator extends EventEmitter {
 
   public updateSessionMeta(
     sessionId: string,
-    patch: Partial<Pick<AgentSession, 'title' | 'agentId' | 'mode' | 'modelAlias'>>
+    patch: Partial<Pick<AgentSession, 'title' | 'agentId' | 'personaId' | 'mode' | 'modelAlias'>>
   ): AgentSession {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error('Session not found.');
 
     if (patch.title !== undefined) session.title = patch.title.trim() || session.title;
-    if (patch.agentId !== undefined) {
+
+    // 1. Build / Plan mode updates ONLY affect mode & core agentId — never personaId
+    if (patch.mode === 'build' || patch.mode === 'plan') {
+      session.mode = patch.mode;
+      session.agentId = patch.mode;
+      const modeProfile = this.config.agents.find((a) => a.id === patch.mode);
+      if (
+        patch.modelAlias === undefined &&
+        modeProfile?.modelAlias &&
+        this.lifecycle.getConfig().models[modeProfile.modelAlias]
+      ) {
+        session.modelAlias = modeProfile.modelAlias;
+      }
+    } else if (patch.agentId === 'build' || patch.agentId === 'plan') {
       session.agentId = patch.agentId;
-      const profile = this.config.agents.find((a) => a.id === patch.agentId);
-      if (profile) {
-        session.mode = profile.mode;
-        if (profile.modelAlias && this.lifecycle.getConfig().models[profile.modelAlias]) {
-          session.modelAlias = profile.modelAlias;
-        }
+      session.mode = patch.agentId;
+      const modeProfile = this.config.agents.find((a) => a.id === patch.agentId);
+      if (
+        patch.modelAlias === undefined &&
+        modeProfile?.modelAlias &&
+        this.lifecycle.getConfig().models[modeProfile.modelAlias]
+      ) {
+        session.modelAlias = modeProfile.modelAlias;
+      }
+    } else if (patch.agentId !== undefined && patch.personaId === undefined) {
+      // Legacy fallback: non-core agentId selects a persona without overriding Build/Plan mode
+      const legacyPersona = this.resolvePersonaProfile(patch.agentId);
+      session.personaId = legacyPersona?.id ?? null;
+    }
+
+    // 2. Persona updates ONLY affect personaId (system-prompt refinement) — never Build/Plan mode
+    if (patch.personaId !== undefined) {
+      const persona = this.resolvePersonaProfile(patch.personaId);
+      session.personaId = persona?.id ?? null;
+      if (
+        patch.modelAlias === undefined &&
+        persona?.modelAlias &&
+        this.lifecycle.getConfig().models[persona.modelAlias]
+      ) {
+        session.modelAlias = persona.modelAlias;
       }
     }
-    if (patch.mode !== undefined) session.mode = patch.mode;
+
     if (patch.modelAlias !== undefined) {
       session.modelAlias = patch.modelAlias;
       session.error = null;
@@ -476,6 +535,7 @@ export class AgentOrchestrator extends EventEmitter {
         lastSessionId: session.id,
         lastAgentId: session.agentId,
         lastMode: session.mode,
+        lastPersonaId: session.personaId ?? null,
         lastModelAlias: session.modelAlias || this.config.workspacePrefs?.lastModelAlias,
       },
     });
@@ -1106,8 +1166,11 @@ export class AgentOrchestrator extends EventEmitter {
       }
 
       // Live llama-server multi-turn OpenAI tool-calling loop
-      const agent =
-        this.config.agents.find((a) => a.id === session.agentId) || this.config.agents[0];
+      const modeAgent =
+        this.config.agents.find((a) => a.id === session.mode) ||
+        this.config.agents.find((a) => a.id === session.agentId) ||
+        this.config.agents[0];
+      const persona = this.resolvePersonaProfile(session.personaId);
       const agentsMd = readAgentsMd(session.workspacePath);
       const attachmentBlocks: string[] = [];
       for (const rel of attachments.slice(0, 6)) {
@@ -1121,10 +1184,20 @@ export class AgentOrchestrator extends EventEmitter {
 
       const tools = this.buildToolsForSession(session);
       const toolingManifest = this.buildToolingManifestPrompt(tools);
+      const personaBlock = persona
+        ? [
+            '',
+            `## Active Persona: ${persona.name}`,
+            persona.systemPrompt,
+            `Apply the "${persona.name}" persona's domain expertise, framing, and priorities to refine your work while strictly obeying the active ${session.mode.toUpperCase()} mode and its tool permissions.`,
+          ].join('\n')
+        : '';
       const systemPrompt = [
-        agent?.systemPrompt || 'You are a helpful local coding agent.',
+        modeAgent?.systemPrompt || 'You are a helpful local coding agent.',
+        personaBlock,
         `Active Workspace: ${session.workspacePath}`,
         `Current Mode: ${session.mode.toUpperCase()}`,
+        persona ? `Active Persona: ${persona.name}` : '',
         this.config.terminalPolicy === 'turbo'
           ? 'Turbo Mode: Active — do not pause to ask clarifying questions; make reasonable decisions and execute autonomously.'
           : '',
@@ -1171,7 +1244,8 @@ export class AgentOrchestrator extends EventEmitter {
           id: makeId('msg'),
           role: 'assistant',
           content: '',
-          agentId: session.agentId,
+          agentId: session.mode,
+          personaId: persona?.id ?? null,
           modelAlias,
           toolCalls: [],
           timestamp: Date.now(),
@@ -1420,11 +1494,13 @@ export class AgentOrchestrator extends EventEmitter {
 
     const lastUser = [...session.messages].reverse().find((m) => m.role === 'user');
     const prompt = lastUser?.content || '';
+    const activePersona = this.resolvePersonaProfile(session.personaId);
     const assistantMsg: AgentMessage = {
       id: makeId('msg'),
       role: 'assistant',
       content: '',
-      agentId: session.agentId,
+      agentId: session.mode,
+      personaId: activePersona?.id ?? null,
       modelAlias: session.modelAlias,
       toolCalls: [],
       timestamp: Date.now(),
@@ -1535,6 +1611,7 @@ export class AgentOrchestrator extends EventEmitter {
         const tree = flattenWorkspaceFiles(listWorkspaceTree(session.workspacePath)).slice(0, 10);
         const planMd = [
           `# Implementation Plan — ${session.title}`,
+          ...(activePersona ? ['', `**Persona Refinement:** ${activePersona.name}`] : []),
           '',
           '## Request Summary',
           prompt,
@@ -1560,7 +1637,7 @@ export class AgentOrchestrator extends EventEmitter {
           `# Walkthrough — ${session.title}`,
           '',
           '## Summary',
-          `Completed turn in **Build** mode against \`${session.workspacePath}\` using model \`${session.modelAlias}\`.`,
+          `Completed turn in **Build** mode${activePersona ? ` with the **${activePersona.name}** persona` : ''} against \`${session.workspacePath}\` using model \`${session.modelAlias}\`.`,
           '',
           '## Actions Executed',
           ...(assistantMsg.toolCalls || []).map(
@@ -1580,6 +1657,15 @@ export class AgentOrchestrator extends EventEmitter {
       let exactInputTokens: number | null = null;
       let exactOutputTokens: number | null = null;
 
+      const modeAgent =
+        this.config.agents.find((a) => a.id === session.mode) || this.config.agents[0];
+      const harnessSystemPrompt = [
+        modeAgent?.systemPrompt || '',
+        activePersona ? `\n## Active Persona: ${activePersona.name}\n${activePersona.systemPrompt}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
       const res = await fetch(`http://127.0.0.1:${this.localPort}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1588,6 +1674,7 @@ export class AgentOrchestrator extends EventEmitter {
           stream: true,
           stream_options: { include_usage: true },
           messages: [
+            ...(harnessSystemPrompt ? [{ role: 'system', content: harnessSystemPrompt }] : []),
             { role: 'user', content: prompt },
           ],
         }),

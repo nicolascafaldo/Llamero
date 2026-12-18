@@ -92,7 +92,7 @@ export function LogsView({ logs, onClearLogs }: LogsViewProps) {
             />
           </div>
 
-          <div className="inline-flex rounded-sm border border-border-subtle bg-canvas p-0.5">
+          <div className="inline-flex rounded-sm border border-border-subtle hover:border-accent/70 bg-canvas p-0.5 transition-colors">
             {(
               [
                 { id: 'all', label: 'All' },
@@ -106,10 +106,10 @@ export function LogsView({ logs, onClearLogs }: LogsViewProps) {
                 key={tab.id}
                 type="button"
                 onClick={() => setFilter(tab.id)}
-                className={`px-2.5 py-1 text-xs rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-2.5 py-1 text-xs rounded-sm border transition-colors whitespace-nowrap cursor-pointer ${
                   filter === tab.id
-                    ? 'bg-accent text-accent-ink font-semibold'
-                    : 'text-ink-muted hover:text-ink'
+                    ? 'border-accent bg-accent text-accent-ink font-semibold'
+                    : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
                 }`}
               >
                 {tab.label}

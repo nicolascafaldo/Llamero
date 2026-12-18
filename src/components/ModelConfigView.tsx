@@ -545,8 +545,8 @@ export function ModelConfigView({
                     active
                       ? 'border-accent text-ink font-semibold'
                       : tab.id === 'security' && flaggedSecurityCount > 0
-                        ? 'border-transparent text-status-err hover:text-status-err'
-                        : 'border-transparent text-ink-muted hover:text-ink'
+                        ? 'border-transparent text-status-err hover:text-status-err hover:border-accent/60'
+                        : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
                   }`}
                 >
                   {tab.label}

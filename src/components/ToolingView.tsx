@@ -27,11 +27,14 @@ import {
   LogOut,
   Square,
   CheckSquare,
+  UserCog,
+  Plug,
 } from 'lucide-react';
 import {
   BUILTIN_TOOL_CATALOG,
   compareAlphaNum,
   normalizeUniversalName,
+  type AgentProfile,
   type CustomSlashCommand,
   type CustomToolDefinition,
   type HarnessConfig,
@@ -47,6 +50,7 @@ import { PillSwitch } from './ui/PillSwitch';
 interface ToolingViewProps {
   harnessConfig: HarnessConfig;
   mcpRuntimes: McpServerRuntime[];
+  modelAliases?: string[];
   oauthState?: OAuthStateSnapshot | null;
   onRefreshOAuth?: () => Promise<void>;
   onUpdateHarnessConfig: (patch: Partial<HarnessConfig>) => Promise<void>;
@@ -64,7 +68,7 @@ interface ToolingViewProps {
   onToast?: (text: string, kind?: 'info' | 'error') => void;
 }
 
-type ToolingTab = 'mcp' | 'tools' | 'plugins';
+type ToolingTab = 'mcp' | 'tools' | 'plugins' | 'personas';
 type McpAddMode = 'form' | 'json';
 
 const SAMPLE_MCP_JSON = `{
@@ -253,7 +257,7 @@ function PathLine({
             onClick={onOpen}
             className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2 py-1 text-[11px] font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors whitespace-nowrap cursor-pointer"
           >
-            <FolderOpen className="h-3 w-3 text-accent" />
+            <FolderOpen className="h-3 w-3 text-accent-secondary" />
             Open
           </button>
         )}
@@ -266,6 +270,7 @@ function PathLine({
 export function ToolingView({
   harnessConfig,
   mcpRuntimes,
+  modelAliases = [],
   oauthState,
   onRefreshOAuth,
   onUpdateHarnessConfig,
@@ -282,6 +287,7 @@ export function ToolingView({
   const [mcpSearch, setMcpSearch] = useState('');
   const [toolSearch, setToolSearch] = useState('');
   const [pluginSearch, setPluginSearch] = useState('');
+  const [personaSearch, setPersonaSearch] = useState('');
   const [expandedServerIds, setExpandedServerIds] = useState<Record<string, boolean>>({});
   const [mcpBusyId, setMcpBusyId] = useState<string | null>(null);
   const [rescanning, setRescanning] = useState(false);
@@ -321,6 +327,15 @@ export function ToolingView({
   const [pluginTemplate, setPluginTemplate] = useState('');
   const [savingPlugin, setSavingPlugin] = useState(false);
 
+  // Add / Edit Persona form
+  const [personaFormOpen, setPersonaFormOpen] = useState(false);
+  const [editingPersonaId, setEditingPersonaId] = useState<string | null>(null);
+  const [personaName, setPersonaName] = useState('');
+  const [personaDesc, setPersonaDesc] = useState('');
+  const [personaModel, setPersonaModel] = useState('');
+  const [personaPrompt, setPersonaPrompt] = useState('');
+  const [savingPersona, setSavingPersona] = useState(false);
+
   const extPaths = harnessConfig.extensionsPaths;
 
   const runtimeMap = useMemo(
@@ -341,6 +356,13 @@ export function ToolingView({
   const slashPlugins = useMemo(
     () => [...(harnessConfig.slashCommands || [])].sort((a, b) => compareAlphaNum(a.name, b.name)),
     [harnessConfig.slashCommands]
+  );
+  const personas = useMemo(
+    () =>
+      (harnessConfig.agents || [])
+        .filter((a) => a.id !== 'build' && a.id !== 'plan')
+        .sort((a, b) => compareAlphaNum(a.name, b.name)),
+    [harnessConfig.agents]
   );
   const disabledSet = useMemo(
     () => new Set((harnessConfig.disabledTools || []).map((t) => normalizeUniversalName(t, t))),
@@ -387,6 +409,18 @@ export function ToolingView({
         cmd.promptTemplate.toLowerCase().includes(q)
     );
   }, [slashPlugins, pluginSearch]);
+
+  const filteredPersonas = useMemo(() => {
+    const q = personaSearch.trim().toLowerCase();
+    if (!q) return personas;
+    return personas.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.description.toLowerCase().includes(q) ||
+        p.systemPrompt.toLowerCase().includes(q) ||
+        (p.modelAlias || '').toLowerCase().includes(q)
+    );
+  }, [personas, personaSearch]);
 
   const jsonPreview = useMemo(() => parseMcpJsonInput(mcpJsonDraft), [mcpJsonDraft]);
 
@@ -698,6 +732,83 @@ export function ToolingView({
     }
   };
 
+  // --- Persona handlers ---
+  const openNewPersonaForm = () => {
+    setEditingPersonaId(null);
+    setPersonaName('');
+    setPersonaDesc('');
+    setPersonaModel('');
+    setPersonaPrompt('');
+    setPersonaFormOpen(true);
+  };
+
+  const openEditPersonaForm = (persona: AgentProfile) => {
+    setEditingPersonaId(persona.id);
+    setPersonaName(persona.name);
+    setPersonaDesc(persona.description);
+    setPersonaModel(persona.modelAlias || '');
+    setPersonaPrompt(persona.systemPrompt);
+    setPersonaFormOpen(true);
+  };
+
+  const handleSavePersona = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocalErrorBanner(null);
+    const cleanName = personaName.trim();
+    const cleanPrompt = personaPrompt.trim();
+    if (!cleanName || !cleanPrompt) return;
+
+    setSavingPersona(true);
+    try {
+      if (editingPersonaId) {
+        const nextAgents = harnessConfig.agents.map((a) =>
+          a.id === editingPersonaId
+            ? {
+                ...a,
+                name: cleanName,
+                description: personaDesc.trim() || a.description,
+                modelAlias: personaModel || null,
+                systemPrompt: cleanPrompt,
+              }
+            : a
+        );
+        await onUpdateHarnessConfig({ agents: nextAgents });
+      } else {
+        const baseId = slugifyId(cleanName, 'persona');
+        const id =
+          baseId === 'build' ||
+          baseId === 'plan' ||
+          harnessConfig.agents.some((a) => a.id === baseId)
+            ? `${baseId}-${Date.now().toString(36).slice(-4)}`
+            : baseId;
+        const nextPersona: AgentProfile = {
+          id,
+          name: cleanName,
+          description: personaDesc.trim() || 'Custom system prompt persona',
+          mode: 'build',
+          modelAlias: personaModel || null,
+          systemPrompt: cleanPrompt,
+          builtIn: false,
+          allowedActions: ['read', 'edit', 'shell', 'mcp'],
+        };
+        await onUpdateHarnessConfig({
+          agents: [...harnessConfig.agents, nextPersona],
+        });
+      }
+      setPersonaFormOpen(false);
+      setEditingPersonaId(null);
+      setPersonaName('');
+      setPersonaDesc('');
+      setPersonaModel('');
+      setPersonaPrompt('');
+      onToast?.(`Saved persona "${cleanName}"`);
+    } catch (err) {
+      setLocalErrorBanner(err instanceof Error ? err.message : 'Failed to save persona.');
+    } finally {
+      setSavingPersona(false);
+    }
+  };
+
   useEffect(() => {
     if (!deleteMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -730,15 +841,20 @@ export function ToolingView({
         .filter((entry): entry is Extract<typeof entry, { kind: 'custom' }> => entry.kind === 'custom')
         .map((entry) => entry.tool.filePath);
     }
+    if (activeTab === 'personas') {
+      return filteredPersonas.filter((p) => !p.builtIn).map((p) => p.id);
+    }
     return filteredSlashPlugins.map((cmd) => cmd.id);
-  }, [activeTab, filteredMcpList, unifiedTools, filteredSlashPlugins]);
+  }, [activeTab, filteredMcpList, unifiedTools, filteredPersonas, filteredSlashPlugins]);
 
   const totalDeletableInTab =
     activeTab === 'mcp'
       ? mcpList.length
       : activeTab === 'tools'
         ? customTools.length
-        : slashPlugins.length;
+        : activeTab === 'personas'
+          ? personas.filter((p) => !p.builtIn).length
+          : slashPlugins.length;
 
   const selectedInTabCount = useMemo(
     () => visibleDeletableKeys.filter((k) => selectedDeleteKeys.has(k)).length,
@@ -765,6 +881,8 @@ export function ToolingView({
     setToolFormOpen(false);
     setPluginFormOpen(false);
     setEditingPluginId(null);
+    setPersonaFormOpen(false);
+    setEditingPersonaId(null);
     setSelectedDeleteKeys(new Set());
     setDeleteMode(true);
   };
@@ -820,6 +938,17 @@ export function ToolingView({
             ? `Removed ${targets[0].filePath}`
             : `Removed ${targets.length} custom tools`
         );
+      } else if (activeTab === 'personas') {
+        const keySet = new Set(keys);
+        const targets = personas.filter((p) => !p.builtIn && keySet.has(p.id));
+        await onUpdateHarnessConfig({
+          agents: harnessConfig.agents.filter((a) => a.builtIn || !keySet.has(a.id)),
+        });
+        onToast?.(
+          targets.length === 1
+            ? `Removed persona "${targets[0].name}"`
+            : `Removed ${targets.length} personas`
+        );
       } else {
         const keySet = new Set(keys);
         const targets = slashPlugins.filter((c) => keySet.has(c.id));
@@ -845,6 +974,7 @@ export function ToolingView({
     { id: 'mcp', label: 'MCP Servers', count: `${connectedMcpCount}/${mcpList.length}` },
     { id: 'tools', label: 'Tools', count: `${activeToolsCount}/${totalToolsCount}` },
     { id: 'plugins', label: 'Skills + Plugins', count: String(harnessConfig.slashCommands.length) },
+    { id: 'personas', label: 'Personas', count: String(personas.length) },
   ];
 
   const desktopCanOpen = Boolean(window.llamadDesktop?.openPath);
@@ -888,7 +1018,7 @@ export function ToolingView({
                 className={`px-3.5 py-2 text-xs transition-colors border-b-2 -mb-px whitespace-nowrap shrink-0 flex items-center gap-2 cursor-pointer ${
                   active
                     ? 'border-accent text-ink font-semibold'
-                    : 'border-transparent text-ink-muted hover:text-ink'
+                    : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
                 }`}
               >
                 <span>{tab.label}</span>
@@ -990,6 +1120,17 @@ export function ToolingView({
                   New Skill / Plugin
                 </button>
               )}
+
+              {activeTab === 'personas' && !personaFormOpen && (
+                <button
+                  type="button"
+                  onClick={openNewPersonaForm}
+                  className="kinetic-btn inline-flex items-center gap-1.5 bg-accent px-3 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover whitespace-nowrap cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  New Persona
+                </button>
+              )}
             </>
           )}
 
@@ -1077,14 +1218,14 @@ export function ToolingView({
                     {editingMcpId ? `Edit ${mcpName}` : 'Add MCP Server'}
                   </h3>
                   {!editingMcpId && (
-                    <div className="inline-flex rounded-sm border border-border-subtle bg-canvas p-0.5 text-[11px]">
+                    <div className="inline-flex rounded-sm border border-border-subtle hover:border-accent/70 bg-canvas p-0.5 text-[11px] transition-colors">
                       <button
                         type="button"
                         onClick={() => setMcpAddMode('form')}
-                        className={`px-2 py-0.5 rounded-sm transition-colors cursor-pointer ${
+                        className={`px-2 py-0.5 rounded-sm border transition-colors cursor-pointer ${
                           mcpAddMode === 'form'
-                            ? 'bg-accent text-accent-ink font-semibold'
-                            : 'text-ink-muted hover:text-ink'
+                            ? 'border-accent bg-accent text-accent-ink font-semibold'
+                            : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
                         }`}
                       >
                         Form
@@ -1092,10 +1233,10 @@ export function ToolingView({
                       <button
                         type="button"
                         onClick={() => setMcpAddMode('json')}
-                        className={`px-2 py-0.5 rounded-sm transition-colors cursor-pointer ${
+                        className={`px-2 py-0.5 rounded-sm border transition-colors cursor-pointer ${
                           mcpAddMode === 'json'
-                            ? 'bg-accent text-accent-ink font-semibold'
-                            : 'text-ink-muted hover:text-ink'
+                            ? 'border-accent bg-accent text-accent-ink font-semibold'
+                            : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
                         }`}
                       >
                         JSON
@@ -1106,7 +1247,7 @@ export function ToolingView({
                 <button
                   type="button"
                   onClick={closeMcpForm}
-                  className="p-1 text-ink-muted hover:text-ink"
+                  className="p-1 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:border-accent hover:bg-elevated transition-colors cursor-pointer"
                   aria-label="Close"
                 >
                   <X className="h-4 w-4" />
@@ -1325,6 +1466,7 @@ export function ToolingView({
                         )}
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                            <Plug className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
                             <span className="font-semibold text-ink">{srv.name}</span>
                             <span aria-hidden="true" className="text-border-strong">·</span>
                             {isConnected ? (
@@ -1455,7 +1597,7 @@ export function ToolingView({
                           <button
                             type="button"
                             onClick={() => openEditMcpForm(srv)}
-                            className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:border-border-subtle hover:bg-elevated transition-colors cursor-pointer"
+                            className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:border-accent hover:bg-elevated transition-colors cursor-pointer"
                             title="Edit"
                           >
                             <Pencil className="h-3.5 w-3.5" />
@@ -1562,7 +1704,7 @@ export function ToolingView({
                 <button
                   type="button"
                   onClick={() => setToolFormOpen(false)}
-                  className="p-1 text-ink-muted hover:text-ink cursor-pointer"
+                  className="p-1 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:border-accent hover:bg-elevated transition-colors cursor-pointer"
                   aria-label="Close"
                 >
                   <X className="h-4 w-4" />
@@ -1639,7 +1781,7 @@ export function ToolingView({
               No tools match your filter.
             </div>
           ) : (
-            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
+            <div className="space-y-2">
               {unifiedTools.map((entry) => {
                 const isActive = !disabledSet.has(entry.name);
                 const blockNote =
@@ -1654,104 +1796,106 @@ export function ToolingView({
                     onClick={
                       deleteMode && isDeletable ? () => toggleDeleteSelection(deleteKey) : undefined
                     }
-                    className={`px-4 py-3 flex items-center justify-between gap-4 transition-colors ${
+                    className={`kinetic-card rounded-sm border overflow-hidden transition-colors ${
                       deleteMode
                         ? isDeletable
                           ? isSelected
-                            ? 'bg-status-err/8 cursor-pointer'
-                            : 'hover:bg-elevated/40 cursor-pointer'
-                          : 'opacity-40'
+                            ? 'border-status-err/75 bg-status-err/8 cursor-pointer'
+                            : 'border-border-subtle bg-surface hover:border-status-err/50 cursor-pointer'
+                          : 'border-border-subtle bg-surface opacity-45'
                         : isActive
-                          ? ''
-                          : 'opacity-55 bg-canvas/30'
+                          ? 'border-border-subtle bg-surface hover:border-accent'
+                          : 'border-border-subtle bg-surface/65 opacity-65 hover:border-accent'
                     }`}
                   >
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      {deleteMode && (
-                        <div className="mt-0.5 w-4 shrink-0 flex items-center justify-center">
-                          {isDeletable ? (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleDeleteSelection(deleteKey);
-                              }}
-                              aria-label={`Select ${entry.name} for deletion`}
-                              className={`transition-colors ${
-                                isSelected
-                                  ? 'text-status-err'
-                                  : 'text-ink-muted hover:text-status-err'
-                              }`}
-                            >
-                              {isSelected ? (
-                                <CheckSquare className="h-4 w-4" />
-                              ) : (
-                                <Square className="h-4 w-4" />
-                              )}
-                            </button>
-                          ) : null}
-                        </div>
-                      )}
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-x-2 text-xs">
-                          {entry.kind === 'custom' ? (
-                            <FileCode2
-                              className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-accent' : 'text-ink-muted'}`}
-                            />
-                          ) : (
-                            <Wrench
-                              className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-accent' : 'text-ink-muted'}`}
-                            />
-                          )}
-                          <span
-                            className={`font-mono font-semibold ${isActive ? 'text-ink' : 'text-ink-muted line-through'}`}
-                          >
-                            /{entry.name}
-                          </span>
-                          <span aria-hidden="true" className="text-border-strong">·</span>
-                          {entry.kind === 'custom' ? (
-                            <>
-                              <span className="font-mono text-[11px] text-ink-muted">custom</span>
-                              <span aria-hidden="true" className="text-border-strong">·</span>
-                              <span className="font-mono text-[11px] text-ink-muted">
-                                {entry.tool.filePath}
-                              </span>
-                              <span aria-hidden="true" className="text-border-strong">·</span>
-                              <span className="font-mono text-[11px] text-ink-muted">
-                                {entry.tool.runtime}
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <span className="font-mono text-[11px] text-ink-muted">built-in</span>
-                              <span aria-hidden="true" className="text-border-strong">·</span>
-                              <span className="font-mono text-[11px] text-ink-muted">
-                                {entry.modes.join(' + ')}
-                              </span>
-                            </>
-                          )}
-                        </div>
-                        <p className="text-xs text-ink-muted pl-5.5">{entry.description}</p>
-                        {isActive && blockNote && (
-                          <div className="text-[11px] text-status-warn flex items-center gap-1 pl-5.5">
-                            <AlertTriangle className="h-3 w-3 shrink-0" />
-                            <span>{blockNote}</span>
+                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        {deleteMode && (
+                          <div className="mt-0.5 w-4 shrink-0 flex items-center justify-center">
+                            {isDeletable ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleDeleteSelection(deleteKey);
+                                }}
+                                aria-label={`Select ${entry.name} for deletion`}
+                                className={`transition-colors ${
+                                  isSelected
+                                    ? 'text-status-err'
+                                    : 'text-ink-muted hover:text-status-err'
+                                }`}
+                              >
+                                {isSelected ? (
+                                  <CheckSquare className="h-4 w-4" />
+                                ) : (
+                                  <Square className="h-4 w-4" />
+                                )}
+                              </button>
+                            ) : null}
                           </div>
                         )}
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-x-2 text-xs">
+                            {entry.kind === 'custom' ? (
+                              <FileCode2
+                                className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-accent-secondary' : 'text-ink-muted'}`}
+                              />
+                            ) : (
+                              <Wrench
+                                className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-accent-secondary' : 'text-ink-muted'}`}
+                              />
+                            )}
+                            <span
+                              className={`font-mono font-semibold ${isActive ? 'text-ink' : 'text-ink-muted line-through'}`}
+                            >
+                              /{entry.name}
+                            </span>
+                            <span aria-hidden="true" className="text-border-strong">·</span>
+                            {entry.kind === 'custom' ? (
+                              <>
+                                <span className="font-mono text-[11px] text-ink-muted">custom</span>
+                                <span aria-hidden="true" className="text-border-strong">·</span>
+                                <span className="font-mono text-[11px] text-ink-muted">
+                                  {entry.tool.filePath}
+                                </span>
+                                <span aria-hidden="true" className="text-border-strong">·</span>
+                                <span className="font-mono text-[11px] text-ink-muted">
+                                  {entry.tool.runtime}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <span className="font-mono text-[11px] text-ink-muted">built-in</span>
+                                <span aria-hidden="true" className="text-border-strong">·</span>
+                                <span className="font-mono text-[11px] text-ink-muted">
+                                  {entry.modes.join(' + ')}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          <p className="text-xs text-ink-muted pl-5.5">{entry.description}</p>
+                          {isActive && blockNote && (
+                            <div className="text-[11px] text-status-warn flex items-center gap-1 pl-5.5">
+                              <AlertTriangle className="h-3 w-3 shrink-0" />
+                              <span>{blockNote}</span>
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    </div>
 
-                    {!deleteMode && (
-                      <div className="flex items-center gap-2.5 shrink-0">
-                        <PillSwitch
-                          variant="inline"
-                          compact
-                          checked={isActive}
-                          ariaLabel={`Toggle ${entry.name}`}
-                          onChange={() => void handleToggleToolEnabled(entry.name)}
-                        />
-                      </div>
-                    )}
+                      {!deleteMode && (
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <PillSwitch
+                            variant="inline"
+                            compact
+                            checked={isActive}
+                            ariaLabel={`Toggle ${entry.name}`}
+                            onChange={() => void handleToggleToolEnabled(entry.name)}
+                          />
+                        </div>
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -1811,7 +1955,7 @@ export function ToolingView({
                     setPluginFormOpen(false);
                     setEditingPluginId(null);
                   }}
-                  className="p-1 text-ink-muted hover:text-ink cursor-pointer"
+                  className="p-1 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:border-accent hover:bg-elevated transition-colors cursor-pointer"
                   aria-label="Close"
                 >
                   <X className="h-4 w-4" />
@@ -1885,66 +2029,295 @@ export function ToolingView({
                 : 'No skills or plugins match your filter.'}
             </div>
           ) : (
-            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
+            <div className="space-y-2">
               {filteredSlashPlugins.map((cmd) => {
                 const isSelected = deleteMode && selectedDeleteKeys.has(cmd.id);
                 return (
                   <div
                     key={cmd.id}
                     onClick={deleteMode ? () => toggleDeleteSelection(cmd.id) : undefined}
-                    className={`px-4 py-3 flex items-start justify-between gap-4 transition-colors ${
+                    className={`kinetic-card rounded-sm border overflow-hidden transition-colors ${
                       deleteMode
                         ? isSelected
-                          ? 'bg-status-err/8 cursor-pointer'
-                          : 'hover:bg-elevated/40 cursor-pointer'
-                        : 'hover:bg-elevated/40'
+                          ? 'border-status-err/75 bg-status-err/8 cursor-pointer'
+                          : 'border-border-subtle bg-surface hover:border-status-err/50 cursor-pointer'
+                        : 'border-border-subtle bg-surface hover:border-accent'
                     }`}
                   >
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      {deleteMode && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleDeleteSelection(cmd.id);
-                          }}
-                          aria-label={`Select /${cmd.name} for deletion`}
-                          className={`mt-0.5 shrink-0 transition-colors ${
-                            isSelected ? 'text-status-err' : 'text-ink-muted hover:text-status-err'
-                          }`}
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="h-4 w-4" />
-                          ) : (
-                            <Square className="h-4 w-4" />
-                          )}
-                        </button>
-                      )}
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-x-2 text-xs">
-                          <Slash className="h-3.5 w-3.5 text-accent shrink-0" />
-                          <span className="font-mono font-semibold text-ink">/{cmd.name}</span>
-                          <span aria-hidden="true" className="text-border-strong">·</span>
-                          <span className="text-ink-secondary">{cmd.description}</span>
+                    <div className="px-4 py-3 flex items-start justify-between gap-4">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        {deleteMode && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleDeleteSelection(cmd.id);
+                            }}
+                            aria-label={`Select /${cmd.name} for deletion`}
+                            className={`mt-0.5 shrink-0 transition-colors ${
+                              isSelected ? 'text-status-err' : 'text-ink-muted hover:text-status-err'
+                            }`}
+                          >
+                            {isSelected ? (
+                              <CheckSquare className="h-4 w-4" />
+                            ) : (
+                              <Square className="h-4 w-4" />
+                            )}
+                          </button>
+                        )}
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-x-2 text-xs">
+                            <Slash className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+                            <span className="font-mono font-semibold text-ink">/{cmd.name}</span>
+                            <span aria-hidden="true" className="text-border-strong">·</span>
+                            <span className="text-ink-secondary">{cmd.description}</span>
+                          </div>
+                          <p className="text-xs text-ink-muted font-mono line-clamp-1 pl-5.5">
+                            {cmd.promptTemplate}
+                          </p>
                         </div>
-                        <p className="text-xs text-ink-muted font-mono line-clamp-1 pl-5.5">
-                          {cmd.promptTemplate}
-                        </p>
                       </div>
-                    </div>
 
-                    {!deleteMode && (
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => openEditPluginForm(cmd)}
-                          className="p-1.5 rounded-sm text-ink-muted hover:text-ink hover:bg-elevated"
-                          title="Edit"
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </button>
+                      {!deleteMode && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => openEditPluginForm(cmd)}
+                            className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:border-accent hover:bg-elevated transition-colors cursor-pointer"
+                            title="Edit"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* TAB 4: PERSONAS (SYSTEM PROMPT REFINEMENTS)                         */}
+      {/* =================================================================== */}
+      {activeTab === 'personas' && (
+        <div className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-ink-muted" />
+              <input
+                type="text"
+                value={personaSearch}
+                onChange={(e) => setPersonaSearch(e.target.value)}
+                placeholder="Filter personas..."
+                className="w-full rounded-sm border border-border-strong bg-canvas pl-8 pr-7 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors"
+              />
+              {personaSearch && (
+                <button
+                  type="button"
+                  onClick={() => setPersonaSearch('')}
+                  aria-label="Clear filter"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="text-xs text-ink-muted font-mono">
+              Shift+Tab in Workspace <span aria-hidden="true">·</span> Refines Build &amp; Plan system prompt
+            </div>
+          </div>
+
+          {personaFormOpen && (
+            <section className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 space-y-3 overflow-hidden">
+              <div className="flex items-center justify-between">
+                <h3 className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
+                  <KineticSlashes size="xs" />
+                  {editingPersonaId ? `Edit ${personaName}` : 'New Persona'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPersonaFormOpen(false);
+                    setEditingPersonaId(null);
+                  }}
+                  className="p-1 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:border-accent hover:bg-elevated transition-colors cursor-pointer"
+                  aria-label="Close"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <form onSubmit={(e) => void handleSavePersona(e)} className="space-y-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                  <div className="sm:col-span-4">
+                    <label className="block text-[11px] text-ink-muted mb-1">Persona Name</label>
+                    <input
+                      type="text"
+                      value={personaName}
+                      onChange={(e) => setPersonaName(e.target.value)}
+                      placeholder="e.g. NetAdmin"
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-5">
+                    <label className="block text-[11px] text-ink-muted mb-1">Description</label>
+                    <input
+                      type="text"
+                      value={personaDesc}
+                      onChange={(e) => setPersonaDesc(e.target.value)}
+                      placeholder="Short domain focus"
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="block text-[11px] text-ink-muted mb-1">Preferred Model</label>
+                    <select
+                      value={personaModel}
+                      onChange={(e) => setPersonaModel(e.target.value)}
+                      className="w-full rounded-sm border border-border-strong bg-canvas px-2 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                    >
+                      <option value="">Keep active model</option>
+                      {modelAliases.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-ink-muted mb-1">
+                    System Prompt Refinement (layered onto Build or Plan without changing mode)
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={personaPrompt}
+                    onChange={(e) => setPersonaPrompt(e.target.value)}
+                    placeholder='e.g. "You are a senior UNIX-agnostic network administrator specializing in BSD (pf, ifconfig), Linux (nftables, iproute2), WireGuard, and DNS..."'
+                    className="w-full rounded-sm border border-border-strong bg-canvas px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none resize-y"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPersonaFormOpen(false);
+                      setEditingPersonaId(null);
+                    }}
+                    className="rounded-sm border border-border-strong bg-canvas px-3 py-1 text-xs font-medium text-ink-secondary hover:border-accent hover:text-ink transition-colors cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingPersona || !personaName.trim() || !personaPrompt.trim()}
+                    className="kinetic-btn bg-accent px-3.5 py-1 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
+                  >
+                    Save
+                  </button>
+                </div>
+              </form>
+            </section>
+          )}
+
+          {filteredPersonas.length === 0 ? (
+            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface px-4 py-8 text-center text-xs text-ink-muted overflow-hidden">
+              {personas.length === 0
+                ? 'No personas configured.'
+                : 'No personas match your filter.'}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {filteredPersonas.map((persona) => {
+                const isCustom = !persona.builtIn;
+                const isSelected = deleteMode && isCustom && selectedDeleteKeys.has(persona.id);
+                return (
+                  <div
+                    key={persona.id}
+                    onClick={
+                      deleteMode && isCustom
+                        ? () => toggleDeleteSelection(persona.id)
+                        : undefined
+                    }
+                    className={`kinetic-card rounded-sm border overflow-hidden transition-colors ${
+                      deleteMode
+                        ? isCustom
+                          ? isSelected
+                            ? 'border-status-err/75 bg-status-err/8 cursor-pointer'
+                            : 'border-border-subtle bg-surface hover:border-status-err/50 cursor-pointer'
+                          : 'border-border-subtle bg-surface opacity-45'
+                        : 'border-border-subtle bg-surface hover:border-accent'
+                    }`}
+                  >
+                    <div className="px-4 py-3 flex items-start justify-between gap-4">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        {deleteMode && (
+                          isCustom ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleDeleteSelection(persona.id);
+                              }}
+                              aria-label={`Select ${persona.name} for deletion`}
+                              className={`mt-0.5 shrink-0 transition-colors ${
+                                isSelected ? 'text-status-err' : 'text-ink-muted hover:text-status-err'
+                              }`}
+                            >
+                              {isSelected ? (
+                                <CheckSquare className="h-4 w-4" />
+                              ) : (
+                                <Square className="h-4 w-4" />
+                              )}
+                            </button>
+                          ) : (
+                            <span className="mt-0.5 w-4 h-4 shrink-0" aria-hidden="true" />
+                          )
+                        )}
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-x-2 text-xs">
+                            <UserCog className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+                            <span className="font-semibold text-ink">{persona.name}</span>
+                            <span aria-hidden="true" className="text-border-strong">·</span>
+                            <span className="font-mono text-[11px] text-ink-muted">
+                              {persona.builtIn ? 'built-in' : 'custom'}
+                            </span>
+                            {persona.modelAlias && (
+                              <>
+                                <span aria-hidden="true" className="text-border-strong">·</span>
+                                <span className="font-mono text-[11px] text-ink-muted">
+                                  {persona.modelAlias}
+                                </span>
+                              </>
+                            )}
+                            <span aria-hidden="true" className="text-border-strong">·</span>
+                            <span className="text-ink-secondary">{persona.description}</span>
+                          </div>
+                          <p className="text-xs text-ink-muted font-mono line-clamp-2 pl-5.5">
+                            {persona.systemPrompt}
+                          </p>
+                        </div>
                       </div>
-                    )}
+
+                      {!deleteMode && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => openEditPersonaForm(persona)}
+                            className="p-1.5 rounded-sm border border-transparent text-ink-muted hover:text-ink hover:border-accent hover:bg-elevated transition-colors cursor-pointer"
+                            title={`Edit ${persona.name}`}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 );
               })}

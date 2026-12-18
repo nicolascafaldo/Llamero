@@ -1,8 +1,20 @@
-import React from 'react';
-import { ArrowRight, ArrowUpRight, Download, Terminal } from 'lucide-react';
+import React, { useState } from 'react';
+import {
+  ArrowRight,
+  ArrowUpRight,
+  Code2,
+  Cpu,
+  Download,
+  FileCode2,
+  Network,
+  ShieldCheck,
+  Terminal,
+  UserCog,
+  Wrench,
+} from 'lucide-react';
 import { THEMES, type ThemeId } from '../../src/themes/theme';
 import { KineticSlashes, LlameroIcon } from '../../src/components/LlameroMark';
-import { SITE_IMAGES, BUNDLED_MCP_SERVERS } from '../siteData';
+import { BUILT_IN_PERSONAS, BUNDLED_MCP_SERVERS, SITE_IMAGES } from '../siteData';
 import { SiteMedia } from '../components/SiteMedia';
 import { CodeBlock } from '../components/CodeBlock';
 import type { PublicDownloadsPayload, SitePageId } from '../types';
@@ -17,7 +29,7 @@ interface OverviewPageProps {
 
 const FEATURED_THEMES: ThemeId[] = [
   'free-intelligence',
-  'llamero-light',
+  'local-light',
   'cluster-amber',
   'bedrock',
   'grand-prix',
@@ -26,6 +38,8 @@ const FEATURED_THEMES: ThemeId[] = [
   'tokyo-night',
 ];
 
+type PersonaGroupFilter = 'all' | 'systems-hardware' | 'engineering-reasoning' | 'creative-strategy';
+
 export function OverviewPage({
   themeId,
   onSelectTheme,
@@ -33,35 +47,49 @@ export function OverviewPage({
   onOpenStudio,
   meta,
 }: OverviewPageProps) {
+  const [personaFilter, setPersonaFilter] = useState<PersonaGroupFilter>('all');
+
   const mcpCount = meta?.stats.mcpCount ?? BUNDLED_MCP_SERVERS.length;
   const pluginCount = meta?.stats.pluginCount ?? 49;
   const builtinToolCount = meta?.stats.builtinToolCount ?? 10;
 
+  const filteredPersonas = BUILT_IN_PERSONAS.filter((p) => {
+    if (personaFilter === 'all') return true;
+    if (personaFilter === 'systems-hardware') {
+      return p.domain === 'Systems' || p.domain === 'Hardware' || p.domain === 'Sciences';
+    }
+    if (personaFilter === 'engineering-reasoning') {
+      return p.domain === 'Engineering' || p.domain === 'Reasoning';
+    }
+    return p.domain === 'Creative' || p.domain === 'Strategy';
+  });
+
   return (
     <div className="space-y-24 pb-24">
-      {/* Hero Section — Balanced 12-column split + full-width spec bar below */}
+      {/* Hero Section — Clear Product Purpose & Immediate Context */}
       <section className="pt-12 sm:pt-16 lg:pt-20">
         <div className="max-w-7xl mx-auto px-6 sm:px-8">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
             <div className="lg:col-span-6 flex flex-col justify-between gap-8">
               <div className="space-y-6">
                 <div className="flex items-center gap-2.5 text-xs font-mono text-ink-muted">
-                  <span>Local-First Coding Harness</span>
+                  <span>Sovereign AI Workstation</span>
                   <span aria-hidden="true">/</span>
-                  <span>llama.cpp Model Daemon</span>
+                  <span>llama.cpp Studio &amp; Proxy</span>
                   <span aria-hidden="true">/</span>
                   <span>Apache 2.0</span>
                 </div>
 
-                <h1 className="kinetic-heading text-balance text-[clamp(2.4rem,4.4vw,3.9rem)] leading-[1.04] text-ink">
-                  Local intelligence, built on bare metal.
+                <h1 className="kinetic-heading text-balance text-[clamp(2.4rem,4.4vw,3.85rem)] leading-[1.04] text-ink">
+                  Your entire local AI workstation—on hardware you own.
                 </h1>
 
                 <p className="text-base sm:text-[17px] text-ink-secondary leading-relaxed max-w-xl">
-                  Llamero is a config-driven llama.cpp daemon, OpenAI and Ollama API proxy, and
-                  governed Plan-and-Build coding studio. Pull GGUF weights from Hugging Face, hot-swap
-                  models on demand with automatic idle VRAM unloading, and orchestrate local agents
-                  with 13 MCP servers—entirely on hardware you own.
+                  Llamero turns a Linux or macOS machine into a complete self-hosted AI studio and
+                  model server. Pull and security-scan GGUF weights from Hugging Face, hot-swap
+                  local models with automatic idle VRAM unloading, work alongside 17 specialist
+                  coding and engineering personas with human-gated approvals, and reach your GPU box
+                  privately over WireGuard or Tor—with zero cloud lock-in or telemetry.
                 </p>
               </div>
 
@@ -78,20 +106,20 @@ export function OverviewPage({
 
                   <button
                     type="button"
-                    onClick={() => onNavigate('philosophy')}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-ink hover:text-accent transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    onClick={onOpenStudio}
+                    className="inline-flex items-center gap-1.5 border border-border-strong bg-surface px-5 py-3 text-sm font-medium text-ink hover:border-accent hover:text-accent transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <span>Read the Doctrine</span>
-                    <ArrowRight className="h-4 w-4" />
+                    <span>Open Live Studio</span>
+                    <ArrowUpRight className="h-4 w-4" />
                   </button>
 
                   <button
                     type="button"
-                    onClick={onOpenStudio}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-ink-muted hover:text-ink transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    onClick={() => onNavigate('philosophy')}
+                    className="inline-flex items-center gap-1.5 px-2 py-2 text-sm font-medium text-ink-muted hover:text-ink transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <span>Open Live Studio</span>
-                    <ArrowUpRight className="h-4 w-4" />
+                    <span>Read the Doctrine</span>
+                    <ArrowRight className="h-4 w-4" />
                   </button>
                 </div>
 
@@ -117,14 +145,14 @@ export function OverviewPage({
               <SiteMedia
                 src={SITE_IMAGES.heroWorkstation}
                 alt="Custom matte-charcoal bare-metal Linux workstation running Llamero locally"
-                caption="Bare-metal llama.cpp supervision · Vulkan, CUDA, ROCm, SYCL, Metal, and OpenBLAS"
+                caption="Bare-metal llama.cpp runtime · Vulkan, CUDA, ROCm, SYCL, Metal, and OpenBLAS"
                 aspectClass="aspect-video lg:aspect-auto lg:h-full min-h-[260px]"
                 className="w-full flex flex-col justify-between"
               />
             </div>
           </div>
 
-          {/* Full-width 4-Column Hardware & Suite Specification Strip */}
+          {/* Full-width 4-Column Capability & Architecture Specification Strip */}
           <div className="mt-10 grid grid-cols-2 lg:grid-cols-4 border border-border-subtle bg-surface divide-y sm:divide-y-0 sm:divide-x divide-border-subtle">
             <div className="p-5 sm:p-6">
               <div className="font-mono text-2xl sm:text-3xl font-semibold text-ink tabular-nums">
@@ -136,18 +164,18 @@ export function OverviewPage({
             </div>
             <div className="p-5 sm:p-6">
               <div className="font-mono text-2xl sm:text-3xl font-semibold text-ink tabular-nums">
-                {mcpCount} MCP Servers
+                {BUILT_IN_PERSONAS.length} Personas
               </div>
               <div className="mt-1 text-xs text-ink-muted">
-                Pre-wired local stdio &amp; OAuth 2.1 remote bridges
+                Systems, CAD/Fab, RF, Security, Creative &amp; custom
               </div>
             </div>
             <div className="p-5 sm:p-6">
               <div className="font-mono text-2xl sm:text-3xl font-semibold text-ink tabular-nums">
-                {pluginCount} Skills
+                {mcpCount} MCPs · {pluginCount} Skills
               </div>
               <div className="mt-1 text-xs text-ink-muted">
-                {builtinToolCount} built-in tools · drop-in SKILL.md plugins
+                {builtinToolCount} built-in tools · drop-in scripts &amp; OAuth 2.1
               </div>
             </div>
             <div className="p-5 sm:p-6">
@@ -155,20 +183,20 @@ export function OverviewPage({
                 127.0.0.1
               </div>
               <div className="mt-1 text-xs text-ink-muted">
-                Loopback default · zero telemetry · plain-text configs
+                GGUF security scan · WireGuard &amp; Tor tunnels
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      {/* Core Capabilities — Asymmetric Editorial Bento Grid */}
+      {/* Inside the Studio — Six Integrated Capabilities Reflecting the Real App */}
       <section className="max-w-7xl mx-auto px-6 sm:px-8 space-y-10">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-border-subtle pb-6">
-          <div className="space-y-2">
-            <div className="text-xs font-mono text-ink-muted">Core Architecture</div>
+          <div className="space-y-2 max-w-2xl">
+            <div className="text-xs font-mono text-ink-muted">Inside the Application</div>
             <h2 className="kinetic-heading text-2xl sm:text-3xl text-ink text-balance">
-              Four engines unified in one local binary footprint.
+              Everything you need to run local models and govern real agent work.
             </h2>
           </div>
           <button
@@ -181,53 +209,92 @@ export function OverviewPage({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Card 01 — Wide Primary */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* Card 01 — Governed Workspace & Mission Control */}
           <article className="kinetic-card lg:col-span-7 border border-border-subtle bg-surface p-7 sm:p-8 flex flex-col justify-between gap-8">
             <div className="space-y-4">
-              <div className="flex items-center gap-2.5 text-xs font-mono text-ink-muted">
+              <div className="flex items-center gap-2 text-xs font-mono text-ink-muted">
+                <Code2 className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
                 <span className="tabular-nums">01</span>
                 <span aria-hidden="true">/</span>
-                <span>models.yaml · llama-server supervisor</span>
+                <span>Plan · Approve · Build · Mission Control</span>
               </div>
               <h3 className="kinetic-heading text-xl sm:text-2xl text-ink">
-                01. Config-Driven llama.cpp Daemon
+                01. Governed Coding Workspace &amp; Live Browser Preview
               </h3>
               <p className="text-sm sm:text-[15px] text-ink-secondary leading-relaxed">
-                Define every local model alias with explicit GPU offload layers, quantized KV caches
-                (q8_0, q4_0, bf16), flash attention, RoPE/YaRN context scaling, MoE tensor overrides,
-                speculative draft models, and numactl or taskset CPU pinning. Idle models automatically
-                receive SIGTERM after keepAliveSec, freeing VRAM cleanly without stale processes.
+                Start in read-only Plan mode to inspect codebases and draft reviewable
+                implementation plans, attach inline comments to plans or git diffs, and approve
+                Build mode when you are ready to mutate files. Run parallel sessions in Mission
+                Control, inspect rendered UI inside the built-in browser preview, and gate every
+                read, edit, shell command, and MCP call through explicit rules.
               </p>
             </div>
             <div className="pt-4 border-t border-border-subtle flex flex-wrap items-center justify-between gap-4 text-xs font-mono text-ink-muted">
-              <span>Exports to llama-swap YAML &amp; systemd units</span>
+              <span>AGENTS.md memory · context compaction · Assurance &amp; Cleanroom modes</span>
               <button
                 type="button"
-                onClick={() => onNavigate('docs', 'models-yaml')}
+                onClick={() => onNavigate('docs', 'workspace-modes')}
                 className="text-ink hover:text-accent transition-colors inline-flex items-center gap-1 cursor-pointer"
               >
-                <span>models.yaml Reference</span>
+                <span>Workspace Guide</span>
                 <ArrowUpRight className="h-3.5 w-3.5" />
               </button>
             </div>
           </article>
 
-          {/* Card 02 — Focused */}
+          {/* Card 02 — Hugging Face Hub & GGUF Security */}
           <article className="kinetic-card lg:col-span-5 border border-border-subtle bg-surface p-7 sm:p-8 flex flex-col justify-between gap-8">
             <div className="space-y-4">
-              <div className="flex items-center gap-2.5 text-xs font-mono text-ink-muted">
+              <div className="flex items-center gap-2 text-xs font-mono text-ink-muted">
+                <ShieldCheck className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
                 <span className="tabular-nums">02</span>
                 <span aria-hidden="true">/</span>
-                <span>OpenAI v1 · Ollama shims</span>
+                <span>Hugging Face Hub · Static Weight Inspection</span>
               </div>
               <h3 className="kinetic-heading text-xl sm:text-2xl text-ink">
-                02. Auto-Swapping API Proxy
+                02. GGUF Pulling &amp; Pre-Load Security Scanning
               </h3>
               <p className="text-sm sm:text-[15px] text-ink-secondary leading-relaxed">
-                Point any OpenAI SDK, editor extension, or CLI client at localhost:3000/v1. Requests
-                transparently load or swap the requested GGUF preset, stream SSE tokens with zero
-                buffering, capture live tok/s timings, and route external OAuth providers when needed.
+                Search Hugging Face GGUF repositories, check quantization sizes and estimated VRAM
+                against your hardware, and pull weights directly to disk or register instant{' '}
+                <code className="font-mono text-xs text-ink">-hf</code> entries. Before weights load,
+                Llamero’s static GGUF scanner checks headers, metadata bounds, Jinja chat templates,
+                and file tails for tampering.
+              </p>
+            </div>
+            <div className="pt-4 border-t border-border-subtle flex items-center justify-between gap-4 text-xs font-mono text-ink-muted">
+              <span>Verified · Warning · Blocked verdicts</span>
+              <button
+                type="button"
+                onClick={() => onNavigate('docs', 'huggingface')}
+                className="text-ink hover:text-accent transition-colors inline-flex items-center gap-1 cursor-pointer"
+              >
+                <span>GGUF Security Docs</span>
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </article>
+
+          {/* Card 03 — Config-Driven llama.cpp Daemon & Proxy */}
+          <article className="kinetic-card lg:col-span-5 border border-border-subtle bg-surface p-7 sm:p-8 flex flex-col justify-between gap-8">
+            <div className="space-y-4">
+              <div className="flex items-center gap-2 text-xs font-mono text-ink-muted">
+                <Cpu className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+                <span className="tabular-nums">03</span>
+                <span aria-hidden="true">/</span>
+                <span>models.yaml · OpenAI v1 · Ollama Shim</span>
+              </div>
+              <h3 className="kinetic-heading text-xl sm:text-2xl text-ink">
+                03. Auto-Swapping llama.cpp Engine &amp; API Proxy
+              </h3>
+              <p className="text-sm sm:text-[15px] text-ink-secondary leading-relaxed">
+                Configure GPU layer offload, KV-cache quantization, flash attention, RoPE/YaRN
+                scaling, MoE tensor overrides, and NUMA/CPU pinning in plain-text{' '}
+                <code className="font-mono text-xs text-ink">models.yaml</code>. Point any IDE,
+                CLI, or SDK at <code className="font-mono text-xs text-ink">localhost:3000/v1</code>{' '}
+                for transparent model swapping, idle VRAM unloading, and optional OAuth remote
+                provider routing.
               </p>
             </div>
             <div className="pt-4 border-t border-border-subtle flex items-center justify-between gap-4 text-xs font-mono text-ink-muted">
@@ -237,62 +304,36 @@ export function OverviewPage({
                 onClick={() => onNavigate('docs', 'api-proxy')}
                 className="text-ink hover:text-accent transition-colors inline-flex items-center gap-1 cursor-pointer"
               >
-                <span>API Docs</span>
+                <span>Proxy &amp; YAML Docs</span>
                 <ArrowUpRight className="h-3.5 w-3.5" />
               </button>
             </div>
           </article>
 
-          {/* Card 03 — Focused */}
-          <article className="kinetic-card lg:col-span-5 border border-border-subtle bg-surface p-7 sm:p-8 flex flex-col justify-between gap-8">
-            <div className="space-y-4">
-              <div className="flex items-center gap-2.5 text-xs font-mono text-ink-muted">
-                <span className="tabular-nums">03</span>
-                <span aria-hidden="true">/</span>
-                <span>Plan · Approve · Build</span>
-              </div>
-              <h3 className="kinetic-heading text-xl sm:text-2xl text-ink">
-                03. Governed Coding Workspace
-              </h3>
-              <p className="text-sm sm:text-[15px] text-ink-secondary leading-relaxed">
-                Inspect code in read-only Plan mode, comment inline on generated implementation plans
-                and git diffs, then approve transition into Build mode. Fine-grained read, edit, shell,
-                and MCP approval rules keep every destructive command human-verified.
-              </p>
-            </div>
-            <div className="pt-4 border-t border-border-subtle flex items-center justify-between gap-4 text-xs font-mono text-ink-muted">
-              <span>AGENTS.md · Assurance &amp; Cleanroom modes</span>
-              <button
-                type="button"
-                onClick={() => onNavigate('philosophy')}
-                className="text-ink hover:text-accent transition-colors inline-flex items-center gap-1 cursor-pointer"
-              >
-                <span>Read Modes</span>
-                <ArrowUpRight className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </article>
-
-          {/* Card 04 — Wide Secondary */}
+          {/* Card 04 — Extensible Tooling Suite */}
           <article className="kinetic-card lg:col-span-7 border border-border-subtle bg-surface p-7 sm:p-8 flex flex-col justify-between gap-8">
             <div className="space-y-4">
-              <div className="flex items-center gap-2.5 text-xs font-mono text-ink-muted">
+              <div className="flex items-center gap-2 text-xs font-mono text-ink-muted">
+                <Wrench className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
                 <span className="tabular-nums">04</span>
                 <span aria-hidden="true">/</span>
-                <span>llamero.jsonc · ./extensions</span>
+                <span>llamero.jsonc · MCPs · Tools · Skills · Personas</span>
               </div>
               <h3 className="kinetic-heading text-xl sm:text-2xl text-ink">
-                04. Single-Source Extensions &amp; MCP Suite
+                04. Unified Tooling Suite &amp; Drop-In Extensions
               </h3>
               <p className="text-sm sm:text-[15px] text-ink-secondary leading-relaxed">
+                Manage every capability from one Tooling console backed by{' '}
+                <code className="font-mono text-xs text-ink">llamero.jsonc</code> and local folders.
                 Ships pre-wired with {mcpCount} MCP servers—including deterministic code safety
-                scanning, hardware device onboarding, manufacturing compute, multi-agent swarm,
-                ComfyUI, GitHub, GitLab, Firebase, and Onshape CAD—plus {pluginCount} modular
-                SKILL.md plugins and drop-in shell, Python, or Node custom tools.
+                scanning, hardware device onboarding, CAD/manufacturing compute, multi-agent swarm,
+                ComfyUI, GitHub, GitLab, Firebase, and Onshape—plus {pluginCount} modular{' '}
+                <code className="font-mono text-xs text-ink">SKILL.md</code> plugins and drop-in
+                shell, Python, or Node custom tools.
               </p>
             </div>
             <div className="pt-4 border-t border-border-subtle flex flex-wrap items-center justify-between gap-4 text-xs font-mono text-ink-muted">
-              <span>Drop scripts into ./extensions/tools &amp; rescan live</span>
+              <span>Drop scripts into ./extensions/tools &amp; reload live</span>
               <button
                 type="button"
                 onClick={() => onNavigate('docs', 'extensions')}
@@ -303,6 +344,138 @@ export function OverviewPage({
               </button>
             </div>
           </article>
+
+          {/* Card 05 — Private Networking & Tunnels */}
+          <article className="kinetic-card lg:col-span-6 border border-border-subtle bg-surface p-7 sm:p-8 flex flex-col justify-between gap-8">
+            <div className="space-y-4">
+              <div className="flex items-center gap-2 text-xs font-mono text-ink-muted">
+                <Network className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+                <span className="tabular-nums">05</span>
+                <span aria-hidden="true">/</span>
+                <span>WireGuard · Tor Bridges · VPN Profiles</span>
+              </div>
+              <h3 className="kinetic-heading text-xl sm:text-2xl text-ink">
+                05. Private Remote Access Without Opening Ports
+              </h3>
+              <p className="text-sm sm:text-[15px] text-ink-secondary leading-relaxed">
+                Llamero stays bound to loopback by default. When you want to use your home GPU
+                workstation from a laptop or phone, provision authorized WireGuard peers with
+                scannable QR codes, configure Tor hidden services and bridges, or route outbound
+                Hugging Face pulls through a dedicated VPN profile—directly inside Settings.
+              </p>
+            </div>
+            <div className="pt-4 border-t border-border-subtle flex items-center justify-between gap-4 text-xs font-mono text-ink-muted">
+              <span>Encrypted peer provisioning · zero public exposure</span>
+              <button
+                type="button"
+                onClick={() => onNavigate('docs', 'private-networking')}
+                className="text-ink hover:text-accent transition-colors inline-flex items-center gap-1 cursor-pointer"
+              >
+                <span>Networking Docs</span>
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </article>
+
+          {/* Card 06 — Plain-Text Truth & Portable Exports */}
+          <article className="kinetic-card lg:col-span-6 border border-border-subtle bg-surface p-7 sm:p-8 flex flex-col justify-between gap-8">
+            <div className="space-y-4">
+              <div className="flex items-center gap-2 text-xs font-mono text-ink-muted">
+                <FileCode2 className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+                <span className="tabular-nums">06</span>
+                <span aria-hidden="true">/</span>
+                <span>Zero Lock-In · Native Desktop &amp; systemd</span>
+              </div>
+              <h3 className="kinetic-heading text-xl sm:text-2xl text-ink">
+                06. Plain-Text Manifests &amp; Portable Exports
+              </h3>
+              <p className="text-sm sm:text-[15px] text-ink-secondary leading-relaxed">
+                No hidden databases or cloud-synced config blobs. Every model preset, MCP server,
+                permission rule, and persona lives in readable files you can commit to git or copy
+                between rigs. Run Llamero as a web studio, an offline Electron desktop app, or a
+                persistent <code className="font-mono text-xs text-ink">systemd --user</code>{' '}
+                daemon—and export directly to <code className="font-mono text-xs text-ink">llama-swap</code>{' '}
+                YAML anytime.
+              </p>
+            </div>
+            <div className="pt-4 border-t border-border-subtle flex items-center justify-between gap-4 text-xs font-mono text-ink-muted">
+              <span>models.yaml · llamero.jsonc · llama-swap export</span>
+              <button
+                type="button"
+                onClick={() => onNavigate('docs', 'desktop-systemd')}
+                className="text-ink hover:text-accent transition-colors inline-flex items-center gap-1 cursor-pointer"
+              >
+                <span>Deployment Docs</span>
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      {/* Specialist Personas Showcase — Real Multi-Disciplinary Purpose */}
+      <section className="max-w-7xl mx-auto px-6 sm:px-8 space-y-8">
+        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 border-b border-border-subtle pb-6">
+          <div className="space-y-2 max-w-2xl">
+            <div className="flex items-center gap-2 text-xs font-mono text-ink-muted">
+              <UserCog className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+              <span>Built for Real Engineering &amp; Creative Work · Shift+Tab in Workspace</span>
+            </div>
+            <h2 className="kinetic-heading text-2xl sm:text-3xl text-ink text-balance">
+              {BUILT_IN_PERSONAS.length} built-in specialist personas—plus your own.
+            </h2>
+            <p className="text-sm sm:text-[15px] text-ink-secondary leading-relaxed">
+              Llamero goes beyond generic web-app chat. Refine Plan or Build sessions instantly with
+              domain-hardened system prompts tailored for UNIX/BSD networking, low-level silicon,
+              CNC/CAD fabrication, RF engineering, physics, adversarial security, and creative
+              direction—or pin custom personas to specific local models.
+            </p>
+          </div>
+
+          <div className="inline-flex flex-wrap items-center border border-border-subtle bg-surface p-1 gap-1 self-start">
+            {(
+              [
+                { id: 'all', label: `All (${BUILT_IN_PERSONAS.length})` },
+                { id: 'systems-hardware', label: 'Systems & Hardware' },
+                { id: 'engineering-reasoning', label: 'Code & Reasoning' },
+                { id: 'creative-strategy', label: 'Creative & Strategy' },
+              ] as const
+            ).map((tab) => {
+              const active = personaFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setPersonaFilter(tab.id)}
+                  className={`px-3 py-1.5 text-xs font-mono transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    active
+                      ? 'bg-elevated text-ink font-semibold'
+                      : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          {filteredPersonas.map((persona) => (
+            <div
+              key={persona.name}
+              className="kinetic-card border border-border-subtle bg-surface px-4 py-3.5 flex flex-col justify-between gap-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2 font-mono text-xs font-semibold text-ink">
+                  <UserCog className="h-3.5 w-3.5 text-accent-secondary shrink-0" />
+                  <span>{persona.name}</span>
+                </span>
+                <span className="font-mono text-[11px] text-ink-muted">{persona.domain}</span>
+              </div>
+              <p className="text-xs text-ink-secondary leading-relaxed">{persona.focus}</p>
+            </div>
+          ))}
         </div>
       </section>
 
@@ -380,8 +553,9 @@ llamero`}
               </h2>
               <p className="text-sm text-ink-secondary leading-relaxed">
                 Llamero ships with {THEMES.length} hand-tuned dark and light studio themes, including
-                signature custom SVG emblems for free-intelligence, grand-prix, cluster-amber,
-                bedrock, and acidwave-69. Your choice persists immediately into the live Studio app.
+                custom SVG emblems for free-intelligence, grand-prix, cluster-amber, bedrock,
+                acidwave-69, and tokyo-night. Your choice persists immediately into the live Studio
+                app.
               </p>
             </div>
 
@@ -406,10 +580,10 @@ llamero`}
                   key={option.id}
                   type="button"
                   onClick={() => onSelectTheme(option.id)}
-                  className={`text-left border px-4 py-3 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                  className={`kinetic-card text-left border px-4 py-3 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
                     active
                       ? 'border-accent bg-elevated text-ink'
-                      : 'border-border-subtle bg-canvas/60 text-ink-secondary hover:border-border-strong hover:text-ink'
+                      : 'border-border-subtle bg-canvas/60 text-ink-secondary hover:border-accent hover:text-ink'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -446,8 +620,8 @@ llamero`}
               Keep your weights, prompts, and tooling under your roof.
             </h2>
             <p className="text-sm sm:text-base text-ink-secondary">
-              Download the pre-built offline bundle, inspect the Fedora 45 installer script, or enter
-              the running Llamero Studio immediately.
+              Download the standalone offline bundle, inspect the Fedora 45 GPU installer script, or
+              step directly into the live Llamero Studio.
             </p>
           </div>
 

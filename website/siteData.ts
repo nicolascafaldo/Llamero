@@ -160,6 +160,26 @@ export const BUNDLED_MCP_SERVERS = [
   },
 ];
 
+export const BUILT_IN_PERSONAS = [
+  { name: 'Explore', domain: 'Engineering', focus: 'Fast read-only repository mapping and cross-file dependency tracing.' },
+  { name: 'Reviewer', domain: 'Engineering', focus: 'Strict code review for correctness, edge cases, and security regressions.' },
+  { name: 'LowLevel', domain: 'Systems', focus: 'C, C++, Rust, assembly, memory layouts, ABI details, and kernel debugging.' },
+  { name: 'SysAdmin', domain: 'Systems', focus: 'UNIX & Linux host administration, systemd, storage, shells, and recovery.' },
+  { name: 'NetAdmin', domain: 'Systems', focus: 'UNIX-agnostic routing, firewalls, WireGuard, BGP/OSPF, and packet diagnostics.' },
+  { name: 'CompEngineer', domain: 'Hardware', focus: 'Digital logic, Verilog/VHDL, CPU architecture, timing, and embedded silicon.' },
+  { name: 'FabEngineer', domain: 'Hardware', focus: 'CAD/CAM, CNC metallurgy, 3D printing polymers, tolerances, and injection molding.' },
+  { name: 'Phreak', domain: 'Hardware', focus: 'RF engineering, antennas, SDR, link budgets, modulation, and spectrum analysis.' },
+  { name: 'Physicist', domain: 'Sciences', focus: 'First-principles mechanics, electromagnetism, thermodynamics, and modeling.' },
+  { name: 'Paranoid', domain: 'Reasoning', focus: 'Adversarial threat modeling, trust boundaries, supply-chain hardening, and abuse cases.' },
+  { name: 'Skeptic', domain: 'Reasoning', focus: 'Challenges hidden assumptions, tests falsifiability, and audits evidence chains.' },
+  { name: 'FreeThinker', domain: 'Reasoning', focus: 'Lateral problem framing, unconventional tradeoffs, and cross-domain synthesis.' },
+  { name: 'Tutor', domain: 'Reasoning', focus: 'Step-by-step Socratic explanations that build intuition instead of skipping to answers.' },
+  { name: 'GameDev', domain: 'Creative', focus: 'Game loops, shaders, ECS architecture, physics feel, and real-time frame budgets.' },
+  { name: 'AudioEngineer', domain: 'Creative', focus: 'DSP pipelines, acoustics, mixing/mastering, synthesis, and low-latency audio.' },
+  { name: 'ArtDirector', domain: 'Creative', focus: 'Visual hierarchy, typography, composition, color systems, and art direction.' },
+  { name: 'CEO', domain: 'Strategy', focus: 'Product scope, unit economics, prioritization, risk tradeoffs, and execution clarity.' },
+] as const;
+
 export const OPERATIONAL_MODES = [
   {
     id: 'assurance',
@@ -216,19 +236,19 @@ export const DOCTRINE_TENETS = [
   },
   {
     index: '02',
-    title: 'Bare-Metal Sovereignty',
+    title: 'Bare-Metal Sovereignty & Private Tunnels',
     summary:
-      'Compile directly for your silicon, bind to loopback by default, and keep weights, prompts, and context strictly on hardware you own.',
+      'Compile directly for your silicon, bind to loopback by default, and reach your workstation remotely only through encrypted tunnels you control.',
     detail:
-      'The Fedora 45 installer probes your PCI bus, Vulkan ICDs, CUDA toolchain, ROCm stacks, and SYCL drivers—then builds llama-server natively with RPATH isolation so backend libraries never clash. Idle VRAM unloads automatically when sessions pause, returning your GPU to graphics or another workload without manual babysitting.',
+      'The Fedora 45 installer probes your PCI bus, Vulkan ICDs, CUDA toolchain, ROCm stacks, and SYCL drivers—then builds llama-server natively with RPATH isolation so backend libraries never clash. Idle VRAM unloads automatically when sessions pause, and built-in WireGuard, Tor, and VPN controls let you access your GPU box remotely without exposing raw ports.',
   },
   {
     index: '03',
     title: 'Deterministic Tools First, Models Second',
     summary:
-      'Language models propose and reason; deterministic binaries scan, hash, diff, lint, and verify.',
+      'Language models propose and reason; deterministic binaries inspect weights, scan code, hash artifacts, diff patches, and verify outcomes.',
     detail:
-      'Across the bundled extensions suite, static code safety scanners, plugin frontmatter validators, git diff engines, and manufacturing compute modules execute deterministically before a claim is accepted. When a measurement does not exist, Llamero doctrine requires labeling it unknown rather than fabricating confidence.',
+      'Before a downloaded GGUF ever enters VRAM, Llamero’s static GGUF security scanner inspects headers, metadata bounds, Jinja chat templates, and file tails for tampering or injection payloads. Across the workspace and bundled MCP suite, static scanners, validators, git diff engines, and manufacturing compute modules execute deterministically before claims are accepted.',
   },
   {
     index: '04',
@@ -254,8 +274,8 @@ export const DOC_CHAPTERS: DocChapter[] = [
     index: '01',
     title: 'Quickstart & Installation',
     summary:
-      'Go from a fresh Linux workstation or source checkout to a running llama.cpp daemon, OpenAI proxy, and local coding workspace.',
-    readTime: '4 min read',
+      'Install Llamero and compile llama-server natively on macOS, Arch Linux, Debian/Proxmox, openSUSE, RHEL/Fedora, or NixOS.',
+    readTime: '7 min read',
     blocks: [
       {
         type: 'paragraph',
@@ -263,32 +283,240 @@ export const DOC_CHAPTERS: DocChapter[] = [
       },
       {
         type: 'heading',
-        text: 'Automated Fedora 45 / Linux GPU Setup',
+        text: 'Install by Platform (macOS & Linux Distros)',
       },
       {
         type: 'paragraph',
-        text: 'The bundled setup-fedora45.sh script probes your GPUs and drivers, scrubs stale llama.cpp shared libraries to avoid backend symbol clashes, compiles llama-server and llama-cli from ggml-org/llama.cpp, configures .env and models.yaml, and installs a GNOME/KDE desktop launcher.',
+        text: 'Select your operating system or distribution below for native package dependencies, llama-server build or install steps, and Llamero startup commands. Every path points LLAMA_SERVER_BIN (in .env or models.yaml) to a natively accelerated llama-server binary.',
       },
       {
-        type: 'code',
-        language: 'bash',
-        filename: 'terminal',
-        text: `unzip -o llamero.zip -d ~
+        type: 'tabs',
+        title: 'Platform Installation Guide',
+        tabs: [
+          {
+            id: 'macos',
+            label: 'macOS',
+            meta: 'Apple Silicon (M1–M4) & Intel · Metal Unified Memory · Homebrew',
+            summary:
+              'On Apple Silicon, llama.cpp uses Apple Metal with unified memory out of the box—no separate VRAM copy required. Install dependencies with Homebrew, use brew’s llama.cpp binary or build from source with -DGGML_METAL=ON, then start Llamero.',
+            filename: 'macos-install.sh',
+            language: 'bash',
+            code: `# 1. Install Xcode Command Line Tools and Homebrew prerequisites
+xcode-select --install 2>/dev/null || true
+brew install node@22 cmake git python@3.12
+
+# 2A. Fast path: install prebuilt Metal-enabled llama-server via Homebrew
+brew install llama.cpp
+LLAMA_BIN="$(brew --prefix)/bin/llama-server"
+
+# 2B. Or compile llama-server directly from source with Metal enabled
+# git clone --depth 1 https://github.com/ggml-org/llama.cpp.git ~/.local/src/llama.cpp
+# cmake -S ~/.local/src/llama.cpp -B ~/.local/src/llama.cpp/build -DGGML_METAL=ON -DLLAMA_BUILD_SERVER=ON
+# cmake --build ~/.local/src/llama.cpp/build --config Release --target llama-server -j
+# LLAMA_BIN="$HOME/.local/src/llama.cpp/build/bin/llama-server"
+
+# 3. Extract Llamero, point it at llama-server, and launch
+unzip -o llamero.zip -d ~
+cd ~/llamero
+npm install --omit=dev
+printf 'PORT=3000\\nLLAMAD_HOST=127.0.0.1\\nLLAMA_SERVER_BIN=%s\\nMODELS_DIR=./models\\n' "$LLAMA_BIN" > .env
+
+# Start Studio + OpenAI proxy at http://127.0.0.1:3000 (or run: npm run desktop)
+npm start`,
+            notes: [
+              'Apple Silicon systems can set ngl: 99 in models.yaml to offload all layers into unified memory.',
+              'If macOS Gatekeeper prompts on Electron when running npm run desktop, install Electron locally via npm install --save-dev electron.',
+            ],
+          },
+          {
+            id: 'arch',
+            label: 'Arch Linux',
+            meta: 'pacman · Vulkan (RADV/ANV) · CUDA · ROCm · Rolling Release',
+            summary:
+              'Install build toolchains and Vulkan/GPU libraries via pacman, compile llama-server cleanly into ~/.local/bin with RPATH isolation (or install a llama.cpp-* package), and run Llamero.',
+            filename: 'arch-install.sh',
+            language: 'bash',
+            code: `# 1. Install base build tools, Node.js, Python, and Vulkan headers
+sudo pacman -Syu --needed base-devel cmake git nodejs npm python curl \\
+  vulkan-headers vulkan-icd-loader shaderc
+
+# Optional backend extras (pick the one matching your GPU):
+#   AMD Vulkan:   sudo pacman -S --needed vulkan-radeon
+#   Intel Vulkan: sudo pacman -S --needed vulkan-intel
+#   NVIDIA CUDA:  sudo pacman -S --needed cuda
+#   AMD ROCm:     sudo pacman -S --needed rocm-hip-sdk rocblas hipblas
+#   CPU OpenBLAS: sudo pacman -S --needed openblas
+
+# 2. Build llama-server (swap -DGGML_VULKAN=ON for -DGGML_CUDA=ON or -DGGML_HIP=ON)
+git clone --depth 1 https://github.com/ggml-org/llama.cpp.git ~/.local/src/llama.cpp
+cmake -S ~/.local/src/llama.cpp -B ~/.local/src/llama.cpp/build \\
+  -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DLLAMA_BUILD_SERVER=ON \\
+  -DCMAKE_INSTALL_PREFIX="$HOME/.local" -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib'
+cmake --build ~/.local/src/llama.cpp/build --target llama-server -j"$(nproc)"
+cmake --install ~/.local/src/llama.cpp/build
+
+# 3. Extract and start Llamero
+unzip -o llamero.zip -d ~
+cd ~/llamero
+npm install --omit=dev
+printf 'PORT=3000\\nLLAMAD_HOST=127.0.0.1\\nLLAMA_SERVER_BIN=%s/.local/bin/llama-server\\nMODELS_DIR=./models\\n' "$HOME" > .env
+npm start`,
+            notes: [
+              'If you prefer packaged binaries from the extra/AUR repos (such as llama.cpp-vulkan or llama.cpp-cuda), set LLAMA_SERVER_BIN=/usr/bin/llama-server.',
+              'Ensure your user belongs to the video and render groups (sudo usermod -aG video,render $USER) for Vulkan or ROCm /dev/kfd access.',
+            ],
+          },
+          {
+            id: 'debian-proxmox',
+            label: 'Debian / Proxmox',
+            meta: 'apt · Debian 12/13 · Ubuntu LTS · Proxmox VE VM & LXC',
+            summary:
+              'Works identically on Debian Bookworm/Trixie workstations, Ubuntu LTS, and Proxmox VE VMs or GPU-passthrough LXC containers. Keep Llamero bound to 127.0.0.1 and reach headless Proxmox nodes over WireGuard or SSH port forwarding.',
+            filename: 'debian-proxmox-install.sh',
+            language: 'bash',
+            code: `# 1. Install build tools, Python, and Vulkan dev headers (run inside Debian VM/LXC)
+sudo apt update
+sudo apt install -y git cmake build-essential pkg-config curl unzip \\
+  python3 python3-venv libcurl4-openssl-dev libvulkan-dev glslc
+
+# Optional: CPU OpenBLAS or NVIDIA CUDA toolkit
+#   CPU:  sudo apt install -y libopenblas-dev
+#   CUDA: install cuda-toolkit from NVIDIA's Debian repo
+
+# 2. Install Node.js 22 LTS (skip if Debian Trixie already provides Node 20+)
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs
+
+# 3. Compile llama-server (replace -DGGML_VULKAN=ON with -DGGML_CUDA=ON or -DGGML_BLAS=ON)
+git clone --depth 1 https://github.com/ggml-org/llama.cpp.git ~/.local/src/llama.cpp
+cmake -S ~/.local/src/llama.cpp -B ~/.local/src/llama.cpp/build \\
+  -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DLLAMA_BUILD_SERVER=ON \\
+  -DCMAKE_INSTALL_PREFIX="$HOME/.local" -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib'
+cmake --build ~/.local/src/llama.cpp/build --target llama-server -j"$(nproc)"
+cmake --install ~/.local/src/llama.cpp/build
+
+# 4. Extract and run Llamero
+unzip -o llamero.zip -d ~
+cd ~/llamero
+npm install --omit=dev
+printf 'PORT=3000\\nLLAMAD_HOST=127.0.0.1\\nLLAMA_SERVER_BIN=%s/.local/bin/llama-server\\nMODELS_DIR=./models\\n' "$HOME" > .env
+npm start`,
+            notes: [
+              'Proxmox LXC GPU passthrough: add dev0: /dev/dri/renderD128,gid=44 (and /dev/kfd for AMD ROCm or /dev/nvidia* for CUDA) in /etc/pve/lxc/<VMID>.conf, or assign the GPU to a Debian VM via PCIe VFIO.',
+              'For headless Proxmox nodes, keep LLAMAD_HOST=127.0.0.1 and connect from your laptop with ssh -L 3000:127.0.0.1:3000 user@proxmox-vm or configure a WireGuard peer in Settings -> Network & Tunnels.',
+            ],
+          },
+          {
+            id: 'opensuse',
+            label: 'openSUSE',
+            meta: 'zypper · Tumbleweed & Leap 15.6+ · Vulkan / CUDA / ROCm',
+            summary:
+              'Install compilers, Node.js 22, Vulkan headers, and shaderc via zypper, build llama-server natively against system graphics drivers, and launch Llamero.',
+            filename: 'opensuse-install.sh',
+            language: 'bash',
+            code: `# 1. Install build toolchain, Node.js, Python, and Vulkan SDK via zypper
+sudo zypper refresh
+sudo zypper install -y git cmake gcc-c++ unzip curl python3 \\
+  nodejs22 npm22 libcurl-devel vulkan-devel shaderc
+
+# Optional backend packages:
+#   CPU OpenBLAS: sudo zypper install -y openblas-devel
+#   NVIDIA CUDA:  add NVIDIA openSUSE repo and install cuda-toolkit
+
+# 2. Build llama-server into ~/.local/bin
+git clone --depth 1 https://github.com/ggml-org/llama.cpp.git ~/.local/src/llama.cpp
+cmake -S ~/.local/src/llama.cpp -B ~/.local/src/llama.cpp/build \\
+  -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DLLAMA_BUILD_SERVER=ON \\
+  -DCMAKE_INSTALL_PREFIX="$HOME/.local" -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib'
+cmake --build ~/.local/src/llama.cpp/build --target llama-server -j"$(nproc)"
+cmake --install ~/.local/src/llama.cpp/build
+
+# 3. Extract and launch Llamero
+unzip -o llamero.zip -d ~
+cd ~/llamero
+npm install --omit=dev
+printf 'PORT=3000\\nLLAMAD_HOST=127.0.0.1\\nLLAMA_SERVER_BIN=%s/.local/bin/llama-server\\nMODELS_DIR=./models\\n' "$HOME" > .env
+npm start`,
+            notes: [
+              'On openSUSE Leap, if nodejs22 is not in the base repo, use nodejs20 or install via nvm so Node.js >= 20 is active.',
+              'If running a firewalld-protected LAN host with WireGuard, allow your WireGuard UDP port rather than opening TCP 3000 directly.',
+            ],
+          },
+          {
+            id: 'rhel-fedora',
+            label: 'RHEL / Fedora',
+            meta: 'dnf5 / dnf · Fedora 45 · RHEL 9+ · Rocky & AlmaLinux',
+            summary:
+              'Fedora workstations can run the bundled setup-fedora45.sh script for fully automated GPU probing, RPATH-isolated llama-server builds, desktop launchers, and optional systemd setup. On RHEL 9+, Rocky, or AlmaLinux, enable CRB and EPEL first.',
+            filename: 'rhel-fedora-install.sh',
+            language: 'bash',
+            code: `# --- Option A: Fedora 45 (and Fedora 41–44) Automated Installer ---
+unzip -o llamero.zip -d ~
 cd ~/llamero
 chmod +x setup-fedora45.sh
 
-# Inspect detected GPU hardware and selected backend without changing anything
+# Preview detected GPUs and backend without making changes
 ./setup-fedora45.sh --detect-only
 
-# Full install with automatic GPU detection + desktop launcher
+# Full automated setup (auto-detects CUDA / Vulkan / ROCm / SYCL / CPU)
 ./setup-fedora45.sh
 
-# Optional: also install and enable the systemd --user background service
-./setup-fedora45.sh --with-systemd`,
+# Optional: also install and enable systemd --user background service
+./setup-fedora45.sh --with-systemd
+
+# --- Option B: RHEL 9+ / Rocky Linux / AlmaLinux ---
+# sudo dnf config-manager --set-enabled crb
+# sudo dnf install -y epel-release
+# sudo dnf module enable -y nodejs:22
+# sudo dnf install -y git cmake gcc-c++ nodejs npm python3 libcurl-devel vulkan-loader-devel vulkan-headers glslc
+# ./setup-fedora45.sh --vulkan`,
+            notes: [
+              'setup-fedora45.sh automatically detects dnf5 or dnf, scrubs stale llama.cpp shared libraries to avoid backend symbol clashes, and supports --cuda, --vulkan, --rocm, --rocm-path, and --cpu overrides.',
+              'On SELinux-enforcing RHEL hosts running systemd user units from $HOME, ensure ~/.local/bin/llama-server has standard user_home_t / bin_t execute context (restorecon -Rv ~/.local/bin).',
+            ],
+          },
+          {
+            id: 'nixos',
+            label: 'NixOS',
+            meta: 'Flakes & nix-shell · Declarative llama-cpp Overrides · Reproducible',
+            summary:
+              'Run Llamero declaratively on NixOS without mutating global libraries. Use nixpkgs’ llama-cpp package with Vulkan, CUDA, or ROCm overrides, or launch immediately inside an ephemeral nix shell.',
+            filename: 'nixos-install.sh',
+            language: 'bash',
+            code: `# --- Option A: Ephemeral nix shell (quick test with Vulkan support) ---
+unzip -o llamero.zip -d ~
+cd ~/llamero
+
+nix shell nixpkgs#nodejs_22 nixpkgs#python3 \\
+  --impure --expr 'let pkgs = import <nixpkgs> {}; in pkgs.llama-cpp.override { vulkanSupport = true; }' \\
+  --command bash -c '
+    npm install --omit=dev
+    printf "PORT=3000\\nLLAMAD_HOST=127.0.0.1\\nLLAMA_SERVER_BIN=%s\\nMODELS_DIR=./models\\n" "$(which llama-server)" > .env
+    npm start
+  '
+
+# --- Option B: Declarative configuration.nix snippet ---
+# { pkgs, ... }: {
+#   hardware.graphics.enable = true;
+#   environment.systemPackages = with pkgs; [
+#     nodejs_22
+#     python3
+#     git
+#     (llama-cpp.override {
+#       vulkanSupport = true;   # or cudaSupport = true; / rocmSupport = true;
+#     })
+#   ];
+# }`,
+            notes: [
+              'For NVIDIA CUDA on NixOS, enable nixpkgs.config.allowUnfree = true and override llama-cpp with cudaSupport = true alongside hardware.nvidia settings.',
+              'For Electron desktop mode (npm run desktop) on NixOS, launch via steam-run or pkgs.electron so dynamically linked desktop libraries resolve cleanly.',
+            ],
+          },
+        ],
       },
       {
         type: 'heading',
-        text: 'Running From Source (Any OS with Node 20+)',
+        text: 'Running From Source (Git Checkout)',
       },
       {
         type: 'code',
@@ -312,7 +540,7 @@ npm run desktop`,
         type: 'list',
         items: [
           'Node.js 20 or newer (npm or bun for dependency installation).',
-          'A compiled llama-server binary (built automatically by setup-fedora45.sh or compiled via llama.cpp CMake).',
+          'A compiled llama-server binary (built via the platform commands above, Homebrew, Nixpkgs, or setup-fedora45.sh).',
           'Python 3.10+ if enabling the bundled Python MCP servers (code-safety-scan, device-onboarding, manufacturing, system-skills).',
           'Optional HF_TOKEN in .env for gated Hugging Face GGUF repositories.',
         ],
@@ -393,10 +621,10 @@ models:
   {
     id: 'huggingface',
     index: '03',
-    title: 'Hugging Face GGUF Pulling',
+    title: 'Hugging Face Hub & GGUF Security',
     summary:
-      'Search Hugging Face Hub for GGUF repositories, inspect quantization sizes and VRAM estimates, and stream weights directly into modelsDir.',
-    readTime: '3 min read',
+      'Search Hugging Face Hub for GGUF repositories, inspect quantization sizes and VRAM fit, pull weights to disk, and run pre-load GGUF security scans.',
+    readTime: '4 min read',
     blocks: [
       {
         type: 'paragraph',
@@ -406,14 +634,22 @@ models:
         type: 'table',
         headers: ['Pull Method', 'Mechanism', 'Best Used For'],
         rows: [
-          ['hf-flag', 'Registers repo/quant for native llama-server -hf loading', 'Zero upfront copy; lets llama.cpp manage its own cache.'],
-          ['direct-http', 'Streams GGUF straight to modelsDir with live byte progress & cancel', 'Self-contained offline model folders with explicit local paths.'],
+          ['direct-http', 'Streams GGUF straight to modelsDir with live byte progress, cancel, and optional auto-scan', 'Self-contained offline model folders with pre-load GGUF security verification.'],
           ['huggingface-cli', 'Delegates download to host hf/huggingface-cli binary', 'Resumable multi-part transfers and HF transfer acceleration.'],
+          ['hf-flag', 'Registers repo/quant for native llama-server -hf loading', 'Zero upfront copy; lets llama.cpp fetch directly into its own cache on first load.'],
         ],
       },
       {
+        type: 'heading',
+        text: 'Pre-Load GGUF Security Scanner',
+      },
+      {
         type: 'paragraph',
-        text: 'Already have .gguf weights on disk? Point modelsDir to your existing folder—Llamero’s local scanner detects unregistered files, parses quantization tags, suggests clean aliases, and registers them in one step.',
+        text: 'Untrusted model weights can carry malformed GGUF headers, abusive metadata allocations, suspicious Jinja chat templates, or appended tail payloads. Llamero includes a built-in static GGUF inspector (available automatically after Hugging Face downloads and on demand in Model Config -> GGUF Security) that classifies files as Verified, Warning, or Blocked before llama-server loads them.',
+      },
+      {
+        type: 'paragraph',
+        text: 'Already have .gguf weights on disk? Point modelsDir to your existing folder—Llamero’s local scanner detects unregistered files, parses quantization tags, estimates VRAM, and lets you inspect and register them in one step.',
       },
     ],
   },
@@ -467,14 +703,14 @@ curl http://127.0.0.1:3000/v1/chat/completions \\
   {
     id: 'workspace-modes',
     index: '05',
-    title: 'Agent Workspace & Governance',
+    title: 'Agent Workspace, Personas & Governance',
     summary:
-      'Structured Plan and Build workflows, inline diff and artifact comments, AGENTS.md memory, and granular tool approvals.',
-    readTime: '5 min read',
+      'Plan and Build workflows, Mission Control multi-session management, live browser preview, 17 specialist Personas, inline diff comments, and granular tool approvals.',
+    readTime: '6 min read',
     blocks: [
       {
         type: 'paragraph',
-        text: 'Llamero’s built-in Workspace pairs your local models with 10 deterministic workspace tools, live git diff tracking, and persistent session artifacts (Task Checklist, Implementation Plan, and Summary Walkthrough).',
+        text: 'Llamero’s built-in Workspace pairs your local (or optional OAuth remote) models with 10 deterministic workspace tools, live git diff tracking, an integrated browser preview panel, Mission Control for parallel sessions, and persistent reviewable artifacts (Task Checklist, Implementation Plan, and Walkthrough).',
       },
       {
         type: 'heading',
@@ -488,6 +724,14 @@ curl http://127.0.0.1:3000/v1/chat/completions \\
           'Build Mode unlocks write-file, patch-file, and run-command subject to your configured permission matrix (allow, ask, deny) and terminal policy (off, auto, turbo).',
           'Every session tracks exact or estimated context token usage and supports one-click context compaction (/api/sessions/:id/compact) plus AGENTS.md scaffolding.',
         ],
+      },
+      {
+        type: 'heading',
+        text: '17 Built-In Specialist Personas (+ Custom Personas)',
+      },
+      {
+        type: 'paragraph',
+        text: 'Refine either Plan or Build mode on the fly with Shift+Tab or the Tooling -> Personas tab. Llamero ships with 17 domain-tuned system-prompt personas spanning software, systems, hardware, science, security, and strategy—including Explore, Reviewer, LowLevel, SysAdmin, NetAdmin, CompEngineer, FabEngineer, Phreak, Physicist, Paranoid, Skeptic, FreeThinker, Tutor, GameDev, AudioEngineer, ArtDirector, and CEO—and lets you author custom personas pinned to specific model aliases.',
       },
       {
         type: 'heading',
@@ -608,6 +852,29 @@ WantedBy=default.target`,
       },
     ],
   },
+  {
+    id: 'private-networking',
+    index: '08',
+    title: 'Private Networking (WireGuard, Tor & VPN)',
+    summary:
+      'Keep your workstation off the public internet while accessing your local GPU Studio and OpenAI proxy securely from laptops or phones.',
+    readTime: '4 min read',
+    blocks: [
+      {
+        type: 'paragraph',
+        text: 'By default, Llamero binds strictly to 127.0.0.1 so nothing on your LAN or the internet can probe your daemon. When you want to reach your home GPU box while traveling—or route outbound Hugging Face weight downloads through privacy infrastructure—Settings -> Network & Tunnels provides built-in encrypted tunnel management.',
+      },
+      {
+        type: 'table',
+        headers: ['Transport', 'Capabilities', 'Use Case'],
+        rows: [
+          ['WireGuard', 'Generates peer keypairs, client configs, and scannable QR codes; manages authorized remote peers', 'Low-latency private access to Llamero Studio and /v1 API from phones and laptops.'],
+          ['Tor', 'Manages Tor hidden service / bridge profiles and optional Hugging Face GGUF pull routing', 'Zero-port-forwarding access and privacy-preserving model pulls.'],
+          ['VPN Profiles', 'Imports and switches system VPN profiles with route verification', 'Routing outbound model pulls or remote tool calls over a designated VPN exit.'],
+        ],
+      },
+    ],
+  },
 ];
 
 export const CONTROL_PLANE_ENDPOINTS = [
@@ -617,9 +884,11 @@ export const CONTROL_PLANE_ENDPOINTS = [
   { method: 'GET', path: '/api/events', area: 'Telemetry SSE', description: 'Live Server-Sent Events stream for status, GPU/RAM telemetry, logs, pulls, and agent deltas.' },
   { method: 'POST', path: '/api/lifecycle/load | unload', area: 'Daemon', description: 'Explicitly load a model alias onto upstreamPort or immediately free VRAM.' },
   { method: 'GET', path: '/api/local-ggufs', area: 'Registry', description: 'Scan modelsDir for local .gguf weights, quant tags, and VRAM estimates.' },
-  { method: 'POST', path: '/api/hf/pull', area: 'Hugging Face', description: 'Start a tracked GGUF download or -hf registration job with live byte telemetry.' },
+  { method: 'POST', path: '/api/hf/pull', area: 'Hugging Face', description: 'Start a tracked GGUF download or -hf registration job with live byte telemetry and optional security scan.' },
+  { method: 'POST', path: '/api/security/gguf/scan', area: 'GGUF Security', description: 'Statically inspect GGUF headers, metadata bounds, Jinja chat templates, and file tails prior to load.' },
   { method: 'POST', path: '/api/runtime/backend/rebuild', area: 'Compute', description: 'Recompile llama-server in place for Vulkan, CUDA, ROCm, SYCL, Metal, or CPU.' },
-  { method: 'POST', path: '/api/sessions', area: 'Workspace', description: 'Create, stream, compact, approve plans, and resolve tool approvals for coding sessions.' },
+  { method: 'POST', path: '/api/sessions', area: 'Workspace', description: 'Create, stream, compact, switch Personas, approve plans, and resolve tool approvals for coding sessions.' },
   { method: 'POST', path: '/api/mcp/:id/connect', area: 'Extensions', description: 'Start stdio or OAuth-authenticated HTTP MCP servers and catalog their tools.' },
+  { method: 'GET', path: '/api/network/*', area: 'Tunnels', description: 'Manage WireGuard peers & QR configs, Tor bridges, and VPN routing profiles.' },
   { method: 'GET', path: '/api/config/export/llama-swap', area: 'Export', description: 'Export models.yaml presets into llama-swap YAML or systemd unit format.' },
 ];

@@ -9,6 +9,7 @@ import {
   ArrowRight,
   Plus,
   MessageSquare,
+  ChevronDown,
 } from 'lucide-react';
 import type { DaemonConfig } from '../../../shared/types';
 import type {
@@ -32,6 +33,7 @@ interface MissionControlViewProps {
     prompt: string;
     agentId: string;
     mode: AgentMode;
+    personaId?: string | null;
     modelAlias: string;
   }) => Promise<void>;
   onStopSession: (sessionId: string) => Promise<void>;
@@ -52,15 +54,34 @@ export function MissionControlView({
   onResolveApproval,
 }: MissionControlViewProps) {
   const modelAliases = useMemo(() => Object.keys(daemonConfig.models), [daemonConfig.models]);
+  const coreModes = useMemo(
+    () => harnessConfig.agents.filter((a) => a.id === 'build' || a.id === 'plan'),
+    [harnessConfig.agents]
+  );
+  const personas = useMemo(
+    () => harnessConfig.agents.filter((a) => a.id !== 'build' && a.id !== 'plan'),
+    [harnessConfig.agents]
+  );
+  const personaNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of personas) map.set(p.id, p.name);
+    return map;
+  }, [personas]);
+
   const [prompt, setPrompt] = useState('');
-  const [agentId, setAgentId] = useState(harnessConfig.agents[0]?.id || 'plan');
+  const [mode, setMode] = useState<AgentMode>('build');
+  const [personaId, setPersonaId] = useState<string>('');
   const [modelAlias, setModelAlias] = useState(modelAliases[0] || '');
   const [launching, setLaunching] = useState(false);
   const [filter, setFilter] = useState<'all' | 'attention' | 'active'>('all');
 
-  const selectedAgent = useMemo(
-    () => harnessConfig.agents.find((a) => a.id === agentId) || harnessConfig.agents[0],
-    [harnessConfig.agents, agentId]
+  const selectedModeProfile = useMemo(
+    () => coreModes.find((a) => a.id === mode) || coreModes[0],
+    [coreModes, mode]
+  );
+  const selectedPersona = useMemo(
+    () => (personaId ? personas.find((p) => p.id === personaId) || null : null),
+    [personas, personaId]
   );
 
   // Detect file-write overlap across sessions (Antigravity conflict guardrail)
@@ -99,9 +120,15 @@ export function MissionControlView({
     try {
       await onSpawnMission({
         prompt: prompt.trim(),
-        agentId,
-        mode: selectedAgent?.mode || 'plan',
-        modelAlias: modelAlias || selectedAgent?.modelAlias || modelAliases[0] || '',
+        agentId: mode,
+        mode,
+        personaId: selectedPersona?.id ?? null,
+        modelAlias:
+          modelAlias ||
+          selectedPersona?.modelAlias ||
+          selectedModeProfile?.modelAlias ||
+          modelAliases[0] ||
+          '',
       });
       setPrompt('');
     } finally {
@@ -160,21 +187,58 @@ export function MissionControlView({
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={agentId}
-              onChange={(e) => {
-                setAgentId(e.target.value);
-                const prof = harnessConfig.agents.find((a) => a.id === e.target.value);
-                if (prof?.modelAlias) setModelAlias(prof.modelAlias);
-              }}
-              className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+            <div className="relative inline-flex items-center gap-1 rounded-sm border border-accent bg-accent-soft px-2.5 py-1.5 text-xs font-semibold text-ink whitespace-nowrap shrink-0 focus-within:ring-1 focus-within:ring-accent transition-colors">
+              <span>{mode === 'plan' ? 'Plan' : 'Build'}</span>
+              <ChevronDown className="h-3 w-3 opacity-70 shrink-0" />
+              <select
+                value={mode}
+                onChange={(e) => {
+                  const next = e.target.value === 'plan' ? 'plan' : 'build';
+                  setMode(next);
+                  const prof = coreModes.find((a) => a.id === next);
+                  if (prof?.modelAlias) setModelAlias(prof.modelAlias);
+                }}
+                aria-label="Execution mode"
+                className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
+              >
+                {coreModes.map((a) => (
+                  <option key={a.id} value={a.id} className="bg-surface text-ink">
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div
+              className={`relative inline-flex items-center gap-1 rounded-sm border px-2.5 py-1.5 text-xs whitespace-nowrap shrink-0 focus-within:ring-1 focus-within:ring-accent-secondary transition-colors ${
+                personaId
+                  ? 'border-accent-secondary bg-accent-secondary-soft font-semibold text-ink'
+                  : 'border-accent-secondary/50 bg-accent-secondary-soft/45 font-medium text-ink-secondary hover:border-accent-secondary hover:text-ink'
+              }`}
             >
-              {harnessConfig.agents.map((a) => (
-                <option key={a.id} value={a.id}>
-                  Agent: {a.name}
+              <span>{selectedPersona ? selectedPersona.name : 'Default'}</span>
+              <ChevronDown className="h-3 w-3 opacity-70 shrink-0" />
+              <select
+                value={personaId}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setPersonaId(next);
+                  const prof = personas.find((p) => p.id === next);
+                  if (prof?.modelAlias) setModelAlias(prof.modelAlias);
+                }}
+                aria-label="Persona refinement"
+                className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
+              >
+                <option value="" className="bg-surface text-ink">
+                  Default
                 </option>
-              ))}
-            </select>
+                {personas.map((p) => (
+                  <option key={p.id} value={p.id} className="bg-surface text-ink">
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </div>
 
             <select
               value={modelAlias || modelAliases[0] || ''}
@@ -316,7 +380,7 @@ export function MissionControlView({
             <KineticSlashes size="xs" />
             Agent Sessions Inbox ({sessions.length})
           </h3>
-          <div className="inline-flex rounded-sm border border-border-subtle bg-canvas p-0.5">
+          <div className="inline-flex rounded-sm border border-border-subtle hover:border-accent/70 bg-canvas p-0.5 transition-colors">
             {(
               [
                 { id: 'all', label: 'All' },
@@ -328,10 +392,10 @@ export function MissionControlView({
                 key={f.id}
                 type="button"
                 onClick={() => setFilter(f.id)}
-                className={`px-3 py-1 rounded-sm text-xs transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-3 py-1 rounded-sm border text-xs transition-colors whitespace-nowrap cursor-pointer ${
                   filter === f.id
-                    ? 'bg-accent text-accent-ink font-semibold'
-                    : 'text-ink-muted hover:text-ink'
+                    ? 'border-accent bg-accent text-accent-ink font-semibold'
+                    : 'border-transparent text-ink-muted hover:text-ink hover:border-accent/60'
                 }`}
               >
                 {f.label}
@@ -366,7 +430,15 @@ export function MissionControlView({
                       {s.title}
                     </div>
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-ink-muted tabular-nums">
-                      <span>{s.agentId}</span>
+                      <span>{s.mode}</span>
+                      {s.personaId && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-accent-secondary">
+                            {personaNameMap.get(s.personaId) || s.personaId}
+                          </span>
+                        </>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span>{s.modelAlias}</span>
                       <span aria-hidden="true">·</span>
