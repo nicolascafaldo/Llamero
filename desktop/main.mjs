@@ -1,10 +1,11 @@
 /**
- * Llamad Studio — 100% Offline Local Desktop Shell (Electron)
- * Boots the local Llamad daemon strictly on 127.0.0.1 and renders the bundled
+ * Llamero — 100% Offline Local Desktop Shell (Electron)
+ * Boots a single local Llamero daemon strictly on 127.0.0.1 (or attaches to an
+ * already-running Llamero daemon on the preferred port) and renders the bundled
  * local UI inside a native desktop window with zero browser or internet reliance.
  */
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -15,8 +16,76 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 
+// Enforce a single desktop instance so double-clicking or relaunching never
+// spawns duplicate Electron windows or multiple backend servers.
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+  process.exit(0);
+}
+
 let daemonProc = null;
+let ownsDaemon = false;
+let daemonStderr = '';
 let mainWindow = null;
+let activePort = null;
+
+function resolveNodeBinary() {
+  const fromEnv = process.env.LLAMERO_NODE_BIN?.trim();
+  if (fromEnv && fs.existsSync(fromEnv)) {
+    return { cmd: fromEnv, needsRunAsNode: false };
+  }
+
+  const which = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['node'], {
+    encoding: 'utf8',
+    timeout: 2000,
+  });
+  if (which.status === 0 && which.stdout) {
+    const first = which.stdout.trim().split(/\r?\n/)[0]?.trim();
+    if (first && fs.existsSync(first)) {
+      return { cmd: first, needsRunAsNode: false };
+    }
+  }
+
+  for (const candidate of ['/usr/bin/node', '/usr/local/bin/node', '/opt/homebrew/bin/node']) {
+    if (fs.existsSync(candidate)) {
+      return { cmd: candidate, needsRunAsNode: false };
+    }
+  }
+
+  // Last resort: use Electron's embedded Node runtime ONLY with ELECTRON_RUN_AS_NODE=1
+  return { cmd: process.execPath, needsRunAsNode: true };
+}
+
+function probeExistingLlameroDaemon(port, timeoutMs = 1200) {
+  return new Promise((resolve) => {
+    const req = http.get(`http://127.0.0.1:${port}/api/state`, { timeout: timeoutMs }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        if (body.length < 32768) body += chunk;
+      });
+      res.on('end', () => {
+        if (res.statusCode !== 200) {
+          resolve(false);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(body);
+          resolve(Boolean(parsed && typeof parsed === 'object' && parsed.config && parsed.status));
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.on('error', () => resolve(false));
+    req.end();
+  });
+}
 
 function findFreePort(preferred = 3000) {
   return new Promise((resolve) => {
@@ -37,25 +106,63 @@ function findFreePort(preferred = 3000) {
   });
 }
 
-function waitForDaemon(port, timeoutMs = 15000) {
+function waitForDaemon(port, proc, timeoutMs = 20000) {
   const started = Date.now();
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let pollTimer = null;
+
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      if (pollTimer) clearTimeout(pollTimer);
+      proc?.off('exit', onEarlyExit);
+      proc?.off('error', onSpawnError);
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const onEarlyExit = (code, signal) => {
+      const details = daemonStderr.trim();
+      finish(
+        new Error(
+          `Llamero backend exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'none'}).` +
+            (details ? `\n\n${details.slice(-1200)}` : '')
+        )
+      );
+    };
+
+    const onSpawnError = (err) => {
+      finish(new Error(`Failed to spawn Llamero backend process: ${err.message}`));
+    };
+
+    proc?.once('exit', onEarlyExit);
+    proc?.once('error', onSpawnError);
+
     const poll = () => {
+      if (settled) return;
       const req = http.get(`http://127.0.0.1:${port}/api/state`, (res) => {
         res.resume();
         if (res.statusCode && res.statusCode < 500) {
-          resolve();
+          finish(null);
         } else if (Date.now() - started > timeoutMs) {
-          reject(new Error('Llamad daemon did not become ready in time.'));
+          finish(new Error('Llamero daemon did not become ready in time.'));
         } else {
-          setTimeout(poll, 200);
+          pollTimer = setTimeout(poll, 200);
         }
       });
       req.on('error', () => {
+        if (settled) return;
         if (Date.now() - started > timeoutMs) {
-          reject(new Error('Timed out waiting for local Llamad daemon on 127.0.0.1.'));
+          const details = daemonStderr.trim();
+          finish(
+            new Error(
+              'Timed out waiting for local Llamero daemon on 127.0.0.1.' +
+                (details ? `\n\n${details.slice(-1200)}` : '')
+            )
+          );
         } else {
-          setTimeout(poll, 200);
+          pollTimer = setTimeout(poll, 200);
         }
       });
       req.end();
@@ -71,48 +178,80 @@ function startLocalDaemon(port) {
   const tsxBin = path.join(ROOT_DIR, 'node_modules', '.bin', 'tsx');
   const useTsx = !useStandalone && fs.existsSync(tsxBin);
 
-  const cmd = useTsx ? tsxBin : process.execPath;
-  const args = [useStandalone ? standaloneServer : path.join(ROOT_DIR, 'server.ts')];
+  let cmd;
+  let args;
+  const childEnv = {
+    ...process.env,
+    PORT: String(port),
+    LLAMAD_HOST: '127.0.0.1',
+    NODE_ENV: useStandalone || distExists ? 'production' : 'development',
+    DISABLE_HMR: 'true',
+  };
 
+  if (useTsx) {
+    cmd = tsxBin;
+    args = [path.join(ROOT_DIR, 'server.ts')];
+    delete childEnv.ELECTRON_RUN_AS_NODE;
+  } else {
+    const nodeBin = resolveNodeBinary();
+    cmd = nodeBin.cmd;
+    args = [useStandalone ? standaloneServer : path.join(ROOT_DIR, 'server.ts')];
+    if (nodeBin.needsRunAsNode) {
+      childEnv.ELECTRON_RUN_AS_NODE = '1';
+    } else {
+      delete childEnv.ELECTRON_RUN_AS_NODE;
+    }
+  }
+
+  daemonStderr = '';
+  ownsDaemon = true;
   daemonProc = spawn(cmd, args, {
     cwd: ROOT_DIR,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: {
-      ...process.env,
-      PORT: String(port),
-      LLAMAD_HOST: '127.0.0.1',
-      NODE_ENV: useStandalone || distExists ? 'production' : 'development',
-      DISABLE_HMR: 'true',
-    },
+    env: childEnv,
   });
 
   daemonProc.stdout?.on('data', (chunk) => {
-    process.stdout.write(`[llamad] ${chunk.toString()}`);
+    process.stdout.write(`[llamero] ${chunk.toString()}`);
   });
   daemonProc.stderr?.on('data', (chunk) => {
-    process.stderr.write(`[llamad:err] ${chunk.toString()}`);
+    const text = chunk.toString();
+    daemonStderr = (daemonStderr + text).slice(-4096);
+    process.stderr.write(`[llamero:err] ${text}`);
   });
+  daemonProc.on('exit', () => {
+    daemonProc = null;
+  });
+
+  return daemonProc;
 }
 
 function stopLocalDaemon() {
-  if (daemonProc && !daemonProc.killed) {
-    daemonProc.kill('SIGTERM');
+  if (ownsDaemon && daemonProc && !daemonProc.killed) {
+    try {
+      daemonProc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
     daemonProc = null;
   }
 }
 
 async function createDesktopWindow(port) {
+  const preloadCjs = path.join(__dirname, 'preload.cjs');
+  const preloadPath = fs.existsSync(preloadCjs) ? preloadCjs : path.join(__dirname, 'preload.mjs');
+
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 1024,
     minHeight: 680,
     title: 'Llamero',
-    icon: path.join(__dirname, 'llamero-icon.svg'),
     backgroundColor: '#101215',
     autoHideMenuBar: true,
+    show: false,
     webPreferences: {
-      preload: path.join(__dirname, 'preload.mjs'),
+      preload: preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -120,6 +259,21 @@ async function createDesktopWindow(port) {
   });
 
   const localOrigin = `http://127.0.0.1:${port}`;
+  mainWindow.once('ready-to-show', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+    console.error(`[llamero:ui] Failed to load ${validatedURL}: (${errorCode}) ${errorDescription}`);
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      mainWindow.show();
+    }
+  });
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
     if (!targetUrl.startsWith(localOrigin)) {
       event.preventDefault();
@@ -128,7 +282,21 @@ async function createDesktopWindow(port) {
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
   await mainWindow.loadURL(localOrigin);
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+    mainWindow.show();
+    mainWindow.focus();
+  }
 }
+
+app.on('second-instance', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  } else if (activePort) {
+    void createDesktopWindow(activePort);
+  }
+});
 
 ipcMain.handle('llamad:pick-directory', async (_event, defaultPath) => {
   const result = await dialog.showOpenDialog(mainWindow, {
@@ -168,16 +336,34 @@ ipcMain.handle('llamad:relaunch', async () => {
 });
 
 app.whenReady().then(async () => {
-  const port = await findFreePort(Number.parseInt(process.env.PORT || '3000', 10) || 3000);
-  startLocalDaemon(port);
-  await waitForDaemon(port);
-  await createDesktopWindow(port);
+  try {
+    const preferredPort = Number.parseInt(process.env.PORT || '3000', 10) || 3000;
+    const existingRunning = await probeExistingLlameroDaemon(preferredPort);
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      void createDesktopWindow(port);
+    if (existingRunning) {
+      activePort = preferredPort;
+      ownsDaemon = false;
+      console.log(`[llamero] Attached to existing Llamero daemon on http://127.0.0.1:${activePort}`);
+    } else {
+      activePort = await findFreePort(preferredPort);
+      const proc = startLocalDaemon(activePort);
+      await waitForDaemon(activePort, proc);
     }
-  });
+
+    await createDesktopWindow(activePort);
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0 && activePort) {
+        void createDesktopWindow(activePort);
+      }
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[llamero:fatal] ${message}`);
+    dialog.showErrorBox('Llamero Failed to Start', message);
+    stopLocalDaemon();
+    app.quit();
+  }
 });
 
 app.on('before-quit', () => {

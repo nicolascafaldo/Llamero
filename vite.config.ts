@@ -2,13 +2,16 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { defineConfig } from 'vite';
+
+const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(() => {
   const isAppOnlyBuild = process.env.LLAMERO_BUILD_TARGET === 'app';
   const outDir = process.env.LLAMERO_OUT_DIR
     ? path.resolve(process.env.LLAMERO_OUT_DIR)
-    : path.resolve(__dirname, isAppOnlyBuild ? 'dist-app' : 'dist');
+    : path.resolve(ROOT_DIR, isAppOnlyBuild ? 'dist-app' : 'dist');
 
   return {
     plugins: [
@@ -51,7 +54,7 @@ export default defineConfig(() => {
                 if (error) {
                   return;
                 }
-                const websiteAssets = path.resolve(__dirname, 'website/assets');
+                const websiteAssets = path.resolve(ROOT_DIR, 'website/assets');
                 const distWebsiteAssets = path.resolve(outDir, 'website/assets');
                 if (fs.existsSync(outDir) && fs.existsSync(websiteAssets)) {
                   fs.cpSync(websiteAssets, distWebsiteAssets, { recursive: true, force: true });
@@ -66,7 +69,7 @@ export default defineConfig(() => {
     },
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': ROOT_DIR,
       },
     },
     server: {

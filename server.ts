@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { DaemonConfig, ModelEntry, PullMethod } from './shared/types.ts';
 import {
   buildLlamaServerCommand,
@@ -1773,9 +1774,19 @@ async function startServer() {
   // 5. Vite Dev Middleware / Static Production Assets
   // =========================================================================
 
-  const distDir = path.resolve(process.cwd(), 'dist');
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const cwdDistDir = path.resolve(process.cwd(), 'dist');
+  const moduleDistDir = path.resolve(moduleDir, 'dist');
+  const distDir = fs.existsSync(path.join(cwdDistDir, 'index.html'))
+    ? cwdDistDir
+    : fs.existsSync(path.join(moduleDistDir, 'index.html'))
+      ? moduleDistDir
+      : cwdDistDir;
+
+  const isStandaloneApp = process.env.LLAMERO_STANDALONE_APP === 'true';
   const useStaticDist =
     IS_PROD ||
+    isStandaloneApp ||
     (!fs.existsSync(path.resolve(process.cwd(), 'vite.config.ts')) &&
       fs.existsSync(path.join(distDir, 'index.html')));
 
@@ -1795,6 +1806,10 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, HOST, () => {
     console.log(`Llamero listening on http://${HOST}:${PORT}`);
+  });
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    console.error(`[llamero] Failed to bind http://${HOST}:${PORT}: ${err.message}`);
+    process.exit(1);
   });
 
   const handleExit = async () => {

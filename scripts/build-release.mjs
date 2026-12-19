@@ -126,9 +126,47 @@ try {
     dependencies: {
       dotenv: rootPkg.dependencies?.dotenv || '^17.2.3',
       express: rootPkg.dependencies?.express || '^4.21.2',
-      yaml: rootPkg.dependencies?.yaml || '^2.8.1',
+      qrcode: rootPkg.dependencies?.qrcode || '^1.5.4',
+      yaml: rootPkg.dependencies?.yaml || '^2.9.1',
     },
   };
+
+  // Verify every non-builtin external package imported by server.mjs is declared in bundlePkg.dependencies
+  const bundledServerCode = fs.readFileSync(path.join(stageRoot, 'server.mjs'), 'utf8');
+  const allowedDevOnly = new Set(['vite']);
+  const missingDeps = new Set();
+  const staticImportRegex = /^import(?:\s+[\s\S]*?\s+from)?\s+["']([^"']+)["'];?$/gm;
+  const dynamicImportRegex = /\bimport\(\s*["']([^"']+)["']\s*\)/g;
+  const importSpecs = [
+    ...[...bundledServerCode.matchAll(staticImportRegex)].map((m) => m[1]),
+    ...[...bundledServerCode.matchAll(dynamicImportRegex)].map((m) => m[1]),
+  ];
+  for (const spec of importSpecs) {
+    if (
+      !spec ||
+      spec.startsWith('.') ||
+      spec.startsWith('/') ||
+      spec.startsWith('node:') ||
+      spec.includes('$') ||
+      spec.includes(' ')
+    ) {
+      continue;
+    }
+    const pkgName = spec.startsWith('@')
+      ? spec.split('/').slice(0, 2).join('/')
+      : spec.split('/')[0];
+    if (allowedDevOnly.has(pkgName)) continue;
+    if (!Object.prototype.hasOwnProperty.call(bundlePkg.dependencies, pkgName)) {
+      missingDeps.add(pkgName);
+    }
+  }
+  if (missingDeps.size > 0) {
+    throw new Error(
+      `Standalone server.mjs imports undeclared runtime package(s): ${[...missingDeps].join(', ')}. ` +
+        'Add them to bundlePkg.dependencies in scripts/build-release.mjs.'
+    );
+  }
+
   fs.writeFileSync(
     path.join(stageRoot, 'package.json'),
     `${JSON.stringify(bundlePkg, null, 2)}\n`,

@@ -535,10 +535,11 @@ cleanup_previous_install() {
     systemctl --user daemon-reload 2>/dev/null || true
   fi
 
-  # 2. Stop any running llama-server or Llamero daemon from this install prefix/dir
+  # 2. Stop any running llama-server, Llamero daemon, or desktop shell from this install prefix/dir
   if command -v pkill >/dev/null 2>&1; then
     pkill -TERM -f "${INSTALL_PREFIX}/bin/llama-server" 2>/dev/null || true
     pkill -TERM -f "${APP_DIR}/server\.(m?js|ts)" 2>/dev/null || true
+    pkill -TERM -f "${APP_DIR}/desktop/(main|launch)\.mjs" 2>/dev/null || true
     sleep 0.5
   fi
 
@@ -637,6 +638,7 @@ BASE_PKGS=(
   curl
   unzip
   pciutils
+  python3
   nodejs
   npm
 )
@@ -837,10 +839,13 @@ if [[ "${SKIP_LLAMA}" -eq 0 ]]; then
 
   # Copy all built .so libraries & version symlinks into ${INSTALL_PREFIX}/lib64
   shopt -s nullglob
-  for lib_path in "${BUILD_DIR}/bin/"lib*.so*; do
-    lib_base="$(basename "${lib_path}")"
-    cp -a "${lib_path}" "${INSTALL_PREFIX}/lib64/${lib_base}"
-    echo "${INSTALL_PREFIX}/lib64/${lib_base}" >> "${MANIFEST_FILE}"
+  for lib_dir in "${BUILD_DIR}/bin" "${BUILD_DIR}/lib" "${BUILD_DIR}/lib64"; do
+    [[ -d "${lib_dir}" ]] || continue
+    for lib_path in "${lib_dir}/"lib*.so*; do
+      lib_base="$(basename "${lib_path}")"
+      cp -a "${lib_path}" "${INSTALL_PREFIX}/lib64/${lib_base}"
+      echo "${INSTALL_PREFIX}/lib64/${lib_base}" >> "${MANIFEST_FILE}"
+    done
   done
   shopt -u nullglob
 
@@ -895,25 +900,27 @@ fi
 
 cd "${APP_DIR}"
 if [[ "${IS_STANDALONE_BUNDLE}" -eq 1 ]]; then
-  log_step "Installing minimal runtime dependencies (express, dotenv, yaml — zero Vite/dev bloat)"
+  log_step "Installing minimal runtime dependencies (express, dotenv, yaml, qrcode — zero Vite/dev bloat)"
   rm -rf "${APP_DIR}/node_modules"
   npm install --omit=dev --no-audit --no-fund
-  log_ok "Runtime dependencies installed (using pre-built server.mjs + dist/)"
+  node --check "${APP_DIR}/server.mjs"
+  node -e "Promise.all(['express','dotenv/config','yaml','qrcode'].map((m) => import(m))).catch((e) => { console.error(e); process.exit(1); })"
+  log_ok "Runtime dependencies installed and verified (using pre-built server.mjs + dist/)"
 else
-  log_step "Installing npm dependencies and building Llamero from source"
+  log_step "Installing npm dependencies and building Llamero app from source"
   if [[ -f package-lock.json ]]; then
     npm ci || npm install --legacy-peer-deps
   else
     npm install || npm install --legacy-peer-deps
   fi
   npm run lint
-  npm run build
-  log_ok "Production frontend bundle compiled to ${APP_DIR}/dist"
+  LLAMERO_BUILD_TARGET=app LLAMERO_OUT_DIR="${APP_DIR}/dist" npm run build:app
+  log_ok "Standalone application frontend bundle compiled to ${APP_DIR}/dist"
 fi
 
 if [[ "${WITH_ELECTRON}" -eq 1 ]]; then
   log_step "Installing local desktop GUI runtime (Electron)"
-  npm install --no-save --no-audit --no-fund electron
+  npm install --no-save --no-audit --no-fund electron || npm install --no-save --no-audit --no-fund --legacy-peer-deps electron
   log_ok "Local desktop GUI runtime installed"
 fi
 

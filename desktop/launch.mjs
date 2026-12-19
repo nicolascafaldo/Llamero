@@ -21,7 +21,15 @@ function findElectronBinary() {
 
 if (!fs.existsSync(path.join(ROOT_DIR, 'dist', 'index.html'))) {
   console.log('Building offline desktop UI bundle...');
-  const build = spawnSync('npm', ['run', 'build'], { cwd: ROOT_DIR, stdio: 'inherit' });
+  const build = spawnSync('npm', ['run', 'build:app'], {
+    cwd: ROOT_DIR,
+    stdio: 'inherit',
+    env: {
+      ...process.env,
+      LLAMERO_BUILD_TARGET: 'app',
+      LLAMERO_OUT_DIR: path.join(ROOT_DIR, 'dist'),
+    },
+  });
   if (build.status !== 0) {
     process.exit(build.status ?? 1);
   }
@@ -36,10 +44,17 @@ if (!electronBin) {
   process.exit(1);
 }
 
+const childEnv = {
+  ...process.env,
+  LLAMERO_NODE_BIN: process.execPath,
+};
+// Ensure Electron itself launches as a GUI app even if ELECTRON_RUN_AS_NODE leaked in parent env
+delete childEnv.ELECTRON_RUN_AS_NODE;
+
 const child = spawn(electronBin, [path.join(ROOT_DIR, 'desktop', 'main.mjs')], {
   cwd: ROOT_DIR,
   stdio: 'inherit',
-  env: process.env,
+  env: childEnv,
 });
 
 child.on('exit', (code) => {
