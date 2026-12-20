@@ -14,6 +14,7 @@ import {
   Shield,
   Bot,
   UserCog,
+  Bell,
 } from 'lucide-react';
 import type {
   BackendBuildState,
@@ -43,6 +44,14 @@ import { ProvidersPanel } from './ProvidersPanel';
 import { NetworkView } from './NetworkView';
 import { WebServerControlCard } from './WebServerControlCard';
 import { PillSwitch } from './ui/PillSwitch';
+import {
+  getBrowserNotificationPermission,
+  loadNotificationPrefs,
+  requestBrowserNotificationPermission,
+  saveNotificationPrefs,
+  sendAttentionNotification,
+  type NotificationPrefs,
+} from '../utils/notifications';
 import type { OAuthStateSnapshot } from '../../shared/oauthTypes';
 import type { NetworkStateSnapshot } from '../../shared/networkTypes';
 
@@ -185,6 +194,10 @@ export function SettingsView({
   const [hookMatcher, setHookMatcher] = useState('*');
   const [hookCommand, setHookCommand] = useState('');
   const [hookDesc, setHookDesc] = useState('');
+
+  // Desktop / browser push notification preferences
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>(() => loadNotificationPrefs());
+  const [notifPerm, setNotifPerm] = useState(() => getBrowserNotificationPermission());
 
   // Custom sub-agent form state
   const [agentName, setAgentName] = useState('');
@@ -770,6 +783,120 @@ export function SettingsView({
                 <p className="text-[11px] text-ink-muted leading-relaxed">
                   Agents can chain as many workspace tools, skills, and MCP server calls as required without artificial step caps. Use the Stop button in Workspace whenever you want to interrupt, unload, or switch models mid-session.
                 </p>
+              </div>
+            </div>
+          </section>
+
+          <section className="space-y-3">
+            <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+              <Bell className="h-3.5 w-3.5 text-accent" />
+              <span>Desktop &amp; Push Notifications</span>
+              <KineticSlashes size="xs" />
+            </h2>
+            <div className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 space-y-3.5">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="space-y-1 max-w-xl">
+                  <div className="kinetic-heading text-xs text-ink">
+                    Alert When Agent Needs Attention
+                  </div>
+                  <p className="text-[11px] text-ink-muted leading-relaxed">
+                    Pop up native OS notifications (or browser push alerts) whenever a model requests tool approval (Approve / Deny), asks a clarifying question, finishes a plan for review, encounters an error, or completes a turn in the background. Clicking a notification brings Llamero straight to Workspace.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span
+                    className={`font-mono text-[10px] px-2 py-0.5 rounded-sm border ${
+                      notifPerm === 'desktop' || notifPerm === 'granted'
+                        ? 'border-status-ok/40 bg-status-ok/10 text-status-ok'
+                        : notifPerm === 'denied'
+                          ? 'border-status-err/40 bg-status-err/10 text-status-err'
+                          : 'border-border-strong bg-canvas text-ink-muted'
+                    }`}
+                  >
+                    {notifPerm === 'desktop'
+                      ? 'Native Desktop OS'
+                      : notifPerm === 'granted'
+                        ? 'Browser Push Allowed'
+                        : notifPerm === 'denied'
+                          ? 'Blocked in Browser'
+                          : notifPerm === 'default'
+                            ? 'Permission Needed'
+                            : 'Unsupported'}
+                  </span>
+                  <PillSwitch
+                    variant="inline"
+                    checked={notifPrefs.enabled}
+                    ariaLabel="Enable Attention Notifications"
+                    onChange={(next) => setNotifPrefs(saveNotificationPrefs({ enabled: next }))}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-border-subtle">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs text-ink-secondary">Play OS notification sound</span>
+                  <PillSwitch
+                    variant="inline"
+                    checked={notifPrefs.sound}
+                    ariaLabel="Play OS notification sound"
+                    onChange={(next) => setNotifPrefs(saveNotificationPrefs({ sound: next }))}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs text-ink-secondary">Notify on background turn complete</span>
+                  <PillSwitch
+                    variant="inline"
+                    checked={notifPrefs.notifyOnTurnComplete}
+                    ariaLabel="Notify on background turn complete"
+                    onChange={(next) =>
+                      setNotifPrefs(saveNotificationPrefs({ notifyOnTurnComplete: next }))
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {notifPerm === 'default' && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const nextPerm = await requestBrowserNotificationPermission();
+                      setNotifPerm(nextPerm);
+                      onToast?.(
+                        nextPerm === 'granted'
+                          ? 'Browser push notifications enabled'
+                          : `Browser notification permission: ${nextPerm}`,
+                        nextPerm === 'granted' ? 'info' : 'error'
+                      );
+                    }}
+                    className="kinetic-btn bg-accent px-3 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover cursor-pointer"
+                  >
+                    Enable Browser Push
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (notifPerm === 'default') {
+                      const granted = await requestBrowserNotificationPermission();
+                      setNotifPerm(granted);
+                    }
+                    const sent = await sendAttentionNotification({
+                      title: 'Llamero · Approval Needed (Test)',
+                      body: 'SHELL: npm test — Click to focus Llamero Workspace.',
+                      urgency: 'critical',
+                    });
+                    onToast?.(
+                      sent
+                        ? 'Sent test desktop notification'
+                        : 'Notification blocked or disabled — check toggle / browser permission',
+                      sent ? 'info' : 'error'
+                    );
+                  }}
+                  className="rounded-sm border border-border-strong bg-canvas px-3 py-1.5 font-mono text-xs text-ink hover:border-accent hover:text-accent transition-colors cursor-pointer"
+                >
+                  Send Test Notification
+                </button>
               </div>
             </div>
           </section>

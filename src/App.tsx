@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, Plus } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowLeft, Bell, Plus } from 'lucide-react';
 import type {
   BackendBuildState,
   ComputeBackendId,
@@ -40,6 +40,10 @@ import { ModelEditorDrawer } from './components/ModelEditorDrawer';
 import { WorkspaceView } from './components/workspace/WorkspaceView';
 import { KineticSlashes, LlameroIcon } from './components/LlameroMark';
 import { applyTheme, loadSavedTheme, type ThemeId } from './themes/theme';
+import {
+  loadNotificationPrefs,
+  sendAttentionNotification,
+} from './utils/notifications';
 
 type AppSection = 'home' | 'workspace' | 'models' | 'huggingface' | 'tooling' | 'settings' | 'logs';
 
@@ -110,6 +114,117 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3400);
   }, []);
+
+  // Push / Desktop Attention Notifications (deduplicated; silent on initial hydration)
+  const notificationsHydratedRef = useRef(false);
+  const seenApprovalIdsRef = useRef<Set<string>>(new Set());
+  const seenQuestionIdsRef = useRef<Set<string>>(new Set());
+  const prevSessionStatusRef = useRef<Map<string, string>>(new Map());
+
+  useEffect(() => {
+    const off = window.llamadDesktop?.onNotificationClick?.((data) => {
+      if (data?.tab === 'workspace' || !data?.tab) {
+        setSection('workspace');
+      }
+      if (data?.sessionId) {
+        setHarnessConfig((prev) =>
+          prev
+            ? {
+                ...prev,
+                workspacePrefs: { ...(prev.workspacePrefs || {}), lastSessionId: data.sessionId || undefined },
+              }
+            : prev
+        );
+      }
+    });
+    return () => {
+      off?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (loading) return;
+    if (!notificationsHydratedRef.current) {
+      notificationsHydratedRef.current = true;
+      for (const a of pendingApprovals) seenApprovalIdsRef.current.add(a.id);
+      for (const q of pendingQuestions) seenQuestionIdsRef.current.add(q.id);
+      for (const s of sessions) prevSessionStatusRef.current.set(s.id, s.status);
+      return;
+    }
+
+    for (const a of pendingApprovals) {
+      if (seenApprovalIdsRef.current.has(a.id)) continue;
+      seenApprovalIdsRef.current.add(a.id);
+      void sendAttentionNotification({
+        title: `Llamero · Approval Needed (${a.toolName})`,
+        body: `${a.action.toUpperCase()}: ${a.resource || a.reason || 'Tool execution requires approval'}`,
+        tag: `approval-${a.id}`,
+        sessionId: a.sessionId,
+        tab: 'workspace',
+        urgency: 'critical',
+        onClick: () => setSection('workspace'),
+      });
+    }
+
+    for (const q of pendingQuestions) {
+      if (seenQuestionIdsRef.current.has(q.id)) continue;
+      seenQuestionIdsRef.current.add(q.id);
+      const firstQ = q.questions[0]?.question || q.title || 'An agent is waiting for your input.';
+      void sendAttentionNotification({
+        title: 'Llamero · Agent Needs Input',
+        body: firstQ,
+        tag: `question-${q.id}`,
+        sessionId: q.sessionId,
+        tab: 'workspace',
+        urgency: 'critical',
+        onClick: () => setSection('workspace'),
+      });
+    }
+
+    const prefs = loadNotificationPrefs();
+    for (const s of sessions) {
+      const prevStatus = prevSessionStatusRef.current.get(s.id);
+      if (prevStatus && prevStatus !== s.status) {
+        if (s.status === 'awaiting_plan_review') {
+          void sendAttentionNotification({
+            title: 'Llamero · Plan Ready for Review',
+            body: `${s.title} is waiting for your plan approval.`,
+            tag: `plan-${s.id}`,
+            sessionId: s.id,
+            tab: 'workspace',
+            urgency: 'normal',
+            onClick: () => setSection('workspace'),
+          });
+        } else if (prevStatus === 'running' && s.status === 'error') {
+          void sendAttentionNotification({
+            title: 'Llamero · Agent Error',
+            body: s.error || `${s.title} encountered an error.`,
+            tag: `error-${s.id}`,
+            sessionId: s.id,
+            tab: 'workspace',
+            urgency: 'critical',
+            onClick: () => setSection('workspace'),
+          });
+        } else if (
+          prevStatus === 'running' &&
+          s.status === 'idle' &&
+          prefs.notifyOnTurnComplete
+        ) {
+          void sendAttentionNotification({
+            title: 'Llamero · Turn Complete',
+            body: `${s.title} finished and is ready for review.`,
+            tag: `done-${s.id}`,
+            sessionId: s.id,
+            tab: 'workspace',
+            urgency: 'normal',
+            onlyWhenUnfocused: true,
+            onClick: () => setSection('workspace'),
+          });
+        }
+      }
+      prevSessionStatusRef.current.set(s.id, s.status);
+    }
+  }, [loading, pendingApprovals, pendingQuestions, sessions]);
 
   const refreshLocalScan = useCallback(async () => {
     try {
@@ -1095,11 +1210,87 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
     setDrawerOpen(true);
   };
 
-  const toastPortal = toasts.length > 0 && (
+  const showFloatingAttention =
+    section !== 'workspace' && (pendingApprovals.length > 0 || pendingQuestions.length > 0);
+
+  const toastPortal = (toasts.length > 0 || showFloatingAttention) && (
     <div
-      className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm pointer-events-none"
+      className="fixed bottom-5 right-5 z-50 flex flex-col gap-2.5 max-w-sm pointer-events-none"
       aria-live="polite"
     >
+      {showFloatingAttention &&
+        pendingApprovals.slice(0, 2).map((approval) => (
+          <div
+            key={approval.id}
+            className="pointer-events-auto rounded-sm border border-status-warn/70 bg-surface p-3.5 shadow-xl space-y-2.5 text-xs"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-status-warn">
+                <Bell className="h-3.5 w-3.5 shrink-0" />
+                <span>Approval Needed · {approval.toolName}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSection('workspace')}
+                className="font-mono text-[10px] text-accent hover:underline shrink-0 cursor-pointer"
+              >
+                Open
+              </button>
+            </div>
+            <div className="font-mono text-[11px] text-ink break-all line-clamp-2">
+              {approval.action}: {approval.resource || approval.reason}
+            </div>
+            <div className="flex items-center gap-1.5 pt-0.5">
+              <button
+                type="button"
+                onClick={() => void handleResolveApproval(approval.id, 'once')}
+                className="flex-1 rounded-sm bg-accent px-2 py-1 text-[11px] font-semibold text-accent-ink hover:bg-accent-hover cursor-pointer"
+              >
+                Approve
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleResolveApproval(approval.id, 'session')}
+                className="rounded-sm border border-border-strong bg-canvas px-2 py-1 text-[11px] text-ink hover:border-accent hover:text-accent cursor-pointer"
+              >
+                Session
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleResolveApproval(approval.id, 'deny')}
+                className="rounded-sm border border-status-err/50 bg-status-err/10 px-2 py-1 text-[11px] font-medium text-status-err hover:bg-status-err hover:text-white cursor-pointer"
+              >
+                Deny
+              </button>
+            </div>
+          </div>
+        ))}
+
+      {showFloatingAttention &&
+        pendingQuestions.slice(0, 1).map((q) => (
+          <div
+            key={q.id}
+            className="pointer-events-auto rounded-sm border border-accent/70 bg-surface p-3.5 shadow-xl space-y-2 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-accent">
+                <Bell className="h-3.5 w-3.5 shrink-0" />
+                <span>Agent Needs Input</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSection('workspace')}
+                className="rounded-sm bg-accent px-2.5 py-1 text-[11px] font-semibold text-accent-ink hover:bg-accent-hover cursor-pointer"
+              >
+                Respond
+              </button>
+            </div>
+            <p className="text-[11px] text-ink-secondary line-clamp-2">
+              {q.questions[0]?.question || q.title || 'Click Respond to answer in Workspace.'}
+            </p>
+          </div>
+        ))}
+
       {toasts.map((t) => (
         <div
           key={t.id}

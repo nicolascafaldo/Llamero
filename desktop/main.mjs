@@ -4,7 +4,7 @@
  * already-running Llamero daemon on the preferred port) and renders the bundled
  * local UI inside a native desktop window with zero browser or internet reliance.
  */
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from 'electron';
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -366,6 +366,66 @@ ipcMain.handle('llamad:relaunch', async () => {
   app.relaunch();
   app.exit(0);
   return true;
+});
+
+const activeNotifications = new Set();
+
+ipcMain.handle('llamad:notify', (_event, payload) => {
+  try {
+    if (!Notification.isSupported()) return false;
+    const title = typeof payload?.title === 'string' && payload.title.trim()
+      ? payload.title.trim().slice(0, 120)
+      : 'Llamero';
+    const body = typeof payload?.body === 'string'
+      ? payload.body.trim().slice(0, 320)
+      : '';
+    const urgency =
+      payload?.urgency === 'critical' || payload?.urgency === 'low'
+        ? payload.urgency
+        : 'normal';
+    const silent = Boolean(payload?.silent);
+    const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId : null;
+    const tab = typeof payload?.tab === 'string' ? payload.tab : 'workspace';
+
+    const notification = new Notification({
+      title,
+      body,
+      urgency,
+      silent,
+    });
+    activeNotifications.add(notification);
+
+    notification.on('click', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+        mainWindow.webContents.send('llamad:notification-click', { sessionId, tab });
+      }
+    });
+    notification.on('close', () => {
+      activeNotifications.delete(notification);
+    });
+
+    notification.show();
+
+    if (
+      urgency === 'critical' &&
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      !mainWindow.isFocused()
+    ) {
+      try {
+        mainWindow.flashFrame(true);
+      } catch {
+        // unsupported on some platforms
+      }
+    }
+    return true;
+  } catch (err) {
+    logDesktopError('notify', err);
+    return false;
+  }
 });
 
 app.whenReady().then(async () => {
