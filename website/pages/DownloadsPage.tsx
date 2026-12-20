@@ -151,6 +151,15 @@ chmod +x setup-fedora45.sh
                   <span className="tabular-nums">
                     {loading ? 'Inspecting...' : formatBytes(bundleArt?.sizeBytes || 0)}
                   </span>
+                  {meta?.release?.shortSha && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums">
+                        {meta.release.ref ? `${meta.release.ref}@` : ''}
+                        {meta.release.shortSha}
+                      </span>
+                    </>
+                  )}
                 </div>
                 <span className="text-xs font-mono text-ink-muted">
                   {formatIsoDate(bundleArt?.updatedAt || null)}

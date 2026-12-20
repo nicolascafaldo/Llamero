@@ -689,18 +689,18 @@ export function SettingsView({
               <KineticSlashes size="xs" />
             </h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {/* Stream Model Thoughts toggle (Off by default to keep CPU/RAM lean) */}
+              {/* Stream Model Thoughts toggle (On by default so reasoning models show live output) */}
               <div className="kinetic-card rounded-sm border border-border-subtle bg-surface p-4 flex items-start justify-between gap-4">
                 <div className="space-y-1">
                   <div className="kinetic-heading text-xs text-ink">Stream Model Thoughts</div>
                   <p className="text-[11px] text-ink-muted leading-relaxed">
-                    Off by default so thinking tokens stay hidden under &ldquo;Generating...&rdquo; and avoid extra CPU/RAM overhead. Enable to stream reasoning live.
+                    On by default so reasoning models (Qwen3, DeepSeek-R1, QwQ, gpt-oss) stream live thoughts while thinking. Turn off to hide thoughts and show only a compact progress status.
                   </p>
                 </div>
                 <div className="shrink-0 pt-0.5">
                   <PillSwitch
                     variant="inline"
-                    checked={Boolean(harnessConfig.showReasoningStream)}
+                    checked={harnessConfig.showReasoningStream !== false}
                     ariaLabel="Stream Model Thoughts"
                     onChange={(next) =>
                       void onUpdateHarnessConfig({

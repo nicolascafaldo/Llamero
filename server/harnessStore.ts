@@ -291,7 +291,8 @@ export function createDefaultHarnessConfig(): HarnessConfig {
       lastPersonaId: null,
       workbenchOpen: false,
     },
-    showReasoningStream: false,
+    showReasoningStream: true,
+    autoCompact: true,
   };
 }
 
@@ -476,7 +477,9 @@ export function loadHarnessConfig(): HarnessConfig {
         parsed.computeBackend === 'cpu'
           ? parsed.computeBackend
           : undefined,
-      showReasoningStream: Boolean(parsed.showReasoningStream),
+      showReasoningStream:
+        parsed.showReasoningStream !== undefined ? Boolean(parsed.showReasoningStream) : true,
+      autoCompact: parsed.autoCompact !== undefined ? Boolean(parsed.autoCompact) : true,
     };
     return reloadExtensionsIntoConfig(base);
   } catch {
@@ -527,6 +530,7 @@ export function saveHarnessConfig(
     workspacePrefs: config.workspacePrefs || {},
     computeBackend: config.computeBackend,
     showReasoningStream: Boolean(config.showReasoningStream),
+    autoCompact: config.autoCompact !== undefined ? Boolean(config.autoCompact) : true,
   };
   fs.writeFileSync(HARNESS_CONFIG_PATH, JSON.stringify(toPersist, null, 2), 'utf8');
   return reloadExtensionsIntoConfig(config);
@@ -547,9 +551,15 @@ export function listSessionsFromDisk(): AgentSession[] {
       const parsed = JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, file), 'utf8')) as AgentSession;
       if (parsed && parsed.id) {
         // Reset transient running states on fresh boot
-        if (parsed.status === 'running' || parsed.status === 'queued' || parsed.status === 'awaiting_approval') {
+        if (
+          parsed.status === 'running' ||
+          parsed.status === 'queued' ||
+          parsed.status === 'compacting' ||
+          parsed.status === 'awaiting_approval'
+        ) {
           parsed.status = 'idle';
         }
+        parsed.activity = null;
         if (!parsed.usage) {
           parsed.usage = {
             totalInputTokens: 0,
@@ -639,6 +649,36 @@ const SAFE_AUTO_SHELL_PREFIXES = [
   'git branch',
   'ls',
   'pwd',
+  'which',
+  'whereis',
+  'command -v',
+  'uname',
+  'env',
+  'stat',
+  'file',
+  'tree',
+  'head',
+  'tail',
+  'wc',
+  'rg',
+  'fd',
+  'rpm -q',
+  'rpm -qa',
+  'dnf list',
+  'dpkg -l',
+  'dpkg-query',
+  'pacman -q',
+  'brew list',
+  'flatpak list',
+  'snap list',
+  'pip list',
+  'pip3 list',
+  'python3 --version',
+  'node --version',
+  'npm --version',
+  'npm list',
+  'pkg-config',
+  'ldconfig -p',
   'npm run lint',
   'npm run build',
   'npm test',
@@ -647,6 +687,8 @@ const SAFE_AUTO_SHELL_PREFIXES = [
   'cargo test',
   'go test',
 ];
+
+const SHELL_CHAIN_OR_REDIRECT_PATTERN = /[;&|`<>]|\$\(/;
 
 /**
  * Evaluates OpenCode last-rule-wins permission table combined with Antigravity's
@@ -695,7 +737,7 @@ export function evaluatePermission(params: {
     if (terminalPolicy === 'turbo') {
       return { effect: 'allow', matchedRule: 'terminalPolicy:turbo' };
     }
-    if (terminalPolicy === 'auto') {
+    if (terminalPolicy === 'auto' && !SHELL_CHAIN_OR_REDIRECT_PATTERN.test(normalized)) {
       const lower = normalized.toLowerCase();
       const isSafe = SAFE_AUTO_SHELL_PREFIXES.some(
         (prefix) => lower === prefix || lower.startsWith(`${prefix} `)

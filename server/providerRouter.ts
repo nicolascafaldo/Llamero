@@ -66,42 +66,63 @@ export async function proxyRemoteProviderChat(
     delete upstreamBody.stream_options;
   }
 
-  const upstreamRes = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(upstreamBody),
-  });
+  const abortCtrl = new AbortController();
+  const onClientClose = () => {
+    if (!res.writableEnded) {
+      abortCtrl.abort();
+    }
+  };
+  res.on('close', onClientClose);
 
-  const contentType = upstreamRes.headers.get('content-type') || 'application/json';
-  res.status(upstreamRes.status);
-  res.setHeader('Content-Type', contentType);
-  res.setHeader('X-Llamad-Provider', providerId);
-
-  if (contentType.includes('text/event-stream')) {
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
-  }
-
-  if (!upstreamRes.body) {
-    const text = await upstreamRes.text();
-    res.send(text);
-    return;
-  }
-
-  const reader = upstreamRes.body.getReader();
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    const upstreamRes = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(upstreamBody),
+      signal: abortCtrl.signal,
+    });
+
+    const contentType = upstreamRes.headers.get('content-type') || 'application/json';
+    res.status(upstreamRes.status);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Llamad-Provider', providerId);
+
+    if (contentType.includes('text/event-stream')) {
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.socket?.setNoDelay(true);
+      res.flushHeaders?.();
+    }
+
+    if (!upstreamRes.body) {
+      const text = await upstreamRes.text();
+      if (!res.writableEnded) res.send(text);
+      return;
+    }
+
+    const reader = upstreamRes.body.getReader();
+    try {
+      while (!abortCtrl.signal.aborted && !res.writableEnded) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!res.writableEnded) {
+          res.write(Buffer.from(value));
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
       if (!res.writableEnded) {
-        res.write(Buffer.from(value));
+        res.end();
       }
     }
-  } finally {
-    if (!res.writableEnded) {
-      res.end();
+  } catch (err) {
+    if (abortCtrl.signal.aborted || res.writableEnded) {
+      return;
     }
+    throw err;
+  } finally {
+    res.off('close', onClientClose);
   }
 }
 
@@ -111,87 +132,131 @@ async function proxyAnthropicAsOpenAI(
   body: Record<string, unknown>,
   res: Response
 ): Promise<void> {
+  const abortCtrl = new AbortController();
+  const onClientClose = () => {
+    if (!res.writableEnded) {
+      abortCtrl.abort();
+    }
+  };
+  res.on('close', onClientClose);
+
   const rawMessages = Array.isArray(body.messages)
-    ? (body.messages as Array<{ role: string; content?: string | null }>)
+    ? (body.messages as Array<{
+        role: string;
+        content?: string | null;
+        tool_calls?: Array<{ function?: { name?: string; arguments?: string } }>;
+      }>)
     : [];
   const systemParts: string[] = [];
   const anthropicMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
 
-  for (const m of rawMessages) {
-    const text = typeof m.content === 'string' ? m.content : '';
-    if (m.role === 'system') {
-      if (text) systemParts.push(text);
-    } else if (m.role === 'assistant') {
-      anthropicMessages.push({ role: 'assistant', content: text || '...' });
+  const pushRoleMessage = (role: 'user' | 'assistant', text: string) => {
+    const clean = text.trim() || '...';
+    const prev = anthropicMessages[anthropicMessages.length - 1];
+    if (prev && prev.role === role) {
+      // Anthropic Messages API strictly requires alternating user/assistant turns
+      prev.content = `${prev.content}\n\n${clean}`;
     } else {
-      anthropicMessages.push({ role: 'user', content: text || '...' });
+      anthropicMessages.push({ role, content: clean });
+    }
+  };
+
+  for (const m of rawMessages) {
+    const baseText = typeof m.content === 'string' ? m.content : '';
+    if (m.role === 'system') {
+      if (baseText) systemParts.push(baseText);
+    } else if (m.role === 'assistant') {
+      const tcText = Array.isArray(m.tool_calls)
+        ? m.tool_calls
+            .map((tc) => `[Called tool ${tc.function?.name || 'tool'}(${tc.function?.arguments || '{}'})]`)
+            .join('\n')
+        : '';
+      pushRoleMessage('assistant', [baseText, tcText].filter(Boolean).join('\n'));
+    } else if (m.role === 'tool') {
+      pushRoleMessage('user', `[Tool Result]\n${baseText}`);
+    } else {
+      pushRoleMessage('user', baseText);
     }
   }
 
-  const upstreamRes = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify({
-      model,
-      max_tokens: typeof body.max_tokens === 'number' ? body.max_tokens : 4096,
-      ...(systemParts.length > 0 ? { system: systemParts.join('\n\n') } : {}),
-      messages: anthropicMessages,
-    }),
-  });
-
-  const data = (await upstreamRes.json().catch(() => ({}))) as {
-    id?: string;
-    content?: Array<{ type: string; text?: string }>;
-    usage?: { input_tokens?: number; output_tokens?: number };
-    error?: { message?: string };
-  };
-
-  if (!upstreamRes.ok) {
-    res.status(upstreamRes.status).json({
-      error: { message: data.error?.message || `Anthropic HTTP ${upstreamRes.status}` },
-    });
-    return;
+  if (anthropicMessages.length === 0 || anthropicMessages[0].role !== 'user') {
+    anthropicMessages.unshift({ role: 'user', content: 'Continue.' });
   }
 
-  const content = (data.content || [])
-    .filter((c) => c.type === 'text' && typeof c.text === 'string')
-    .map((c) => c.text)
-    .join('');
+  try {
+    const upstreamRes = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: typeof body.max_tokens === 'number' ? body.max_tokens : 4096,
+        ...(systemParts.length > 0 ? { system: systemParts.join('\n\n') } : {}),
+        messages: anthropicMessages,
+      }),
+      signal: abortCtrl.signal,
+    });
 
-  const usage = {
-    prompt_tokens: data.usage?.input_tokens ?? 0,
-    completion_tokens: data.usage?.output_tokens ?? 0,
-    total_tokens: (data.usage?.input_tokens ?? 0) + (data.usage?.output_tokens ?? 0),
-  };
+    const data = (await upstreamRes.json().catch(() => ({}))) as {
+      id?: string;
+      content?: Array<{ type: string; text?: string }>;
+      usage?: { input_tokens?: number; output_tokens?: number };
+      error?: { message?: string };
+    };
 
-  if (body.stream) {
-    res.status(200);
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    const chunk = {
+    if (abortCtrl.signal.aborted || res.writableEnded) return;
+
+    if (!upstreamRes.ok) {
+      res.status(upstreamRes.status).json({
+        error: { message: data.error?.message || `Anthropic HTTP ${upstreamRes.status}` },
+      });
+      return;
+    }
+
+    const content = (data.content || [])
+      .filter((c) => c.type === 'text' && typeof c.text === 'string')
+      .map((c) => c.text)
+      .join('');
+
+    const usage = {
+      prompt_tokens: data.usage?.input_tokens ?? 0,
+      completion_tokens: data.usage?.output_tokens ?? 0,
+      total_tokens: (data.usage?.input_tokens ?? 0) + (data.usage?.output_tokens ?? 0),
+    };
+
+    if (body.stream) {
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      const chunk = {
+        id: data.id || `chatcmpl-${Date.now()}`,
+        object: 'chat.completion.chunk',
+        created: Math.floor(Date.now() / 1000),
+        model,
+        choices: [{ index: 0, delta: { role: 'assistant', content }, finish_reason: 'stop' }],
+        usage,
+      };
+      res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+
+    res.status(200).json({
       id: data.id || `chatcmpl-${Date.now()}`,
-      object: 'chat.completion.chunk',
+      object: 'chat.completion',
       created: Math.floor(Date.now() / 1000),
       model,
-      choices: [{ index: 0, delta: { role: 'assistant', content }, finish_reason: 'stop' }],
+      choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
       usage,
-    };
-    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-    res.write('data: [DONE]\n\n');
-    res.end();
-    return;
+    });
+  } catch (err) {
+    if (abortCtrl.signal.aborted || res.writableEnded) return;
+    throw err;
+  } finally {
+    res.off('close', onClientClose);
   }
-
-  res.status(200).json({
-    id: data.id || `chatcmpl-${Date.now()}`,
-    object: 'chat.completion',
-    created: Math.floor(Date.now() / 1000),
-    model,
-    choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
-    usage,
-  });
 }

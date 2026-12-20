@@ -101,9 +101,30 @@ export const BUILTIN_TOOL_CATALOG: BuiltinToolCatalogItem[] = [
     permissionAction: 'none',
   },
   {
+    name: 'check-installed',
+    category: 'Workspace Read & Search',
+    description: 'Verify whether CLI binaries, desktop apps, distro packages, Flatpaks, Python modules, Node packages, or native libraries are installed on this host or workspace.',
+    modes: ['plan', 'build'],
+    permissionAction: 'read',
+  },
+  {
+    name: 'find-files',
+    category: 'Workspace Read & Search',
+    description: 'Recursively find files anywhere in the workspace by glob pattern or filename substring.',
+    modes: ['plan', 'build'],
+    permissionAction: 'read',
+  },
+  {
     name: 'list-files',
     category: 'Workspace Read & Search',
-    description: 'List files and directory structure in the active workspace.',
+    description: 'List files and subdirectories in the workspace root or any specified subdirectory.',
+    modes: ['plan', 'build'],
+    permissionAction: 'read',
+  },
+  {
+    name: 'manage-mcp',
+    category: 'Workspace Read & Search',
+    description: 'Discover all configured MCP servers, inspect their status/tools, and connect any enabled MCP server on demand.',
     modes: ['plan', 'build'],
     permissionAction: 'read',
   },
@@ -117,14 +138,14 @@ export const BUILTIN_TOOL_CATALOG: BuiltinToolCatalogItem[] = [
   {
     name: 'read-file',
     category: 'Workspace Read & Search',
-    description: 'Read contents of any non-restricted file inside the workspace.',
+    description: 'Read contents of any non-restricted file inside the workspace with line numbers and optional start/end line pagination.',
     modes: ['plan', 'build'],
     permissionAction: 'read',
   },
   {
     name: 'run-command',
     category: 'File Editing & Shell',
-    description: 'Execute a shell command in the workspace subject to terminal & permission policies.',
+    description: 'Execute a shell command in the workspace with the full user login PATH, subject to terminal & permission policies.',
     modes: ['build'],
     permissionAction: 'shell',
   },
@@ -145,7 +166,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltinToolCatalogItem[] = [
   {
     name: 'search-files',
     category: 'Workspace Read & Search',
-    description: 'Search text substrings across workspace source files.',
+    description: 'Deeply search text or regex patterns across workspace source files with optional directory and glob filters.',
     modes: ['plan', 'build'],
     permissionAction: 'read',
   },
@@ -235,8 +256,10 @@ export interface HarnessConfig {
   agents: AgentProfile[];
   slashCommands: CustomSlashCommand[];
   disabledTools: string[];
-  /** Stream hidden reasoning/thinking tokens live to the UI (off by default to save CPU/RAM) */
+  /** Stream reasoning/thinking tokens live to the UI (on by default so reasoning models show live progress) */
   showReasoningStream?: boolean;
+  /** Automatically compact session context when approaching the active model's context budget (default true) */
+  autoCompact?: boolean;
   /** Legacy field kept optional for backward-compatible config parsing (tool loop is uncapped) */
   maxStepsPerTurn?: number;
   /** Unified single-source-of-truth directory paths (extensions/{mcps,tools,plugins}) */
@@ -308,6 +331,8 @@ export interface ToolCallRecord {
   approvalReason?: string;
   questionId?: string;
   matchedRule?: string;
+  /** True when bulky tool output was pruned during context compaction to save tokens */
+  prunedOutput?: boolean;
 }
 
 export interface TokenUsage {
@@ -326,6 +351,41 @@ export interface SessionTokenUsage {
   exact: boolean;
 }
 
+export type ContextSourceKind = 'configured' | 'base_model' | 'remote_provider' | 'fallback';
+
+export interface SessionContextBudget {
+  /** Effective context window limit in tokens (per slot when parallelSlots > 1) */
+  maxContextTokens: number;
+  /** Number of llama-server parallel decoding slots (-np); defaults to 1 */
+  parallelSlots?: number;
+  /** Base model native context length if detected (GGUF *.context_length or llama-server n_ctx_train) */
+  baseModelContextTokens: number | null;
+  /** Explicitly configured context size (> 0), or null when defaulting to the base model context */
+  configuredContextTokens: number | null;
+  /** Where maxContextTokens was resolved from */
+  source: ContextSourceKind;
+  /** Token threshold at which auto-compaction triggers (1/3 of maxContext when unset/base_model, ~80% when configured) */
+  autoCompactThresholdTokens: number;
+  /** Ratio of autoCompactThresholdTokens / maxContextTokens */
+  autoCompactRatio: number;
+  /** Whether auto-compaction is enabled */
+  autoCompactEnabled: boolean;
+}
+
+export interface CompactionMetadata {
+  trigger: 'manual' | 'auto' | 'overflow_recovery';
+  method: 'llm' | 'fallback';
+  summarizedMessageCount: number;
+  prunedToolOutputCount: number;
+  tokensBefore: number;
+  tokensAfter: number;
+  contextLimit: number;
+  thresholdTokens: number;
+  contextSource: ContextSourceKind;
+  modelAlias: string;
+  customInstructions?: string;
+}
+
 export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -342,12 +402,17 @@ export interface AgentMessage {
   usage?: TokenUsage;
   timestamp: number;
   compacted?: boolean;
+  /** Detailed metadata for OpenCode-style compaction checkpoint messages */
+  compaction?: CompactionMetadata;
+  /** ID of the compaction checkpoint message that archived this earlier message out of the active LLM window */
+  compactedIntoId?: string;
 }
 
 export type SessionStatus =
   | 'idle'
   | 'queued'
   | 'running'
+  | 'compacting'
   | 'awaiting_approval'
   | 'awaiting_question'
   | 'awaiting_plan_review'
@@ -367,7 +432,20 @@ export interface AgentSession {
   artifacts: SessionArtifacts;
   tokenEstimate: number;
   usage: SessionTokenUsage;
+  /** Resolved context window and auto-compact budget for the session's active model */
+  contextBudget?: SessionContextBudget;
+  /** Optional swarm membership metadata when this session is managed by a native SwarmRun */
+  swarmContext?: {
+    swarmId: string;
+    memberName: string;
+    role: 'coordinator' | 'worker' | 'peer' | 'verifier';
+    topology: 'smolswarm_peers' | 'coordinator_team';
+    boardDir: string;
+    worktreePath?: string | null;
+  } | null;
   touchedFiles: string[];
+  /** Transient live stage description while running (e.g. loading model, prefill, thinking, tool call) */
+  activity?: string | null;
   error?: string | null;
   createdAt: number;
   updatedAt: number;

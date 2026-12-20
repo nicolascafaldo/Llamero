@@ -63,8 +63,11 @@ import {
   launchUrlInBrowser,
 } from './server/browserService.ts';
 import { NetworkManager } from './server/networkManager.ts';
+import { SwarmManager } from './server/swarmManager.ts';
+import { warmHostEnvironment } from './server/hostEnvironment.ts';
 import type { AgentMode, ArtifactType, HarnessConfig } from './shared/harnessTypes.ts';
 import type { ModelProviderId } from './shared/oauthTypes.ts';
+import type { SwarmLaunchRequest } from './shared/swarmTypes.ts';
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10) || 3000;
 const HOST = process.env.LLAMAD_HOST || '0.0.0.0';
@@ -83,9 +86,15 @@ async function startServer() {
   const sseClients = new Set<Response>();
   const broadcastSse = (event: string, data: unknown) => {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const res of sseClients) {
-      if (!res.writableEnded) {
+    for (const res of Array.from(sseClients)) {
+      if (res.writableEnded || res.destroyed) {
+        sseClients.delete(res);
+        continue;
+      }
+      try {
         res.write(payload);
+      } catch {
+        sseClients.delete(res);
       }
     }
   };
@@ -93,7 +102,9 @@ async function startServer() {
   const initialHarnessCfg = loadHarnessConfig();
   const oauthManager = new OAuthManager(PORT);
   const mcpManager = new McpManager(initialHarnessCfg.mcpServers, oauthManager);
-  const orchestrator = new AgentOrchestrator(lifecycle, mcpManager, PORT);
+  const orchestrator = new AgentOrchestrator(lifecycle, mcpManager, PORT, oauthManager);
+  const swarmManager = new SwarmManager(orchestrator, lifecycle);
+  orchestrator.setSwarmDelegate(swarmManager);
   const backendBuilder = new BackendBuilder(
     initialConfig.llamaServerBin,
     initialHarnessCfg.computeBackend
@@ -102,12 +113,23 @@ async function startServer() {
     lifecycle.addLog(level, source, message)
   );
 
-  lifecycle.on('status', (status) => broadcastSse('status', status));
+  lifecycle.on('status', (status) => {
+    broadcastSse('status', status);
+    orchestrator.refreshAllSessionBudgets();
+  });
   lifecycle.on('log', (entry) => broadcastSse('log', entry));
   lifecycle.on('logs-cleared', () => broadcastSse('logs-cleared', {}));
   lifecycle.on('config', (cfg) => {
     broadcastSse('config', { config: cfg, rawYaml: loadRawYamlFromDisk() });
     backendBuilder.refresh(cfg.llamaServerBin, orchestrator.getConfig().computeBackend);
+    orchestrator.refreshAllSessionBudgets();
+    broadcastSse(
+      'swarm-update',
+      swarmManager.getSnapshot(
+        orchestrator.getConfig().activeWorkspace,
+        lifecycle.getStatus().activeAlias
+      )
+    );
   });
   lifecycle.on('swap-event', (evt: { fromAlias: string | null; toAlias: string | null; reason: string; durationMs: number }) => {
     telemetry.recordSwapEvent(evt);
@@ -121,6 +143,7 @@ async function startServer() {
   orchestrator.on('harness-config', (cfg) => broadcastSse('harness-config', cfg));
   orchestrator.on('approvals-update', (list) => broadcastSse('approvals-update', list));
   orchestrator.on('questions-update', (list) => broadcastSse('questions-update', list));
+  swarmManager.on('swarm-update', (snapshot) => broadcastSse('swarm-update', snapshot));
   mcpManager.on('update', (runtimes) => broadcastSse('mcp-update', runtimes));
   backendBuilder.on('update', (state) => broadcastSse('backend-build', state));
   networkManager.on('update', (snapshot) => broadcastSse('network-update', snapshot));
@@ -150,13 +173,18 @@ async function startServer() {
     next();
   });
 
-  // Auto-reconnect previously connected MCP servers in background on startup
-  const persistedMcps = initialHarnessCfg.connectedMcpIds || [];
-  if (persistedMcps.length > 0) {
+  // Pre-warm enriched host PATH/runtime summary off the critical startup path
+  warmHostEnvironment();
+
+  // Only reconnect MCP servers that the user explicitly connected previously.
+  // All other enabled MCP servers remain discoverable and connectable on demand via manage_mcp
+  // so local models are not flooded with 40+ tool schemas on every turn.
+  const previouslyConnected = (initialHarnessCfg.connectedMcpIds || []).filter((id) =>
+    Boolean(initialHarnessCfg.mcpServers[id]?.enabled)
+  );
+  if (previouslyConnected.length > 0) {
     void Promise.allSettled(
-      persistedMcps
-        .filter((id) => Boolean(initialHarnessCfg.mcpServers[id]?.enabled))
-        .map((id) => mcpManager.connectServer(id))
+      previouslyConnected.map((id) => mcpManager.ensureServerConnected(id))
     );
   }
 
@@ -353,24 +381,32 @@ async function startServer() {
         (upstreamRes) => {
           const statusCode = upstreamRes.statusCode || 502;
           const contentType = upstreamRes.headers['content-type'] || 'application/json';
+          const isEventStream = contentType.includes('text/event-stream');
           res.status(statusCode);
           res.setHeader('Content-Type', contentType);
-          if (contentType.includes('text/event-stream')) {
+          if (isEventStream) {
             res.setHeader('Cache-Control', 'no-cache');
             res.setHeader('Connection', 'keep-alive');
             res.setHeader('X-Accel-Buffering', 'no');
+            res.socket?.setNoDelay(true);
+            res.flushHeaders?.();
           }
 
-          // Passively capture llama-server timings (tok/s) from response tail without buffering stream
+          // Forward chunks immediately without buffering while passively capturing llama-server timings (tok/s)
           let tailBuffer = '';
           upstreamRes.on('data', (chunk: Buffer) => {
             const text = chunk.toString('utf8');
             tailBuffer = (tailBuffer + text).slice(-2048);
+            if (!res.writableEnded && !res.destroyed) {
+              res.write(chunk);
+            }
           });
 
-          upstreamRes.pipe(res);
           upstreamRes.on('end', () => {
             finishTracking();
+            if (!res.writableEnded && !res.destroyed) {
+              res.end();
+            }
             const predMatch = tailBuffer.match(/"predicted_per_second"\s*:\s*([0-9.]+)/);
             const promptMatch = tailBuffer.match(/"prompt_per_second"\s*:\s*([0-9.]+)/);
             if (predMatch || promptMatch) {
@@ -392,12 +428,18 @@ async function startServer() {
             lifecycle.addLog('error', 'proxy', `Upstream stream error: ${err.message}`);
             if (!res.headersSent) {
               res.status(502).json({ error: { message: 'Upstream llama-server stream failed.' } });
-            } else {
+            } else if (!res.writableEnded) {
               res.end();
             }
           });
         }
       );
+
+      upstreamReq.setTimeout(0);
+      upstreamReq.on('socket', (socket) => {
+        socket.setNoDelay(true);
+        socket.setKeepAlive(true, 15000);
+      });
 
       upstreamReq.on('error', (err) => {
         finishTracking();
@@ -412,7 +454,7 @@ async function startServer() {
         }
       });
 
-      req.on('close', () => {
+      res.on('close', () => {
         if (!res.writableEnded) {
           upstreamReq.destroy();
           finishTracking();
@@ -445,20 +487,38 @@ async function startServer() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.socket?.setNoDelay(true);
     res.flushHeaders?.();
 
     sseClients.add(res);
     res.write(`event: status\ndata: ${JSON.stringify(lifecycle.getStatus())}\n\n`);
     res.write(`event: telemetry\ndata: ${JSON.stringify(latestTelemetry)}\n\n`);
     res.write(`event: backend-build\ndata: ${JSON.stringify(backendBuilder.getState())}\n\n`);
+    res.write(
+      `event: swarm-update\ndata: ${JSON.stringify(
+        swarmManager.getSnapshot(
+          orchestrator.getConfig().activeWorkspace,
+          lifecycle.getStatus().activeAlias
+        )
+      )}\n\n`
+    );
 
     const keepalive = setInterval(() => {
-      if (!res.writableEnded) {
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(keepalive);
+        sseClients.delete(res);
+        return;
+      }
+      try {
         res.write(': heartbeat\n\n');
+      } catch {
+        clearInterval(keepalive);
+        sseClients.delete(res);
       }
     }, 15000);
 
-    req.on('close', () => {
+    res.on('close', () => {
       clearInterval(keepalive);
       sseClients.delete(res);
     });
@@ -1418,9 +1478,14 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/sessions/:id/compact', (req, res) => {
+  app.post('/api/sessions/:id/compact', async (req, res) => {
     try {
-      const session = orchestrator.compactSession(req.params.id);
+      const instructions =
+        typeof req.body?.instructions === 'string' ? req.body.instructions.trim() : undefined;
+      const session = await orchestrator.compactSession(req.params.id, {
+        trigger: 'manual',
+        instructions,
+      });
       res.json({ session });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Compact failed.' });
@@ -1763,6 +1828,171 @@ async function startServer() {
   });
 
   // =========================================================================
+  // 4b-bis. Native Multi-Agent Swarm Orchestration API (/api/swarm/*)
+  // =========================================================================
+
+  app.get('/api/swarm/state', (req, res) => {
+    const ws =
+      typeof req.query.workspacePath === 'string' && req.query.workspacePath.trim()
+        ? req.query.workspacePath.trim()
+        : orchestrator.getConfig().activeWorkspace;
+    const modelAlias =
+      typeof req.query.modelAlias === 'string' && req.query.modelAlias.trim()
+        ? req.query.modelAlias.trim()
+        : lifecycle.getStatus().activeAlias;
+    res.json(swarmManager.getSnapshot(ws, modelAlias));
+  });
+
+  app.post('/api/swarm/launch', (req, res) => {
+    try {
+      const body = (req.body || {}) as Partial<SwarmLaunchRequest>;
+      const run = swarmManager.launchSwarm({
+        title: typeof body.title === 'string' ? body.title : undefined,
+        goal: typeof body.goal === 'string' ? body.goal : '',
+        topology: body.topology === 'coordinator_team' ? 'coordinator_team' : 'smolswarm_peers',
+        modelAlias: typeof body.modelAlias === 'string' ? body.modelAlias : '',
+        agentCount: typeof body.agentCount === 'number' ? body.agentCount : undefined,
+        useGitWorktrees: typeof body.useGitWorktrees === 'boolean' ? body.useGitWorktrees : false,
+        includeVerifier: typeof body.includeVerifier === 'boolean' ? body.includeVerifier : true,
+        maxTurnsPerAgent:
+          typeof body.maxTurnsPerAgent === 'number' ? body.maxTurnsPerAgent : undefined,
+        workspacePath: typeof body.workspacePath === 'string' ? body.workspacePath : undefined,
+      });
+      res.json({
+        run,
+        snapshot: swarmManager.getSnapshot(run.workspacePath, run.modelAlias),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to launch swarm.' });
+    }
+  });
+
+  app.post('/api/swarm/:id/post', (req, res) => {
+    try {
+      const text = typeof req.body?.text === 'string' ? req.body.text : '';
+      const channel = typeof req.body?.channel === 'string' ? req.body.channel : undefined;
+      const result = swarmManager.postUserMessage(req.params.id, text, channel);
+      res.json({
+        ...result,
+        snapshot: swarmManager.getSnapshot(result.run.workspacePath, result.run.modelAlias),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to post board message.' });
+    }
+  });
+
+  app.post('/api/swarm/:id/stop', (req, res) => {
+    try {
+      const run = swarmManager.stopSwarm(req.params.id);
+      res.json({
+        run,
+        snapshot: swarmManager.getSnapshot(run.workspacePath, run.modelAlias),
+      });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Swarm run not found.' });
+    }
+  });
+
+  app.post('/api/swarm/:id/members/:name/stop', (req, res) => {
+    try {
+      const run = swarmManager.stopMember(req.params.id, req.params.name);
+      res.json({
+        run,
+        snapshot: swarmManager.getSnapshot(run.workspacePath, run.modelAlias),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not stop swarm member.' });
+    }
+  });
+
+  app.post('/api/swarm/:id/worktrees/cleanup', (req, res) => {
+    try {
+      const run = swarmManager.cleanupWorktrees(req.params.id);
+      res.json({
+        run,
+        snapshot: swarmManager.getSnapshot(run.workspacePath, run.modelAlias),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not clean up worktrees.' });
+    }
+  });
+
+  app.delete('/api/swarm/:id', (req, res) => {
+    try {
+      const cleanup = req.query.cleanupWorktrees !== 'false';
+      swarmManager.deleteSwarm(req.params.id, cleanup);
+      res.json({
+        deleted: true,
+        snapshot: swarmManager.getSnapshot(
+          orchestrator.getConfig().activeWorkspace,
+          lifecycle.getStatus().activeAlias
+        ),
+      });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Swarm run not found.' });
+    }
+  });
+
+  // Headless loopback bridge for external swarm-runtime workers (extensions/mcps/swarm/swarm-runtime/llamero-worker.mjs)
+  app.post('/api/swarm/worker-turn', async (req, res) => {
+    const remoteIp = req.socket.remoteAddress || req.ip || '';
+    const isLoopback =
+      remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+    if (!isLoopback) {
+      res.status(403).json({ error: 'Swarm worker bridge is restricted to loopback requests.' });
+      return;
+    }
+    try {
+      const agent = typeof req.body?.agent === 'string' && req.body.agent.trim() ? req.body.agent.trim() : 'worker';
+      const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+      if (!prompt) {
+        res.status(400).json({ error: 'Worker prompt is required.' });
+        return;
+      }
+      const requestedModel =
+        typeof req.body?.model === 'string' && req.body.model.trim()
+          ? req.body.model.trim()
+          : lifecycle.getStatus().activeAlias || Object.keys(lifecycle.getConfig().models)[0] || '';
+      if (!requestedModel) {
+        res.status(400).json({ error: 'No local model configured in Llamero.' });
+        return;
+      }
+      const sessionId =
+        typeof req.body?.sessionId === 'string' && /^ses_[A-Za-z0-9_-]+$/.test(req.body.sessionId)
+          ? req.body.sessionId
+          : `ses_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+
+      const upstream = await fetch(`http://127.0.0.1:${PORT}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: requestedModel,
+          stream: false,
+          messages: [
+            {
+              role: 'system',
+              content: `You are swarm worker "@${agent}" running through Llamero. Respond concisely with concrete findings, actions, or board updates.`,
+            },
+            { role: 'user', content: prompt },
+          ],
+        }),
+      });
+      if (!upstream.ok) {
+        const errText = await upstream.text().catch(() => `HTTP ${upstream.status}`);
+        res.status(upstream.status).json({ error: errText });
+        return;
+      }
+      const data = (await upstream.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = data.choices?.[0]?.message?.content || '';
+      res.json({ sessionId, model: requestedModel, content });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Worker turn failed.' });
+    }
+  });
+
+  // =========================================================================
   // 4c. Optional Hosted Public Website Routes (omitted in standalone app builds)
   // =========================================================================
   if (process.env.LLAMERO_STANDALONE_APP !== 'true') {
@@ -1790,10 +2020,19 @@ async function startServer() {
     (!fs.existsSync(path.resolve(process.cwd(), 'vite.config.ts')) &&
       fs.existsSync(path.join(distDir, 'index.html')));
 
+  const httpServer = http.createServer(app);
+  // Local GGUF loading, prompt evaluation, and long streaming turns can exceed Node's default 5-minute requestTimeout
+  httpServer.requestTimeout = 0;
+  httpServer.timeout = 0;
+  httpServer.keepAliveTimeout = 65_000;
+
   if (!useStaticDist) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1804,15 +2043,24 @@ async function startServer() {
     });
   }
 
-  const httpServer = app.listen(PORT, HOST, () => {
-    console.log(`Llamero listening on http://${HOST}:${PORT}`);
-  });
   httpServer.on('error', (err: NodeJS.ErrnoException) => {
     console.error(`[llamero] Failed to bind http://${HOST}:${PORT}: ${err.message}`);
     process.exit(1);
   });
+  httpServer.listen(PORT, HOST, () => {
+    console.log(`Llamero listening on http://${HOST}:${PORT}`);
+  });
 
   const handleExit = async () => {
+    for (const run of swarmManager.listRuns()) {
+      if (run.status === 'running') {
+        try {
+          swarmManager.stopSwarm(run.id);
+        } catch {
+          // ignore
+        }
+      }
+    }
     networkManager.shutdown();
     mcpManager.shutdownAll();
     await lifecycle.shutdown();

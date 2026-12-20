@@ -12,6 +12,7 @@ import {
   type ExtensionsPaths,
   type McpServerConfig,
 } from '../shared/harnessTypes.ts';
+import { getEnrichedEnv } from './hostEnvironment.ts';
 
 const BUILTIN_TOOL_NAMES = new Set(BUILTIN_TOOL_CATALOG.map((t) => t.name));
 
@@ -942,12 +943,11 @@ export function runCustomTool(
     const proc = spawn(tool.command, [...tool.args, ...extraArgs], {
       cwd: workspacePath,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
+      env: getEnrichedEnv({
         LLAMERO_WORKSPACE: workspacePath,
         LLAMERO_TOOL_NAME: tool.name,
         LLAMERO_TOOL_INPUT: JSON.stringify(toolArgs || {}),
-      },
+      }),
     });
 
     let stdout = '';

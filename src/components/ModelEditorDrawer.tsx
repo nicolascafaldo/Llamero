@@ -199,7 +199,7 @@ function createBlankModel(defaultKeepAliveSec: number): ModelEntry {
     wrapper: { type: 'none' },
     llamaArgs: {
       ngl: 'auto',
-      ctxSize: 32768,
+      ctxSize: 0,
       batchSize: 2048,
       ubatchSize: 512,
       parallel: 1,
@@ -880,9 +880,42 @@ export function ModelEditorDrawer({
             <div className="space-y-7">
               {/* 1. Core llama-server Flags */}
               <section className="space-y-4">
-                <h3 className="text-xs font-semibold text-ink border-b border-border-subtle pb-2">
-                  Core flags
-                </h3>
+                <div className="flex items-center justify-between gap-2 border-b border-border-subtle pb-2">
+                  <h3 className="text-xs font-semibold text-ink">Core flags</h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraft((prev) => {
+                        const existing = [...(prev.llamaArgs.extraArgs || [])];
+                        if (!existing.includes('--no-mmproj')) {
+                          existing.push('--no-mmproj');
+                        }
+                        const cpIdx = existing.findIndex(
+                          (t) => t === '--ctx-checkpoints' || t.startsWith('--ctx-checkpoints=')
+                        );
+                        if (cpIdx === -1) {
+                          existing.push('--ctx-checkpoints', '4');
+                        }
+                        return {
+                          ...prev,
+                          llamaArgs: {
+                            ...prev.llamaArgs,
+                            parallel: Math.max(4, prev.llamaArgs.parallel > 0 ? prev.llamaArgs.parallel : 4),
+                            ctxSize: prev.llamaArgs.ctxSize >= 65536 ? prev.llamaArgs.ctxSize : 131072,
+                            flashAttn: 'on',
+                            cacheTypeK: 'q8_0',
+                            cacheTypeV: 'q8_0',
+                            jinja: true,
+                            extraArgs: existing,
+                          },
+                        };
+                      });
+                    }}
+                    className="px-2.5 py-1 text-[11px] font-mono rounded-sm border border-accent/60 bg-accent-soft/40 text-accent hover:bg-accent hover:text-accent-ink transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    Apply Swarm Preset (-np 4)
+                  </button>
+                </div>
 
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-3.5">
                   <div>
@@ -923,9 +956,12 @@ export function ModelEditorDrawer({
                         const val = Number(e.target.value);
                         updateArgs('ctxSize', Number.isFinite(val) ? Math.max(0, val) : 0);
                       }}
-                      placeholder="0 = model default"
+                      placeholder="0 = base model ctx (auto-compact at 1/3)"
                       className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs tabular-nums text-ink focus:border-accent focus:outline-none transition-colors"
                     />
+                    <p className="mt-1 text-[10px] text-ink-muted">
+                      0 uses the base model&apos;s native context and auto-compacts at 1/3 max ctx.
+                    </p>
                   </div>
 
                   <div>
@@ -991,6 +1027,20 @@ export function ModelEditorDrawer({
                       }}
                       className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs tabular-nums text-ink focus:border-accent focus:outline-none transition-colors"
                     />
+                    {(draft.llamaArgs.parallel > 1 || draft.llamaArgs.parallel === -1) && (
+                      <p className="mt-1 text-[10px] font-mono text-accent tabular-nums">
+                        {draft.llamaArgs.ctxSize > 0
+                          ? `Per-slot: ${Math.floor(
+                              draft.llamaArgs.ctxSize /
+                                (draft.llamaArgs.parallel === -1 ? 4 : draft.llamaArgs.parallel)
+                            ).toLocaleString()} tok (${draft.llamaArgs.ctxSize.toLocaleString()} ÷ ${
+                              draft.llamaArgs.parallel === -1 ? 'auto' : draft.llamaArgs.parallel
+                            })`
+                          : `Shared base ctx ÷ ${
+                              draft.llamaArgs.parallel === -1 ? 'auto' : draft.llamaArgs.parallel
+                            } slots`}
+                      </p>
+                    )}
                   </div>
 
                   <div>

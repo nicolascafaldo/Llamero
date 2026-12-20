@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import http from 'node:http';
 import {
   compareAlphaNum,
   normalizeUniversalName,
@@ -10,17 +11,21 @@ import {
   type AgentQuestionItem,
   type AgentSession,
   type ArtifactType,
+  type CompactionMetadata,
+  type ContextSourceKind,
   type HarnessConfig,
   type PendingApproval,
   type PendingQuestion,
   type PermissionAction,
   type QuestionAnswerPayload,
   type ReviewComment,
+  type SessionContextBudget,
   type TaskChecklistItem,
   type ToolCallRecord,
   type ToolSourceKind,
 } from '../shared/harnessTypes.ts';
 import type { LlamaLifecycleManager } from './lifecycle.ts';
+import type { OAuthManager } from './oauthManager.ts';
 import {
   deleteSessionFromDisk,
   evaluatePermission,
@@ -38,8 +43,11 @@ import {
 import { parseProviderModelAlias } from './providerRouter.ts';
 import type { McpManager } from './mcpManager.ts';
 import {
+  findWorkspaceFiles,
   flattenWorkspaceFiles,
   generateAgentsMdDraft,
+  getWorkspaceOrientationSummary,
+  listWorkspaceDirectory,
   listWorkspaceTree,
   patchWorkspaceFile,
   readAgentsMd,
@@ -48,6 +56,11 @@ import {
   searchWorkspaceText,
   writeWorkspaceFile,
 } from './workspaceService.ts';
+import {
+  getEnrichedEnv,
+  getHostEnvironmentSummary,
+  inspectInstalledTargets,
+} from './hostEnvironment.ts';
 
 interface ApprovalResolver {
   approval: PendingApproval;
@@ -57,6 +70,27 @@ interface ApprovalResolver {
 interface QuestionResolver {
   question: PendingQuestion;
   resolve: (result: { payload?: QuestionAnswerPayload; interrupted?: boolean }) => void;
+}
+
+export interface SwarmToolDelegate {
+  getSwarmPromptBlock(session: AgentSession): string;
+  postMessage(
+    swarmId: string,
+    memberName: string,
+    text: string,
+    channel?: string
+  ): { messageId: string; totalCount: number; wokenMembers: string[] };
+  readBoard(
+    swarmId: string,
+    memberName: string,
+    options?: { last?: number; channel?: string; sinceId?: string }
+  ): string;
+  waitBoard(
+    swarmId: string,
+    memberName: string,
+    options?: { timeoutSec?: number; channel?: string; signal?: AbortSignal }
+  ): Promise<string>;
+  getSwarmStatusText(swarmId: string, memberName: string): string;
 }
 
 function normalizeQuestionItems(args: Record<string, unknown>): AgentQuestionItem[] {
@@ -125,6 +159,204 @@ interface BuiltinToolSpec {
   };
 }
 
+/**
+ * Strip JSON Schema keywords that cause llama.cpp's GBNF grammar converter to stall,
+ * blow up combinatorially (nested minItems/maxItems), or reject valid MCP/built-in schemas.
+ */
+function sanitizeSchemaForLlama(node: unknown, depth = 0): Record<string, unknown> {
+  if (!node || typeof node !== 'object' || Array.isArray(node) || depth > 8) {
+    return { type: 'object', properties: {} };
+  }
+  const src = node as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+
+  if (typeof src.type === 'string') {
+    out.type = src.type;
+  } else if (Array.isArray(src.type)) {
+    const nonNull = src.type.find((t) => typeof t === 'string' && t !== 'null');
+    out.type = typeof nonNull === 'string' ? nonNull : 'string';
+  }
+  if (typeof src.description === 'string' && src.description.trim()) {
+    out.description = src.description.trim().slice(0, 320);
+  }
+  if (Array.isArray(src.enum) && src.enum.length > 0 && src.enum.length <= 32) {
+    out.enum = src.enum.filter(
+      (v) => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
+    );
+  }
+  if (src.properties && typeof src.properties === 'object' && !Array.isArray(src.properties)) {
+    const cleanProps: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(src.properties as Record<string, unknown>)) {
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        cleanProps[k] = sanitizeSchemaForLlama(v, depth + 1);
+      }
+    }
+    out.properties = cleanProps;
+    if (!out.type) out.type = 'object';
+  }
+  if (Array.isArray(src.required)) {
+    const propKeys =
+      out.properties && typeof out.properties === 'object'
+        ? new Set(Object.keys(out.properties as Record<string, unknown>))
+        : null;
+    const req = src.required.filter(
+      (k): k is string => typeof k === 'string' && (!propKeys || propKeys.has(k))
+    );
+    if (req.length > 0) out.required = req;
+  }
+  if (src.items && typeof src.items === 'object' && !Array.isArray(src.items)) {
+    out.items = sanitizeSchemaForLlama(src.items, depth + 1);
+    if (!out.type) out.type = 'array';
+  }
+  if (!out.type) {
+    out.type = depth === 0 ? 'object' : 'string';
+  }
+  if (depth === 0 && out.type === 'object' && !out.properties) {
+    out.properties = {};
+  }
+  return out;
+}
+
+function buildTextToolPromptFallback(tools: BuiltinToolSpec[]): string {
+  const listed = tools
+    .slice(0, 28)
+    .map((t) => {
+      const props = (t.function.parameters?.properties || {}) as Record<string, { type?: string }>;
+      const req = new Set(
+        Array.isArray(t.function.parameters?.required)
+          ? (t.function.parameters.required as string[])
+          : []
+      );
+      const argSig = Object.entries(props)
+        .map(([k, v]) => `${k}${req.has(k) ? '' : '?'}: ${v?.type || 'any'}`)
+        .join(', ');
+      return `- \`${t.function.name}(${argSig})\`: ${t.function.description.slice(0, 140)}`;
+    })
+    .join('\n');
+  return [
+    '\n## Text Tool-Calling Fallback',
+    'Native JSON tool calling was unavailable for this model template. When you need to call a tool, output a tag block using exact JSON:',
+    '<tool_call>{"name": "tool_name", "arguments": {"arg": "value"}}</tool_call>',
+    'Wait for the tool result before continuing. Available tools:',
+    listed,
+  ].join('\n');
+}
+
+function isToolCompatError(errTxt: string): boolean {
+  const lower = errTxt.toLowerCase();
+  return (
+    lower.includes('tool') ||
+    lower.includes('grammar') ||
+    lower.includes('gbnf') ||
+    lower.includes('jinja') ||
+    lower.includes('chat template') ||
+    lower.includes('stream_options') ||
+    lower.includes('json schema') ||
+    lower.includes('json_schema') ||
+    lower.includes('failed to convert') ||
+    lower.includes('unsupported')
+  );
+}
+
+interface LocalHttpStreamResponse {
+  ok: boolean;
+  status: number;
+  contentType: string;
+  stream: http.IncomingMessage;
+  readText: () => Promise<string>;
+}
+
+/**
+ * Direct Node http.request client for local proxy calls.
+ * Eliminates Node undici fetch()'s 300s headersTimeout/bodyTimeout and ensures immediate unbuffered SSE delivery.
+ */
+function httpPostLocalStream(
+  port: number,
+  urlPath: string,
+  payload: unknown,
+  signal?: AbortSignal
+): Promise<LocalHttpStreamResponse> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      reject(err);
+      return;
+    }
+
+    const bodyStr = JSON.stringify(payload);
+    let settled = false;
+
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: urlPath,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream, application/json',
+          'Content-Length': Buffer.byteLength(bodyStr),
+        },
+      },
+      (res) => {
+        const cleanupAbort = () => {
+          signal?.removeEventListener('abort', onAbort);
+        };
+        res.once('end', cleanupAbort);
+        res.once('close', cleanupAbort);
+        res.once('error', cleanupAbort);
+
+        const status = res.statusCode || 500;
+        const rawCt = res.headers['content-type'];
+        const contentType = (Array.isArray(rawCt) ? rawCt[0] : rawCt || '').toLowerCase();
+
+        settled = true;
+        resolve({
+          ok: status >= 200 && status < 300,
+          status,
+          contentType,
+          stream: res,
+          readText: () =>
+            new Promise<string>((resText, rejText) => {
+              const chunks: Buffer[] = [];
+              res.on('data', (c: Buffer) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+              res.once('end', () => resText(Buffer.concat(chunks).toString('utf8')));
+              res.once('error', rejText);
+            }),
+        });
+      }
+    );
+
+    req.setTimeout(0);
+    req.on('socket', (socket) => {
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, 15_000);
+    });
+
+    const onAbort = () => {
+      const abortErr = new Error('Aborted');
+      abortErr.name = 'AbortError';
+      req.destroy(abortErr);
+      if (!settled) {
+        settled = true;
+        reject(abortErr);
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    req.on('error', (err) => {
+      signal?.removeEventListener('abort', onAbort);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+
+    req.end(bodyStr);
+  });
+}
+
 function makeId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
 }
@@ -139,18 +371,78 @@ function toSnakeToolName(raw: string): string {
   return cleaned || 'tool';
 }
 
+const DEFAULT_BASE_CONTEXT_FALLBACK = 32768;
+
+const OPENCODE_COMPACTION_SYSTEM_PROMPT = `You are a coding-session context compaction specialist. Your sole job is to produce a dense, high-signal continuation handoff summary so the next agent turn can seamlessly resume work with zero loss of critical context.
+
+Rules:
+- Do NOT call any tools and do NOT answer the user's pending request directly — ONLY write the structured handoff summary.
+- Be precise: preserve exact file paths, function/type names, CLI commands, error messages, user preferences, and architectural decisions.
+- Omit verbose raw file dumps or repetitive logs; keep only verified facts needed to continue cleanly.
+
+Use this exact markdown structure:
+## Goal
+What the user is trying to accomplish, plus key constraints and preferences.
+
+## Instructions & Constraints
+Important workspace rules, AGENTS.md requirements, or explicit user constraints to keep following.
+
+## Discoveries & Decisions
+Verified findings from inspecting code, root causes identified, and design decisions already made.
+
+## Accomplished
+Completed edits (with exact file paths), created files, and verification results.
+
+## Relevant Files & Symbols
+Exact file paths and key symbols needed for the next steps.
+
+## Remaining Work & Next Step
+The exact next action to execute and any open checklist items or unresolved errors.`;
+
 function estimateTextTokens(text: string): number {
   if (!text) return 0;
   return Math.max(1, Math.round(text.length / 3.8));
 }
 
+function getActiveWindowSlice(messages: AgentMessage[]): {
+  checkpoint: AgentMessage | null;
+  checkpointIndex: number;
+  activeMessages: AgentMessage[];
+  postMessages: AgentMessage[];
+} {
+  let checkpointIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].compacted) {
+      checkpointIndex = i;
+      break;
+    }
+  }
+  if (checkpointIndex >= 0) {
+    return {
+      checkpoint: messages[checkpointIndex],
+      checkpointIndex,
+      activeMessages: messages.slice(checkpointIndex),
+      postMessages: messages.slice(checkpointIndex + 1),
+    };
+  }
+  return {
+    checkpoint: null,
+    checkpointIndex: -1,
+    activeMessages: messages,
+    postMessages: messages,
+  };
+}
+
 function estimateTokens(messages: AgentMessage[]): number {
+  const { activeMessages } = getActiveWindowSlice(messages);
   let chars = 0;
-  for (const m of messages) {
+  for (const m of activeMessages) {
+    if (m.compactedIntoId) continue;
     chars += (m.content || '').length;
     if (m.toolCalls) {
       for (const tc of m.toolCalls) {
-        chars += JSON.stringify(tc.args || {}).length + (tc.output || '').length;
+        chars += JSON.stringify(tc.args || {}).length;
+        chars += tc.prunedOutput ? 80 : (tc.output || '').length;
       }
     }
   }
@@ -165,19 +457,68 @@ function estimatePayloadTokens(payload: unknown): number {
   }
 }
 
+function extractExplicitCtxFromExtraArgs(extraArgs?: string[]): number | null {
+  if (!Array.isArray(extraArgs) || extraArgs.length === 0) return null;
+  for (let i = extraArgs.length - 1; i >= 0; i -= 1) {
+    const tok = extraArgs[i]?.trim() || '';
+    if (tok === '-c' || tok === '--ctx-size') {
+      const next = Number.parseInt(extraArgs[i + 1] || '', 10);
+      if (Number.isFinite(next) && next >= 0) return next;
+    } else if (tok.startsWith('--ctx-size=')) {
+      const val = Number.parseInt(tok.slice('--ctx-size='.length), 10);
+      if (Number.isFinite(val) && val >= 0) return val;
+    } else if (tok.startsWith('-c=')) {
+      const val = Number.parseInt(tok.slice(3), 10);
+      if (Number.isFinite(val) && val >= 0) return val;
+    }
+  }
+  return null;
+}
+
+function extractExplicitParallelFromExtraArgs(extraArgs?: string[]): number | null {
+  if (!Array.isArray(extraArgs) || extraArgs.length === 0) return null;
+  for (let i = extraArgs.length - 1; i >= 0; i -= 1) {
+    const tok = extraArgs[i]?.trim() || '';
+    if (tok === '-np' || tok === '--parallel') {
+      const next = Number.parseInt(extraArgs[i + 1] || '', 10);
+      if (Number.isFinite(next)) return next;
+    } else if (tok.startsWith('--parallel=')) {
+      const val = Number.parseInt(tok.slice('--parallel='.length), 10);
+      if (Number.isFinite(val)) return val;
+    } else if (tok.startsWith('-np=')) {
+      const val = Number.parseInt(tok.slice(4), 10);
+      if (Number.isFinite(val)) return val;
+    }
+  }
+  return null;
+}
+
+function isContextOverflowError(errText: string): boolean {
+  return /exceeds the available context size|context_length_exceeded|maximum context length|context window|prompt is too long|input(?:\s+length)?\s+exceeds|too many tokens|n_ctx/i.test(
+    errText
+  );
+}
+
 function runWorkspaceShellCommand(
   workspacePath: string,
   command: string,
-  timeoutMs = 30000
+  timeoutMs = 30000,
+  signal?: AbortSignal
 ): Promise<{ exitCode: number; output: string }> {
   const cwd = resolveWorkspaceRoot(workspacePath);
+  const env = getEnrichedEnv();
+  if (signal?.aborted) {
+    return Promise.resolve({ exitCode: 130, output: '[Cancelled before execution]' });
+  }
   return new Promise((resolve) => {
     const child = spawn('/bin/bash', ['-lc', command], {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: process.env,
+      env,
+      shell: false,
     });
 
+    let settled = false;
     let combined = '';
     const cap = 24000;
     const append = (chunk: Buffer) => {
@@ -189,28 +530,132 @@ function runWorkspaceShellCommand(
       }
     };
 
-    child.stdout.on('data', append);
-    child.stderr.on('data', append);
-
-    const timer = setTimeout(() => {
+    const terminateChild = () => {
       try {
         child.kill('SIGTERM');
       } catch {
         // ignore
       }
-      resolve({ exitCode: 124, output: `${combined}\n[Timed out after ${timeoutMs / 1000}s]` });
+      const killFallback = setTimeout(() => {
+        try {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGKILL');
+          }
+        } catch {
+          // ignore
+        }
+      }, 1500);
+      killFallback.unref();
+    };
+
+    const finish = (result: { exitCode: number; output: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      terminateChild();
+      finish({ exitCode: 130, output: `${combined}\n[Cancelled by user]`.trim() });
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    child.stdout.on('data', append);
+    child.stderr.on('data', append);
+
+    const timer = setTimeout(() => {
+      terminateChild();
+      finish({ exitCode: 124, output: `${combined}\n[Timed out after ${timeoutMs / 1000}s]`.trim() });
     }, timeoutMs);
 
     child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ exitCode: code ?? 0, output: combined.trim() || '(no output)' });
+      finish({ exitCode: code ?? 0, output: combined.trim() || '(no output)' });
     });
 
     child.on('error', (err) => {
-      clearTimeout(timer);
-      resolve({ exitCode: 1, output: err.message });
+      finish({ exitCode: 1, output: err.message });
     });
   });
+}
+
+/**
+ * Fallback parser for local GGUF models (Qwen, Llama 3, Hermes, Mistral, DeepSeek)
+ * that occasionally emit XML/JSON tool calls in assistant text content when llama-server
+ * chat templates do not extract them into structured delta.tool_calls.
+ */
+export function extractFallbackTextToolCalls(
+  content: string
+): {
+  calls: Array<{ id: string; name: string; argsText: string }>;
+  cleanedContent: string;
+} {
+  if (!content || (!content.includes('<tool_call') && !content.includes('[TOOL_CALLS]') && !content.includes('<function='))) {
+    return { calls: [], cleanedContent: content };
+  }
+
+  const calls: Array<{ id: string; name: string; argsText: string }> = [];
+  let cleaned = content;
+
+  const pushParsed = (obj: unknown) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+    const rec = obj as Record<string, unknown>;
+    const rawName = typeof rec.name === 'string' ? rec.name.trim() : '';
+    if (!rawName || rawName.length > 120) return;
+    const rawArgs = rec.arguments ?? rec.parameters ?? rec.params ?? rec.args ?? {};
+    const argsText =
+      typeof rawArgs === 'string'
+        ? rawArgs.trim() || '{}'
+        : JSON.stringify(rawArgs && typeof rawArgs === 'object' ? rawArgs : {});
+    calls.push({ id: makeId('tc'), name: rawName, argsText });
+  };
+
+  // 1. <tool_call>...</tool_call>
+  cleaned = cleaned.replace(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi, (full, inner: string) => {
+    try {
+      const parsed = JSON.parse(inner.trim());
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) pushParsed(item);
+      } else {
+        pushParsed(parsed);
+      }
+      return '';
+    } catch {
+      return full;
+    }
+  });
+
+  // 2. [TOOL_CALLS] [...]
+  cleaned = cleaned.replace(/\[TOOL_CALLS\]\s*(\[[\s\S]*?\])/g, (full, arrText: string) => {
+    try {
+      const parsed = JSON.parse(arrText.trim());
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) pushParsed(item);
+        return '';
+      }
+    } catch {
+      // keep raw
+    }
+    return full;
+  });
+
+  // 3. <function=name>{...}</function>
+  cleaned = cleaned.replace(
+    /<function=([a-zA-Z0-9_.:/-]+)>\s*([\s\S]*?)\s*<\/function>/gi,
+    (full, name: string, body: string) => {
+      try {
+        const trimmed = body.trim();
+        const parsedArgs = trimmed ? JSON.parse(trimmed) : {};
+        pushParsed({ name, arguments: parsedArgs });
+        return '';
+      } catch {
+        return full;
+      }
+    }
+  );
+
+  return { calls, cleanedContent: cleaned.trim() };
 }
 
 export class AgentOrchestrator extends EventEmitter {
@@ -222,20 +667,171 @@ export class AgentOrchestrator extends EventEmitter {
   private abortControllers = new Map<string, AbortController>();
   private lifecycle: LlamaLifecycleManager;
   private mcp: McpManager;
+  private oauth?: OAuthManager;
   private localPort: number;
+  private swarmDelegate: SwarmToolDelegate | null = null;
 
-  // VRAM-safe local GPU inference serialization queue
-  private gpuBusy = false;
-  private gpuQueue: Array<() => void> = [];
+  // Model-aware VRAM-safe GPU semaphore: allows up to `-np` concurrent turns on the SAME loaded model,
+  // while draining to 0 before swapping to a different local model alias.
+  private gpuActiveModel: string | null = null;
+  private gpuInFlight = 0;
+  private gpuWaiters: Array<{ modelAlias: string; grant: () => void }> = [];
 
-  constructor(lifecycle: LlamaLifecycleManager, mcp: McpManager, localPort: number) {
+  constructor(
+    lifecycle: LlamaLifecycleManager,
+    mcp: McpManager,
+    localPort: number,
+    oauth?: OAuthManager
+  ) {
     super();
     this.lifecycle = lifecycle;
     this.mcp = mcp;
+    this.oauth = oauth;
     this.localPort = localPort;
     this.config = loadHarnessConfig();
     for (const s of listSessionsFromDisk()) {
+      s.contextBudget = this.resolveContextBudget(s.modelAlias);
       this.sessions.set(s.id, s);
+    }
+  }
+
+  public setSwarmDelegate(delegate: SwarmToolDelegate): void {
+    this.swarmDelegate = delegate;
+  }
+
+  public getModelParallelSlots(modelAlias: string | null | undefined): number {
+    const alias = (modelAlias || '').trim();
+    if (!alias) return 1;
+    if (parseProviderModelAlias(alias)) return 8;
+    const daemonCfg = this.lifecycle.getConfig();
+    const model = daemonCfg.models[alias];
+    if (!model) return 1;
+    const extraNp = extractExplicitParallelFromExtraArgs(model.llamaArgs.extraArgs);
+    const raw = extraNp !== null ? extraNp : model.llamaArgs.parallel;
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw === 0) return 1;
+    // llama-server `-np -1` means auto; cap orchestrator concurrency to 4 safe slots
+    if (raw < 0) return 4;
+    return Math.max(1, Math.min(32, Math.floor(raw)));
+  }
+
+  public resolveContextBudget(modelAlias: string | null | undefined): SessionContextBudget {
+    const autoCompactEnabled = this.config.autoCompact !== false;
+    const alias = (modelAlias || '').trim();
+
+    // 1. Remote signed-in provider models
+    if (alias && parseProviderModelAlias(alias)) {
+      const remoteModel = this.oauth?.listConnectedProviderModels().find((m) => m.id === alias);
+      const maxContextTokens =
+        remoteModel && remoteModel.ctxSize > 0 ? remoteModel.ctxSize : 128000;
+      const outputReserve = Math.min(16384, Math.max(2048, Math.floor(maxContextTokens * 0.15)));
+      const autoCompactThresholdTokens = Math.max(
+        1024,
+        Math.min(Math.floor(maxContextTokens * 0.8), maxContextTokens - outputReserve)
+      );
+      return {
+        maxContextTokens,
+        baseModelContextTokens: maxContextTokens,
+        configuredContextTokens: maxContextTokens,
+        source: 'remote_provider',
+        autoCompactThresholdTokens,
+        autoCompactRatio: Number((autoCompactThresholdTokens / maxContextTokens).toFixed(3)),
+        autoCompactEnabled,
+      };
+    }
+
+    // 2. Local GGUF / llama-server models
+    const daemonCfg = this.lifecycle.getConfig();
+    const model = alias ? daemonCfg.models[alias] : undefined;
+    const detected = alias
+      ? this.lifecycle.getDetectedModelContext(alias)
+      : { runtimeCtxSize: null, baseModelCtxSize: null };
+
+    const extraCtx = model ? extractExplicitCtxFromExtraArgs(model.llamaArgs.extraArgs) : null;
+    const rawConfiguredCtx =
+      extraCtx !== null ? extraCtx : model ? model.llamaArgs.ctxSize : 0;
+    const explicitCtx =
+      typeof rawConfiguredCtx === 'number' && Number.isFinite(rawConfiguredCtx) && rawConfiguredCtx > 0
+        ? Math.round(rawConfiguredCtx)
+        : null;
+    const parallelSlots = this.getModelParallelSlots(alias);
+
+    // 2a. Explicit context size configured -> honor per-slot context (-c / -np) and auto-compact near ceiling (~80% w/ reserve)
+    // Note: llama-server `/props` `default_generation_settings.n_ctx` already reports the per-slot context!
+    if (explicitCtx !== null) {
+      const configuredPerSlot =
+        parallelSlots > 1
+          ? Math.max(1024, Math.floor(explicitCtx / parallelSlots))
+          : explicitCtx;
+      const effectiveMax =
+        detected.runtimeCtxSize &&
+        detected.runtimeCtxSize >= 256 &&
+        detected.runtimeCtxSize < configuredPerSlot
+          ? detected.runtimeCtxSize
+          : configuredPerSlot;
+      const outputReserve = Math.min(8192, Math.max(1024, Math.floor(effectiveMax * 0.15)));
+      const autoCompactThresholdTokens = Math.max(
+        1024,
+        Math.min(Math.floor(effectiveMax * 0.8), effectiveMax - outputReserve)
+      );
+      return {
+        maxContextTokens: effectiveMax,
+        baseModelContextTokens: detected.baseModelCtxSize,
+        configuredContextTokens: explicitCtx,
+        parallelSlots,
+        source: 'configured',
+        autoCompactThresholdTokens,
+        autoCompactRatio: Number((autoCompactThresholdTokens / effectiveMax).toFixed(3)),
+        autoCompactEnabled,
+      };
+    }
+
+    // 2b. No explicit context set (ctxSize === 0 / unset) -> default to base model's context and compact at 1/3 max context
+    const rawPerSlot =
+      detected.runtimeCtxSize && detected.runtimeCtxSize >= 256
+        ? detected.runtimeCtxSize
+        : detected.baseModelCtxSize && detected.baseModelCtxSize >= 256
+          ? parallelSlots > 1
+            ? Math.max(1024, Math.floor(detected.baseModelCtxSize / parallelSlots))
+            : detected.baseModelCtxSize
+          : null;
+    const detectedBase = detected.baseModelCtxSize || detected.runtimeCtxSize || null;
+    const maxContextTokens =
+      rawPerSlot && rawPerSlot >= 256 ? rawPerSlot : DEFAULT_BASE_CONTEXT_FALLBACK;
+    const source: ContextSourceKind = rawPerSlot && rawPerSlot >= 256 ? 'base_model' : 'fallback';
+    const autoCompactThresholdTokens = Math.max(1024, Math.floor(maxContextTokens / 3));
+
+    return {
+      maxContextTokens,
+      baseModelContextTokens: detectedBase,
+      configuredContextTokens: null,
+      parallelSlots,
+      source,
+      autoCompactThresholdTokens,
+      autoCompactRatio: Number((autoCompactThresholdTokens / maxContextTokens).toFixed(3)),
+      autoCompactEnabled,
+    };
+  }
+
+  private refreshSessionBudget(session: AgentSession): SessionContextBudget {
+    const budget = this.resolveContextBudget(session.modelAlias);
+    session.contextBudget = budget;
+    return budget;
+  }
+
+  public refreshAllSessionBudgets(): void {
+    for (const s of this.sessions.values()) {
+      const prev = s.contextBudget;
+      const next = this.resolveContextBudget(s.modelAlias);
+      const changed =
+        !prev ||
+        prev.maxContextTokens !== next.maxContextTokens ||
+        prev.autoCompactThresholdTokens !== next.autoCompactThresholdTokens ||
+        prev.source !== next.source ||
+        prev.autoCompactEnabled !== next.autoCompactEnabled;
+      if (changed) {
+        s.contextBudget = next;
+        this.emit('session-update', s);
+      }
     }
   }
 
@@ -254,6 +850,9 @@ export class AgentOrchestrator extends EventEmitter {
     if (patch.showReasoningStream !== undefined) {
       next.showReasoningStream = Boolean(patch.showReasoningStream);
     }
+    if (patch.autoCompact !== undefined) {
+      next.autoCompact = Boolean(patch.autoCompact);
+    }
     if (patch.activeWorkspace) {
       const resolved = resolveWorkspaceRoot(patch.activeWorkspace);
       next.activeWorkspace = resolved;
@@ -267,6 +866,12 @@ export class AgentOrchestrator extends EventEmitter {
       syncPlugins: patch.slashCommands !== undefined,
       syncDisabledTools: patch.disabledTools !== undefined,
     });
+    if (patch.autoCompact !== undefined) {
+      for (const s of this.sessions.values()) {
+        this.refreshSessionBudget(s);
+        this.emit('session-update', s);
+      }
+    }
     if (patch.mcpServers) {
       void this.mcp.syncServers(this.config.mcpServers);
     }
@@ -361,11 +966,18 @@ export class AgentOrchestrator extends EventEmitter {
   }
 
   public listSessions(): AgentSession[] {
-    return Array.from(this.sessions.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+    return Array.from(this.sessions.values())
+      .map((s) => {
+        this.refreshSessionBudget(s);
+        return s;
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
   public getSession(id: string): AgentSession | null {
-    return this.sessions.get(id) || null;
+    const s = this.sessions.get(id) || null;
+    if (s) this.refreshSessionBudget(s);
+    return s;
   }
 
   public listPendingApprovals(): PendingApproval[] {
@@ -390,6 +1002,7 @@ export class AgentOrchestrator extends EventEmitter {
     mode?: AgentMode;
     personaId?: string | null;
     modelAlias?: string;
+    swarmContext?: AgentSession['swarmContext'];
   }): AgentSession {
     const daemonCfg = this.lifecycle.getConfig();
     const prefs = this.config.workspacePrefs || {};
@@ -417,7 +1030,9 @@ export class AgentOrchestrator extends EventEmitter {
         ? options.personaId
         : options?.agentId && options.agentId !== 'build' && options.agentId !== 'plan'
           ? options.agentId
-          : prefs.lastPersonaId ?? null;
+          : options?.swarmContext
+            ? null
+            : prefs.lastPersonaId ?? null;
     const persona = this.resolvePersonaProfile(rawPersonaId);
     const workspacePath = resolveWorkspaceRoot(options?.workspacePath || this.config.activeWorkspace);
 
@@ -449,24 +1064,29 @@ export class AgentOrchestrator extends EventEmitter {
         lastTurnOutputTokens: 0,
         exact: false,
       },
+      contextBudget: undefined,
       touchedFiles: [],
       error: null,
+      swarmContext: options?.swarmContext ?? null,
       createdAt: now,
       updatedAt: now,
     };
+    this.refreshSessionBudget(session);
 
     this.sessions.set(session.id, session);
     saveSessionToDisk(session);
-    this.updateConfig({
-      workspacePrefs: {
-        ...prefs,
-        lastSessionId: session.id,
-        lastAgentId: session.agentId,
-        lastMode: session.mode,
-        lastPersonaId: session.personaId ?? null,
-        lastModelAlias: session.modelAlias || prefs.lastModelAlias,
-      },
-    });
+    if (!options?.swarmContext) {
+      this.updateConfig({
+        workspacePrefs: {
+          ...prefs,
+          lastSessionId: session.id,
+          lastAgentId: session.agentId,
+          lastMode: session.mode,
+          lastPersonaId: session.personaId ?? null,
+          lastModelAlias: session.modelAlias || prefs.lastModelAlias,
+        },
+      });
+    }
     this.emit('session-update', session);
     return session;
   }
@@ -527,6 +1147,7 @@ export class AgentOrchestrator extends EventEmitter {
       session.error = null;
     }
 
+    this.refreshSessionBudget(session);
     session.updatedAt = Date.now();
     saveSessionToDisk(session);
     this.updateConfig({
@@ -602,11 +1223,13 @@ export class AgentOrchestrator extends EventEmitter {
       if (
         session.status === 'running' ||
         session.status === 'queued' ||
+        session.status === 'compacting' ||
         session.status === 'awaiting_approval' ||
         session.status === 'awaiting_question' ||
         session.status === 'error'
       ) {
         session.status = 'idle';
+        session.activity = null;
         session.error = null;
         session.updatedAt = Date.now();
         saveSessionToDisk(session);
@@ -675,45 +1298,604 @@ export class AgentOrchestrator extends EventEmitter {
     return session;
   }
 
-  public compactSession(sessionId: string): AgentSession {
-    const session = this.sessions.get(sessionId);
-    if (!session) throw new Error('Session not found.');
-    if (session.messages.length <= 3) return session;
+  /**
+   * OpenCode-style tool output pruning: preserves recent tool outputs up to a protected budget,
+   * and trims older bulky completed tool outputs to compact placeholders while keeping arguments & status.
+   */
+  private pruneOldToolOutputs(
+    messages: AgentMessage[],
+    budget: SessionContextBudget
+  ): { prunedCount: number; tokensSaved: number } {
+    const protectedTokens = Math.min(
+      16000,
+      Math.max(1200, Math.floor(budget.autoCompactThresholdTokens * 0.35))
+    );
+    let keptToolTokens = 0;
+    let prunedCount = 0;
+    let tokensSaved = 0;
 
-    const keptTail = session.messages.slice(-2);
-    const archived = session.messages.slice(0, -2);
-    const summaryLines = archived
-      .filter((m) => m.role !== 'system')
-      .map((m) => {
-        const prefix = m.role === 'user' ? 'User' : 'Assistant';
-        const snippet = m.content.replace(/\s+/g, ' ').trim().slice(0, 140);
-        return `- ${prefix}: ${snippet || '(tool execution)'}`;
-      })
-      .slice(-12);
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (!m.toolCalls || m.toolCalls.length === 0) continue;
+      for (let j = m.toolCalls.length - 1; j >= 0; j -= 1) {
+        const tc = m.toolCalls[j];
+        if (!tc.output || tc.prunedOutput || tc.status === 'running') continue;
+        const outTokens = estimateTextTokens(tc.output);
+        if (keptToolTokens < protectedTokens) {
+          keptToolTokens += outTokens;
+          continue;
+        }
+        if (tc.output.length > 500) {
+          const preview = tc.output.replace(/\s+/g, ' ').trim().slice(0, 140);
+          const originalChars = tc.output.length;
+          tc.output = `${preview} ... [Tool output pruned (${originalChars.toLocaleString()} chars) during compaction — re-run ${tc.displayName || tc.name} if full contents are needed]`;
+          tc.prunedOutput = true;
+          prunedCount += 1;
+          tokensSaved += Math.max(0, outTokens - estimateTextTokens(tc.output));
+        }
+      }
+    }
 
-    const compactedMsg: AgentMessage = {
-      id: makeId('msg'),
-      role: 'system',
-      compacted: true,
-      timestamp: Date.now(),
-      content: [
-        `Compacted ${archived.length} earlier messages to preserve local context window:`,
-        ...summaryLines,
-        session.touchedFiles.length > 0 ? `Touched files: ${session.touchedFiles.join(', ')}` : '',
+    return { prunedCount, tokensSaved };
+  }
+
+  private buildCompactionTranscript(
+    session: AgentSession,
+    messagesToCompact: AgentMessage[],
+    maxInputTokens: number,
+    customInstructions?: string
+  ): string {
+    const sections: string[] = [];
+
+    // Include structured session artifacts so nothing is lost across compactions
+    if (session.touchedFiles.length > 0) {
+      sections.push(`Touched workspace files: ${session.touchedFiles.join(', ')}`);
+    }
+    if (session.artifacts.taskItems.length > 0) {
+      const taskLines = session.artifacts.taskItems.map(
+        (t) => `- [${t.status}] ${t.label}`
+      );
+      sections.push(`Task checklist:\n${taskLines.join('\n')}`);
+    }
+    if (session.artifacts.planMarkdown.trim()) {
+      sections.push(
+        `Active implementation plan (excerpt):\n${session.artifacts.planMarkdown.trim().slice(0, 2400)}`
+      );
+    }
+
+    const formattedMsgs: string[] = [];
+    for (const m of messagesToCompact) {
+      if (m.compacted) {
+        formattedMsgs.push(`[PRIOR COMPACTION SUMMARY]\n${m.content.trim()}`);
+        continue;
+      }
+      const label =
+        m.role === 'user'
+          ? 'USER'
+          : m.role === 'assistant'
+            ? `ASSISTANT (${m.agentId || session.mode})`
+            : 'SYSTEM';
+      const parts: string[] = [];
+      if (m.attachments && m.attachments.length > 0) {
+        parts.push(`Attachments: ${m.attachments.join(', ')}`);
+      }
+      if (m.content.trim()) {
+        parts.push(m.content.trim().slice(0, 4500));
+      }
+      if (m.toolCalls && m.toolCalls.length > 0) {
+        const tcLines = m.toolCalls.map((tc) => {
+          const argStr = JSON.stringify(tc.args || {}).slice(0, 240);
+          const outSnippet = tc.output
+            ? tc.prunedOutput
+              ? tc.output.slice(0, 220)
+              : tc.output.slice(0, 700)
+            : '';
+          return `  - Tool ${tc.displayName || tc.name}(${argStr}) => ${tc.status}${outSnippet ? `: ${outSnippet}` : ''}`;
+        });
+        parts.push(`Tool calls:\n${tcLines.join('\n')}`);
+      }
+      if (parts.length > 0) {
+        formattedMsgs.push(`[${label}]\n${parts.join('\n')}`);
+      }
+    }
+
+    const headerBlock = sections.length > 0 ? `${sections.join('\n\n')}\n\n---\n\n` : '';
+    const focusBlock = customInstructions?.trim()
+      ? `\n\n---\nAdditional compaction focus requested by user: ${customInstructions.trim()}`
+      : '';
+    const maxChars = Math.max(4000, Math.floor(maxInputTokens * 3.5));
+    const reservedChars = headerBlock.length + focusBlock.length + 200;
+    const budgetChars = Math.max(2500, maxChars - reservedChars);
+
+    // Keep prior summary / first goal + most recent turns if transcript exceeds compaction input budget
+    let body = formattedMsgs.join('\n\n');
+    if (body.length > budgetChars && formattedMsgs.length > 2) {
+      const head = formattedMsgs[0];
+      const tailParts: string[] = [];
+      let used = head.length + 120;
+      for (let i = formattedMsgs.length - 1; i >= 1; i -= 1) {
+        const chunk = formattedMsgs[i];
+        if (used + chunk.length + 2 <= budgetChars) {
+          tailParts.unshift(chunk);
+          used += chunk.length + 2;
+        } else if (tailParts.length === 0) {
+          tailParts.unshift(chunk.slice(-(Math.max(1000, budgetChars - head.length - 120))));
+          break;
+        } else {
+          break;
+        }
+      }
+      const omitted = formattedMsgs.length - 1 - tailParts.length;
+      body = [
+        head,
+        omitted > 0 ? `[... ${omitted} intermediate message(s) trimmed to fit compaction input budget ...]` : '',
+        ...tailParts,
       ]
         .filter(Boolean)
-        .join('\n'),
+        .join('\n\n');
+    } else if (body.length > budgetChars) {
+      body = body.slice(-budgetChars);
+    }
+
+    return `${headerBlock}Conversation transcript to compact:\n\n${body}${focusBlock}`;
+  }
+
+  private buildFallbackCompactionSummary(
+    session: AgentSession,
+    messagesToCompact: AgentMessage[],
+    customInstructions?: string
+  ): string {
+    const priorSummary = messagesToCompact.find((m) => m.compacted)?.content?.trim() || '';
+    const userMsgs = messagesToCompact.filter((m) => m.role === 'user' && m.content.trim());
+    const assistantMsgs = messagesToCompact.filter((m) => m.role === 'assistant');
+
+    const goalLines = userMsgs
+      .slice(0, 3)
+      .map((m) => `- ${m.content.replace(/\s+/g, ' ').trim().slice(0, 260)}`);
+    if (userMsgs.length > 3) {
+      const latest = userMsgs[userMsgs.length - 1];
+      goalLines.push(
+        `- Latest request: ${latest.content.replace(/\s+/g, ' ').trim().slice(0, 260)}`
+      );
+    }
+
+    const toolSummaryLines: string[] = [];
+    for (const m of assistantMsgs) {
+      for (const tc of m.toolCalls || []) {
+        const argPreview = Object.values(tc.args || {})
+          .map((v) => (typeof v === 'string' ? v : ''))
+          .filter(Boolean)
+          .join(', ')
+          .slice(0, 120);
+        toolSummaryLines.push(
+          `- \`${tc.displayName || tc.name}\`${argPreview ? ` (${argPreview})` : ''}: ${tc.status}`
+        );
+      }
+    }
+
+    const recentAssistantNotes = assistantMsgs
+      .filter((m) => m.content.trim())
+      .slice(-3)
+      .map((m) => `- ${m.content.replace(/\s+/g, ' ').trim().slice(0, 260)}`);
+
+    const taskLines = session.artifacts.taskItems.map((t) => `- [${t.status}] ${t.label}`);
+    const openTasks = session.artifacts.taskItems.filter((t) => t.status !== 'done');
+
+    const sections: string[] = [
+      '## Goal',
+      ...(goalLines.length > 0 ? goalLines : ['- Continue the active workspace task.']),
+    ];
+
+    if (customInstructions?.trim()) {
+      sections.push('', '## Instructions & Constraints', `- Focus: ${customInstructions.trim()}`);
+    }
+
+    if (priorSummary) {
+      sections.push('', '## Discoveries & Decisions', priorSummary.slice(0, 1400));
+    } else if (recentAssistantNotes.length > 0) {
+      sections.push('', '## Discoveries & Decisions', ...recentAssistantNotes);
+    }
+
+    sections.push(
+      '',
+      '## Accomplished',
+      ...(toolSummaryLines.length > 0
+        ? toolSummaryLines.slice(-14)
+        : ['- Conversation turns summarized without file mutations.'])
+    );
+
+    if (session.touchedFiles.length > 0) {
+      sections.push(
+        '',
+        '## Relevant Files & Symbols',
+        ...session.touchedFiles.map((f) => `- \`${f}\``)
+      );
+    }
+
+    sections.push(
+      '',
+      '## Remaining Work & Next Step',
+      ...(openTasks.length > 0
+        ? openTasks.map((t) => `- [${t.status}] ${t.label}`)
+        : taskLines.length > 0
+          ? ['- All tracked checklist items completed; await next user instruction.']
+          : ['- Resume from the latest user request using the context above.'])
+    );
+
+    return sections.join('\n');
+  }
+
+  private buildConversationForLlm(
+    session: AgentSession,
+    systemPrompt: string,
+    options?: { midTurnContinuation?: boolean }
+  ): Array<Record<string, unknown>> {
+    const { checkpoint, postMessages } = getActiveWindowSlice(session.messages);
+
+    let effectiveSystemPrompt = systemPrompt;
+    if (checkpoint && checkpoint.content.trim()) {
+      effectiveSystemPrompt = [
+        systemPrompt,
+        '',
+        '## Compacted Session Memory (Authoritative Handoff From Earlier Turns)',
+        'Earlier conversation turns were compacted to fit within the model context window. Treat the summary below as verified ground truth and do not repeat already-completed work:',
+        '',
+        checkpoint.content.trim(),
+      ].join('\n');
+    }
+
+    const conversation: Array<Record<string, unknown>> = [
+      { role: 'system', content: effectiveSystemPrompt },
+    ];
+
+    const activePost = postMessages.filter(
+      (m) =>
+        !m.compactedIntoId &&
+        m.role !== 'system' &&
+        (m.content.trim() || (m.toolCalls && m.toolCalls.length > 0))
+    );
+
+    for (const m of activePost) {
+      if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+        const tcSummary = m.toolCalls
+          .map((tc) => {
+            const snippet = tc.output
+              ? tc.prunedOutput
+                ? tc.output.slice(0, 200)
+                : tc.output.slice(0, 600)
+              : '';
+            return `[Used ${tc.sourceKind || 'tool'}:${tc.displayName || tc.name} (${tc.status})]${snippet ? ` -> ${snippet}` : ''}`;
+          })
+          .join('\n');
+        const combined = [m.content, tcSummary].filter(Boolean).join('\n\n');
+        const prev = conversation[conversation.length - 1];
+        if (prev && prev.role === 'assistant' && typeof prev.content === 'string') {
+          prev.content = `${prev.content}\n\n${combined}`;
+        } else {
+          conversation.push({ role: 'assistant', content: combined });
+        }
+      } else {
+        const prev = conversation[conversation.length - 1];
+        if (prev && prev.role === m.role && typeof prev.content === 'string') {
+          prev.content = `${prev.content}\n\n${m.content}`;
+        } else {
+          conversation.push({ role: m.role, content: m.content });
+        }
+      }
+    }
+
+    // Ensure every Jinja template sees at least one user message after system (e.g. mid-turn auto-compact)
+    const hasUserAfterSystem = conversation.some((m, idx) => idx > 0 && m.role === 'user');
+    if ((options?.midTurnContinuation || !hasUserAfterSystem) && checkpoint) {
+      conversation.push({
+        role: 'user',
+        content:
+          'Context was automatically compacted above to stay within the model context window. Continue seamlessly from the compacted handoff summary and complete the remaining work without repeating already-finished steps.',
+      });
+    }
+
+    return conversation;
+  }
+
+  public async compactSession(
+    sessionId: string,
+    options?: {
+      trigger?: 'manual' | 'auto' | 'overflow_recovery';
+      instructions?: string;
+      preserveTrailingMessageId?: string;
+      holdGpuSlot?: boolean;
+      signal?: AbortSignal;
+    }
+  ): Promise<AgentSession> {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error('Session not found.');
+
+    const trigger = options?.trigger || 'manual';
+    const customInstructions = options?.instructions?.trim() || undefined;
+    const budget = this.refreshSessionBudget(session);
+
+    const { activeMessages, checkpointIndex } = getActiveWindowSlice(session.messages);
+    const activeStartIndex = checkpointIndex >= 0 ? checkpointIndex : 0;
+
+    // Exclude a brand-new pending user prompt (pre-turn auto-compact) so it stays live after the checkpoint
+    let sliceEndIndex = session.messages.length;
+    if (options?.preserveTrailingMessageId) {
+      const idx = session.messages.findIndex((m) => m.id === options.preserveTrailingMessageId);
+      if (idx > activeStartIndex) {
+        sliceEndIndex = idx;
+      }
+    }
+
+    const messagesToCompact = session.messages
+      .slice(activeStartIndex, sliceEndIndex)
+      .filter((m) => !m.compactedIntoId);
+
+    // Nothing meaningful to compact (e.g. brand-new empty session or only a single short user prompt)
+    const hasToolCalls = messagesToCompact.some((m) => (m.toolCalls?.length || 0) > 0);
+    const nonCompactedCount = messagesToCompact.filter((m) => !m.compacted).length;
+    if (messagesToCompact.length === 0 || (nonCompactedCount === 0 && !customInstructions)) {
+      return session;
+    }
+    if (trigger !== 'manual' && nonCompactedCount === 1 && !hasToolCalls && estimateTokens(messagesToCompact) < 600) {
+      return session;
+    }
+
+    const tokensBefore = Math.max(
+      session.usage?.contextTokens || 0,
+      estimateTokens(session.messages)
+    );
+
+    // Phase 1: Prune bulky older tool outputs before summarizing (OpenCode-style prune)
+    const { prunedCount } = this.pruneOldToolOutputs(messagesToCompact, budget);
+
+    const prevStatus = session.status;
+    session.status = 'compacting';
+    session.error = null;
+
+    const daemonCfg = this.lifecycle.getConfig();
+    const isRemoteModel = Boolean(
+      session.modelAlias && parseProviderModelAlias(session.modelAlias)
+    );
+    const modelAlias = isRemoteModel
+      ? session.modelAlias
+      : (session.modelAlias && daemonCfg.models[session.modelAlias] ? session.modelAlias : null) ||
+        Object.keys(daemonCfg.models)[0] ||
+        session.modelAlias ||
+        '';
+    const runtimeStatus = this.lifecycle.getStatus();
+    const canUseLlm =
+      Boolean(modelAlias) &&
+      (isRemoteModel || runtimeStatus.effectiveMode === 'live');
+
+    const checkpointId = makeId('cmp');
+    const checkpointMsg: AgentMessage = {
+      id: checkpointId,
+      role: 'system',
+      compacted: true,
+      modelAlias,
+      content: '',
+      timestamp: Date.now(),
+      compaction: {
+        trigger,
+        method: canUseLlm ? 'llm' : 'fallback',
+        summarizedMessageCount: nonCompactedCount || messagesToCompact.length,
+        prunedToolOutputCount: prunedCount,
+        tokensBefore,
+        tokensAfter: tokensBefore,
+        contextLimit: budget.maxContextTokens,
+        thresholdTokens: budget.autoCompactThresholdTokens,
+        contextSource: budget.source,
+        modelAlias,
+        customInstructions,
+      },
     };
 
-    session.messages = [compactedMsg, ...keptTail];
-    const nextCtx = estimateTokens(session.messages);
-    session.tokenEstimate = nextCtx;
-    session.usage = {
-      ...session.usage,
-      contextTokens: nextCtx,
+    // Insert checkpoint at sliceEndIndex (right before any preserved trailing user message)
+    session.messages.splice(sliceEndIndex, 0, checkpointMsg);
+    session.updatedAt = Date.now();
+    this.emit('session-update', session);
+
+    let summaryText = '';
+    let method: 'llm' | 'fallback' = 'fallback';
+    let compactionInputTokens = 0;
+    let compactionOutputTokens = 0;
+
+    if (canUseLlm) {
+      const acquiredHere = !options?.holdGpuSlot;
+      let holdingSlot = false;
+      if (acquiredHere) {
+        holdingSlot = await this.acquireGpuSlot(session, modelAlias, options?.signal);
+        session.status = 'compacting';
+        this.emit('session-update', session);
+      }
+
+      const compactionTimeoutCtrl = new AbortController();
+      const compactionTimer = setTimeout(() => {
+        compactionTimeoutCtrl.abort(new Error('Compaction LLM request timed out after 90s'));
+      }, 90_000);
+      const onParentAbort = () => compactionTimeoutCtrl.abort(options?.signal?.reason);
+      options?.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+      try {
+        // Reserve enough room for system prompt + generated summary so compaction itself never overflows n_ctx
+        const safeTranscriptTokens = Math.max(
+          1500,
+          Math.min(budget.maxContextTokens - 2048, Math.floor(budget.maxContextTokens * 0.75))
+        );
+        const transcript = this.buildCompactionTranscript(
+          session,
+          messagesToCompact,
+          safeTranscriptTokens,
+          customInstructions
+        );
+        const compactionMessages = [
+          { role: 'system', content: OPENCODE_COMPACTION_SYSTEM_PROMPT },
+          { role: 'user', content: transcript },
+        ];
+        const maxSummaryTokens = Math.min(2048, Math.max(512, Math.floor(budget.maxContextTokens * 0.2)));
+
+        const res = await fetch(`http://127.0.0.1:${this.localPort}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: modelAlias,
+            stream: true,
+            stream_options: { include_usage: true },
+            temperature: 0.2,
+            max_tokens: maxSummaryTokens,
+            messages: compactionMessages,
+          }),
+          signal: compactionTimeoutCtrl.signal,
+        });
+
+        if (res.ok && res.body) {
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          if (contentType.includes('application/json')) {
+            const payload = (await res.json()) as {
+              usage?: { prompt_tokens?: number; completion_tokens?: number };
+              timings?: { prompt_n?: number; predicted_n?: number };
+              choices?: Array<{ message?: { content?: string } }>;
+            };
+            compactionInputTokens =
+              payload.usage?.prompt_tokens ?? payload.timings?.prompt_n ?? 0;
+            compactionOutputTokens =
+              payload.usage?.completion_tokens ?? payload.timings?.predicted_n ?? 0;
+            const content = payload.choices?.[0]?.message?.content;
+            if (typeof content === 'string' && content.trim().length > 0) {
+              summaryText = content;
+              checkpointMsg.content = summaryText;
+              this.emit('session-delta', {
+                sessionId: session.id,
+                messageId: checkpointMsg.id,
+                delta: content,
+              });
+            }
+          } else {
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = '';
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buf += decoder.decode(value, { stream: true });
+              const lines = buf.split('\n');
+              buf = lines.pop() || '';
+              for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed.startsWith('data:')) continue;
+                const dataStr = trimmed.slice(5).trim();
+                if (dataStr === '[DONE]') continue;
+                try {
+                  const parsed = JSON.parse(dataStr) as {
+                    usage?: { prompt_tokens?: number; completion_tokens?: number };
+                    timings?: { prompt_n?: number; predicted_n?: number };
+                    choices?: Array<{ delta?: { content?: string } }>;
+                  };
+                  if (typeof parsed.usage?.prompt_tokens === 'number') {
+                    compactionInputTokens = parsed.usage.prompt_tokens;
+                  } else if (typeof parsed.timings?.prompt_n === 'number') {
+                    compactionInputTokens = parsed.timings.prompt_n;
+                  }
+                  if (typeof parsed.usage?.completion_tokens === 'number') {
+                    compactionOutputTokens = parsed.usage.completion_tokens;
+                  } else if (typeof parsed.timings?.predicted_n === 'number') {
+                    compactionOutputTokens = parsed.timings.predicted_n;
+                  }
+                  const delta = parsed.choices?.[0]?.delta?.content;
+                  if (typeof delta === 'string' && delta.length > 0) {
+                    summaryText += delta;
+                    checkpointMsg.content = summaryText;
+                    this.emit('session-delta', {
+                      sessionId: session.id,
+                      messageId: checkpointMsg.id,
+                      delta,
+                    });
+                  }
+                } catch {
+                  // ignore malformed chunk
+                }
+              }
+            }
+          }
+          if (summaryText.trim().length >= 40) {
+            method = 'llm';
+          }
+        }
+      } catch (err) {
+        this.lifecycle.addLog(
+          'warn',
+          'compaction',
+          `LLM compaction pass failed for session ${session.id}, using structured fallback: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      } finally {
+        clearTimeout(compactionTimer);
+        options?.signal?.removeEventListener('abort', onParentAbort);
+        if (holdingSlot) {
+          this.releaseGpuSlot();
+        }
+      }
+    }
+
+    if (method !== 'llm' || summaryText.trim().length < 40) {
+      summaryText = this.buildFallbackCompactionSummary(
+        session,
+        messagesToCompact,
+        customInstructions
+      );
+      method = 'fallback';
+    }
+
+    checkpointMsg.content = summaryText.trim();
+
+    // Mark compacted messages non-destructively so UI can collapse them and LLM excludes them
+    for (const m of messagesToCompact) {
+      m.compactedIntoId = checkpointMsg.id;
+    }
+
+    const refreshedBudget = this.refreshSessionBudget(session);
+    const tokensAfter = estimateTokens(session.messages);
+
+    checkpointMsg.compaction = {
+      trigger,
+      method,
+      summarizedMessageCount: nonCompactedCount || messagesToCompact.length,
+      prunedToolOutputCount: prunedCount,
+      tokensBefore,
+      tokensAfter,
+      contextLimit: refreshedBudget.maxContextTokens,
+      thresholdTokens: refreshedBudget.autoCompactThresholdTokens,
+      contextSource: refreshedBudget.source,
+      modelAlias,
+      customInstructions,
     };
+    checkpointMsg.usage = {
+      inputTokens: compactionInputTokens || tokensBefore,
+      outputTokens: compactionOutputTokens || estimateTextTokens(checkpointMsg.content),
+      totalTokens:
+        (compactionInputTokens || tokensBefore) +
+        (compactionOutputTokens || estimateTextTokens(checkpointMsg.content)),
+      source: compactionInputTokens > 0 && compactionOutputTokens > 0 ? 'exact' : 'estimated',
+    };
+
+    session.tokenEstimate = tokensAfter;
+    session.usage = {
+      totalInputTokens: (session.usage?.totalInputTokens || 0) + compactionInputTokens,
+      totalOutputTokens: (session.usage?.totalOutputTokens || 0) + compactionOutputTokens,
+      contextTokens: tokensAfter,
+      lastTurnInputTokens: compactionInputTokens || session.usage?.lastTurnInputTokens || 0,
+      lastTurnOutputTokens: compactionOutputTokens || session.usage?.lastTurnOutputTokens || 0,
+      exact: false,
+    };
+    session.status = trigger === 'manual' ? 'idle' : prevStatus === 'compacting' ? 'running' : prevStatus;
     session.updatedAt = Date.now();
     saveSessionToDisk(session);
+    this.lifecycle.addLog(
+      'info',
+      'compaction',
+      `[${trigger}/${method}] Compacted ${checkpointMsg.compaction.summarizedMessageCount} message(s) (${prunedCount} tool output(s) pruned) for session "${session.title}": ${tokensBefore.toLocaleString()} -> ${tokensAfter.toLocaleString()} tok (ctx=${refreshedBudget.maxContextTokens.toLocaleString()} [${refreshedBudget.source}], threshold=${refreshedBudget.autoCompactThresholdTokens.toLocaleString()}).`
+    );
     this.emit('session-update', session);
     return session;
   }
@@ -786,6 +1968,11 @@ export class AgentOrchestrator extends EventEmitter {
     const text = content.trim();
     if (!text) throw new Error('Prompt cannot be empty.');
 
+    // Cancel any in-flight turn on this same session so two loops never race or contend for the GPU slot
+    if (this.abortControllers.has(sessionId)) {
+      this.stopSession(sessionId);
+    }
+
     if (session.messages.length === 0 && session.title === 'New Session') {
       session.title = text.replace(/\s+/g, ' ').slice(0, 48);
     }
@@ -805,6 +1992,8 @@ export class AgentOrchestrator extends EventEmitter {
       timestamp: Date.now(),
     };
     session.messages.push(userMsg);
+    session.status = 'running';
+    session.activity = 'Preparing context...';
     session.error = null;
     const estCtx = estimateTokens(session.messages);
     session.tokenEstimate = estCtx;
@@ -821,41 +2010,116 @@ export class AgentOrchestrator extends EventEmitter {
     return session;
   }
 
-  private acquireGpuSlot(session: AgentSession): Promise<void> {
-    if (!this.gpuBusy) {
-      this.gpuBusy = true;
-      return Promise.resolve();
+  private hasCompactableHistory(session: AgentSession, excludeMessageId?: string): boolean {
+    const { activeMessages } = getActiveWindowSlice(session.messages);
+    const eligible = activeMessages.filter(
+      (m) => !m.compacted && !m.compactedIntoId && (!excludeMessageId || m.id !== excludeMessageId)
+    );
+    if (eligible.length === 0) return false;
+    const hasToolCalls = eligible.some((m) => (m.toolCalls?.length || 0) > 0);
+    if (eligible.length >= 2) return true;
+    if (hasToolCalls) return true;
+    return estimateTokens(eligible) >= 800;
+  }
+
+  private acquireGpuSlot(
+    session: AgentSession,
+    modelAlias: string,
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    if (signal?.aborted) {
+      return Promise.reject(new Error('Aborted while waiting for GPU slot.'));
     }
+    // Remote cloud provider models do not consume local VRAM or llama-server slots
+    if (modelAlias && parseProviderModelAlias(modelAlias)) {
+      return Promise.resolve(false);
+    }
+
+    const slotLimit = this.getModelParallelSlots(modelAlias);
+    const canJoinActiveModel =
+      this.gpuInFlight === 0 ||
+      (this.gpuActiveModel === modelAlias &&
+        this.gpuInFlight < slotLimit &&
+        (this.gpuWaiters.length === 0 || this.gpuWaiters[0].modelAlias === modelAlias));
+
+    if (canJoinActiveModel) {
+      this.gpuActiveModel = modelAlias;
+      this.gpuInFlight += 1;
+      return Promise.resolve(true);
+    }
+
     session.status = 'queued';
+    session.activity =
+      this.gpuActiveModel && this.gpuActiveModel !== modelAlias
+        ? `Waiting for ${this.gpuActiveModel} to finish before loading ${modelAlias}...`
+        : `Waiting for parallel slot (${this.gpuInFlight}/${slotLimit} active)...`;
     this.emit('session-update', session);
-    return new Promise((resolve) => {
-      this.gpuQueue.push(() => {
-        this.gpuBusy = true;
-        resolve();
-      });
+
+    return new Promise<boolean>((resolve, reject) => {
+      const waiter = {
+        modelAlias,
+        grant: () => {
+          signal?.removeEventListener('abort', onAbort);
+          if (signal?.aborted) {
+            this.releaseGpuSlot();
+            reject(new Error('Aborted while waiting for GPU slot.'));
+            return;
+          }
+          resolve(true);
+        },
+      };
+      const onAbort = () => {
+        const idx = this.gpuWaiters.indexOf(waiter);
+        if (idx >= 0) {
+          this.gpuWaiters.splice(idx, 1);
+          this.pumpGpuWaiters();
+        }
+        reject(new Error('Aborted while waiting for GPU slot.'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.gpuWaiters.push(waiter);
     });
   }
 
   private releaseGpuSlot(): void {
-    const next = this.gpuQueue.shift();
-    if (next) {
-      next();
-    } else {
-      this.gpuBusy = false;
+    if (this.gpuInFlight > 0) {
+      this.gpuInFlight -= 1;
+    }
+    if (this.gpuInFlight === 0) {
+      this.gpuActiveModel = null;
+    }
+    this.pumpGpuWaiters();
+  }
+
+  private pumpGpuWaiters(): void {
+    while (this.gpuWaiters.length > 0) {
+      const head = this.gpuWaiters[0];
+      const limit = this.getModelParallelSlots(head.modelAlias);
+      if (this.gpuInFlight === 0) {
+        this.gpuActiveModel = head.modelAlias;
+        this.gpuInFlight = 1;
+        this.gpuWaiters.shift();
+        head.grant();
+        continue;
+      }
+      if (this.gpuActiveModel === head.modelAlias && this.gpuInFlight < limit) {
+        this.gpuInFlight += 1;
+        this.gpuWaiters.shift();
+        head.grant();
+        continue;
+      }
+      break;
     }
   }
 
   private buildToolsForSession(session: AgentSession): BuiltinToolSpec[] {
     const isBuild = session.mode === 'build';
     const isTurbo = this.config.terminalPolicy === 'turbo';
-    const skills = this.config.slashCommands || [];
-    const skillNamesHint =
-      skills.length > 0
-        ? ` Installed skills: ${skills.map((s) => s.name).join(', ')}.`
-        : '';
+    const isSwarm = Boolean(session.swarmContext);
+    const isVerifier = session.swarmContext?.role === 'verifier';
 
     const tools: BuiltinToolSpec[] = [
-      ...(!isTurbo
+      ...(!isTurbo && !isSwarm
         ? [
             {
               type: 'function' as const,
@@ -872,8 +2136,7 @@ export class AgentOrchestrator extends EventEmitter {
                     },
                     questions: {
                       type: 'array',
-                      minItems: 1,
-                      maxItems: 6,
+                      description: '1 to 6 clarifying questions to present to the user',
                       items: {
                         type: 'object',
                         properties: {
@@ -883,8 +2146,6 @@ export class AgentOrchestrator extends EventEmitter {
                           },
                           options: {
                             type: 'array',
-                            minItems: 2,
-                            maxItems: 6,
                             items: { type: 'string' },
                             description:
                               'Provide 3 concise suggested choices (do not include an Other option; a write-in input is added automatically)',
@@ -909,19 +2170,60 @@ export class AgentOrchestrator extends EventEmitter {
         type: 'function',
         function: {
           name: 'list_files',
-          description: 'List files and directories in the active workspace repository.',
-          parameters: { type: 'object', properties: {} },
+          description:
+            'List subdirectories and files in the active workspace root or inside any specified subdirectory path.',
+          parameters: {
+            type: 'object',
+            properties: {
+              path: {
+                type: 'string',
+                description: 'Optional relative subdirectory path inside the workspace (defaults to workspace root ".")',
+              },
+              depth: {
+                type: 'number',
+                description: 'Optional directory traversal depth from 1 to 6 (defaults to 2 for root, 3 for subdirectories)',
+              },
+            },
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'find_files',
+          description:
+            'Deeply find files anywhere in the workspace by glob pattern (e.g. "*.tsx", "**/mcp*") or filename/path substring.',
+          parameters: {
+            type: 'object',
+            properties: {
+              pattern: {
+                type: 'string',
+                description: 'Glob pattern or case-insensitive filename/path substring to match (omit to list all files)',
+              },
+              path: {
+                type: 'string',
+                description: 'Optional subdirectory to restrict the search to',
+              },
+              max_results: {
+                type: 'number',
+                description: 'Maximum file paths to return (default 120)',
+              },
+            },
+          },
         },
       },
       {
         type: 'function',
         function: {
           name: 'read_file',
-          description: 'Read the contents of a file inside the active workspace.',
+          description:
+            'Read a workspace file with line numbers. Supports optional start_line and end_line for inspecting large files cleanly.',
           parameters: {
             type: 'object',
             properties: {
               path: { type: 'string', description: 'Relative file path inside the workspace' },
+              start_line: { type: 'number', description: 'Optional 1-indexed starting line number' },
+              end_line: { type: 'number', description: 'Optional 1-indexed ending line number (inclusive)' },
             },
             required: ['path'],
           },
@@ -931,11 +2233,15 @@ export class AgentOrchestrator extends EventEmitter {
         type: 'function',
         function: {
           name: 'search_files',
-          description: 'Search text substrings across workspace files (returns file:line matches).',
+          description:
+            'Deeply search text or regex patterns across the entire workspace (returns file:line:text matches). Supports optional subdirectory and glob filters.',
           parameters: {
             type: 'object',
             properties: {
-              query: { type: 'string', description: 'Text substring to search for across workspace files' },
+              query: { type: 'string', description: 'Text substring or regex pattern to search for across workspace files' },
+              path: { type: 'string', description: 'Optional subdirectory path to narrow the search' },
+              glob: { type: 'string', description: 'Optional filename glob filter (for example "*.ts" or "*.py")' },
+              regex: { type: 'boolean', description: 'Set true to force regex matching or false for literal matching' },
             },
             required: ['query'],
           },
@@ -944,8 +2250,59 @@ export class AgentOrchestrator extends EventEmitter {
       {
         type: 'function',
         function: {
+          name: 'check_installed',
+          description:
+            'Verify whether CLI binaries, desktop apps, distro packages (rpm/dpkg/pacman/brew/flatpak/snap), Python modules, Node packages, or native libraries are installed on this host or workspace. ALWAYS call this before claiming any tool, app, or library is not installed.',
+          parameters: {
+            type: 'object',
+            properties: {
+              names: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'List of 1 to 16 binary, app, package, or library names to check (e.g. ["ffmpeg", "torch", "blender", "express"])',
+              },
+              kind: {
+                type: 'string',
+                enum: ['any', 'cli', 'package', 'python', 'node', 'library', 'app'],
+                description: 'Optional scope filter; defaults to "any" (checks PATH, desktop apps, OS packages, Flatpak, Python, Node, and shared libs)',
+              },
+            },
+            required: ['names'],
+          },
+        },
+      },
+      ...(!isVerifier
+        ? [
+            {
+              type: 'function' as const,
+              function: {
+                name: 'manage_mcp',
+                description:
+                  'List all configured MCP servers (connected, disconnected, or errored) and connect any enabled MCP server on demand to expose its tools.',
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    action: {
+                      type: 'string',
+                      enum: ['list', 'connect'],
+                      description: 'Use "list" to inspect all configured MCP servers and their tools, or "connect" to start/connect a disconnected server.',
+                    },
+                    server: {
+                      type: 'string',
+                      description: 'MCP server ID or name to connect (required when action is "connect")',
+                    },
+                  },
+                  required: ['action'],
+                },
+              },
+            },
+          ]
+        : []),
+      {
+        type: 'function',
+        function: {
           name: 'use_skill',
-          description: `Load the full workflow instructions for an installed skill or plugin by name.${skillNamesHint}`,
+          description: 'Load full workflow instructions for an installed skill or plugin by name.',
           parameters: {
             type: 'object',
             properties: {
@@ -958,57 +2315,142 @@ export class AgentOrchestrator extends EventEmitter {
           },
         },
       },
-      {
-        type: 'function',
-        function: {
-          name: 'update_task_list',
-          description: 'Update the structured task checklist artifact shown in the Tasks panel.',
-          parameters: {
-            type: 'object',
-            properties: {
-              items: {
-                type: 'array',
-                items: {
+      ...(!isVerifier
+        ? [
+            {
+              type: 'function' as const,
+              function: {
+                name: 'update_task_list',
+                description: 'Update the structured task checklist artifact shown in the Tasks panel.',
+                parameters: {
                   type: 'object',
                   properties: {
-                    label: { type: 'string' },
-                    status: { type: 'string', enum: ['pending', 'in_progress', 'done'] },
+                    items: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          label: { type: 'string' },
+                          status: { type: 'string', enum: ['pending', 'in_progress', 'done'] },
+                        },
+                        required: ['label', 'status'],
+                      },
+                    },
                   },
-                  required: ['label', 'status'],
+                  required: ['items'],
                 },
               },
             },
-            required: ['items'],
-          },
-        },
-      },
-      {
-        type: 'function',
-        function: {
-          name: 'save_implementation_plan',
-          description: 'Publish or update the structured implementation_plan.md artifact for human review.',
-          parameters: {
-            type: 'object',
-            properties: { markdown: { type: 'string' } },
-            required: ['markdown'],
-          },
-        },
-      },
-      {
-        type: 'function',
-        function: {
-          name: 'save_walkthrough',
-          description: 'Publish or update the walkthrough.md artifact summarizing completed edits and verification.',
-          parameters: {
-            type: 'object',
-            properties: { markdown: { type: 'string' } },
-            required: ['markdown'],
-          },
-        },
-      },
+            {
+              type: 'function' as const,
+              function: {
+                name: 'save_implementation_plan',
+                description: 'Publish or update the structured implementation_plan.md artifact for human review.',
+                parameters: {
+                  type: 'object',
+                  properties: { markdown: { type: 'string' } },
+                  required: ['markdown'],
+                },
+              },
+            },
+            {
+              type: 'function' as const,
+              function: {
+                name: 'save_walkthrough',
+                description: 'Publish or update the walkthrough.md artifact summarizing completed edits and verification.',
+                parameters: {
+                  type: 'object',
+                  properties: { markdown: { type: 'string' } },
+                  required: ['markdown'],
+                },
+              },
+            },
+          ]
+        : []),
     ];
 
-    if (isBuild) {
+    if (isSwarm && this.swarmDelegate) {
+      tools.push(
+        {
+          type: 'function',
+          function: {
+            name: 'post_message',
+            description:
+              'Post a message to the shared swarm board under your agent identity. Use @agent-name, @all, or @#channel to wake teammates.',
+            parameters: {
+              type: 'object',
+              properties: {
+                text: {
+                  type: 'string',
+                  description: 'Message text to post to the swarm board',
+                },
+                channel: {
+                  type: 'string',
+                  description: 'Optional channel name (default "general")',
+                },
+              },
+              required: ['text'],
+            },
+          },
+        },
+        {
+          type: 'function',
+          function: {
+            name: 'read_board',
+            description:
+              'Read recent messages posted to the shared swarm board across all agents.',
+            parameters: {
+              type: 'object',
+              properties: {
+                last: {
+                  type: 'number',
+                  description: 'Maximum number of recent messages to read (default 25)',
+                },
+                channel: {
+                  type: 'string',
+                  description: 'Optional channel name filter',
+                },
+              },
+            },
+          },
+        },
+        {
+          type: 'function',
+          function: {
+            name: 'swarm_wait',
+            description:
+              'Wait briefly for a new message from another swarm agent on the shared board before continuing.',
+            parameters: {
+              type: 'object',
+              properties: {
+                timeout_sec: {
+                  type: 'number',
+                  description: 'Seconds to wait for new board activity (default 30, max 120)',
+                },
+                channel: {
+                  type: 'string',
+                  description: 'Optional channel name filter',
+                },
+              },
+            },
+          },
+        },
+        {
+          type: 'function',
+          function: {
+            name: 'swarm_status',
+            description:
+              'Inspect current swarm members, roles, states, turn counts, and worktree paths.',
+            parameters: {
+              type: 'object',
+              properties: {},
+            },
+          },
+        }
+      );
+    }
+
+    if (isBuild && !isVerifier) {
       tools.push(
         {
           type: 'function',
@@ -1056,42 +2498,72 @@ export class AgentOrchestrator extends EventEmitter {
           },
         }
       );
-    }
-
-    // Append all connected MCP tools using standard `mcp__<server>__<tool>` convention
-    for (const mcpTool of this.mcp.listAllTools()) {
+    } else if (isVerifier) {
+      // Verifier is strictly read-only on files (no write_file/patch_file), but can run test/lint commands to verify outputs.
       tools.push({
         type: 'function',
         function: {
-          name: mcpTool.namespacedName,
-          description: `[MCP Server: ${mcpTool.serverName}] ${mcpTool.description}`,
-          parameters: mcpTool.inputSchema,
-        },
-      });
-    }
-
-    // Append custom executable tools dropped into extensions/tools/ in snake_case
-    for (const customTool of this.config.customTools || []) {
-      tools.push({
-        type: 'function',
-        function: {
-          name: toSnakeToolName(customTool.name),
-          description: `[Custom Tool: ${customTool.name}] ${customTool.description}`,
+          name: 'run_command',
+          description:
+            'Run verification, test, lint, or read-only inspection commands inside the workspace (file editing tools are disabled for Verifier).',
           parameters: {
             type: 'object',
             properties: {
-              args: {
-                type: 'string',
-                description: 'Optional space-separated CLI arguments to pass to the tool.',
-              },
-              input: {
-                type: 'string',
-                description: 'Optional stdin text or JSON input for the tool.',
-              },
+              command: { type: 'string', description: 'Verification shell command to execute' },
             },
+            required: ['command'],
           },
         },
       });
+    }
+
+    // Append connected MCP tools using `mcp__<server>__<tool>` convention.
+    // Skip for read-only verifiers, and omit duplicate `mcp__swarm__*` tools inside native swarm sessions.
+    if (!isVerifier) {
+      const MAX_ACTIVE_MCP_TOOLS = 24;
+      for (const mcpTool of this.mcp.listAllTools().slice(0, MAX_ACTIVE_MCP_TOOLS)) {
+        if (isSwarm && mcpTool.serverId.toLowerCase() === 'swarm') continue;
+        const compactDesc =
+          mcpTool.description.length > 160
+            ? `${mcpTool.description.slice(0, 157).trimEnd()}...`
+            : mcpTool.description;
+        tools.push({
+          type: 'function',
+          function: {
+            name: mcpTool.namespacedName,
+            description: `[MCP:${mcpTool.serverId}] ${compactDesc}`,
+            parameters: mcpTool.inputSchema,
+          },
+        });
+      }
+
+      // Append custom executable tools dropped into extensions/tools/ in snake_case
+      for (const customTool of this.config.customTools || []) {
+        const compactDesc =
+          customTool.description.length > 160
+            ? `${customTool.description.slice(0, 157).trimEnd()}...`
+            : customTool.description;
+        tools.push({
+          type: 'function',
+          function: {
+            name: toSnakeToolName(customTool.name),
+            description: `[Custom:${customTool.name}] ${compactDesc}`,
+            parameters: {
+              type: 'object',
+              properties: {
+                args: {
+                  type: 'string',
+                  description: 'Optional CLI arguments',
+                },
+                input: {
+                  type: 'string',
+                  description: 'Optional stdin text or JSON',
+                },
+              },
+            },
+          },
+        });
+      }
     }
 
     const disabled = new Set(
@@ -1101,37 +2573,59 @@ export class AgentOrchestrator extends EventEmitter {
       disabled.size > 0
         ? tools.filter((t) => !disabled.has(normalizeUniversalName(t.function.name, t.function.name)))
         : tools;
-    return active.sort((a, b) => compareAlphaNum(a.function.name, b.function.name));
+    return active
+      .map((t) => ({
+        ...t,
+        function: {
+          ...t.function,
+          parameters: sanitizeSchemaForLlama(t.function.parameters),
+        },
+      }))
+      .sort((a, b) => compareAlphaNum(a.function.name, b.function.name));
   }
 
-  private buildToolingManifestPrompt(tools: BuiltinToolSpec[]): string {
+  private buildToolingManifestPrompt(_tools: BuiltinToolSpec[], workspacePath: string): string {
+    const host = getHostEnvironmentSummary();
+    const wsOrientation = getWorkspaceOrientationSummary(workspacePath);
     const lines: string[] = [
-      '## Tooling, Skills & MCP Reference',
-      'Always invoke tools via standard structured tool_calls using the exact function names below. Do not invent fake tool outputs.',
+      '## Host & Workspace',
+      `- OS: ${host.osName} (${host.arch}) | Home: ${host.homeDir} | Shell: ${host.shell}`,
+      ...(host.packageManagers.length > 0
+        ? [`- Package Managers: ${host.packageManagers.join(', ')}`]
+        : []),
+      ...(host.runtimes.length > 0 ? [`- Core CLIs: ${host.runtimes.join(', ')}`] : []),
+      ...(wsOrientation ? wsOrientation.split('\n').map((l) => `- ${l}`) : []),
+      '',
+      '## Verification & Navigation Rules',
+      '- Never claim a file, app, binary, package, library, or MCP server is missing without checking first.',
+      '- Navigate files with `find_files`, `list_files`, `search_files`, and `read_file` (with `start_line`/`end_line`).',
+      '- Verify installed apps, CLIs, OS packages, Flatpaks, Python/Node packages, or native libraries via `check_installed` before claiming anything is not installed.',
     ];
 
-    const builtins = tools
-      .filter((t) => !t.function.name.startsWith('mcp__'))
-      .map((t) => `- \`${t.function.name}\`: ${t.function.description}`);
-    if (builtins.length > 0) {
-      lines.push('', '### Workspace & Custom Tools', ...builtins);
-    }
-
+    // Keep skills compact (names only) — full instructions load on demand via `use_skill`
     const skills = this.config.slashCommands || [];
     if (skills.length > 0) {
       lines.push(
-        '',
-        '### Installed Skills & Plugins (call `use_skill` with `{ "name": "<skill>" }` when relevant)',
-        ...skills.map((s) => `- \`${s.name}\`: ${s.description || 'Workspace skill instructions'}`)
+        `- Installed skills (load via \`use_skill({ name })\`): ${skills.map((s) => s.name).join(', ')}`
       );
     }
 
-    const mcpTools = this.mcp.listAllTools();
-    if (mcpTools.length > 0) {
+    // Summarize MCP servers compactly without duplicating full JSON tool schemas already passed in `tools`
+    const mcpRuntimes = this.mcp.listRuntimes().filter((r) => r.enabled);
+    const connectedMcps = mcpRuntimes.filter((r) => r.status === 'connected');
+    const availableMcps = mcpRuntimes.filter((r) => r.status !== 'connected');
+    if (connectedMcps.length > 0) {
+      const summary = connectedMcps
+        .map((r) => `${r.id} (${r.tools.length} tools)`)
+        .join(', ');
+      lines.push(`- Connected MCP servers (tools active as \`mcp__<server>__<tool>\`): ${summary}`);
+    }
+    if (availableMcps.length > 0) {
+      const summary = availableMcps
+        .map((r) => (r.authRequired ? `${r.id} [needs OAuth]` : r.id))
+        .join(', ');
       lines.push(
-        '',
-        '### Connected MCP Server Tools (call using exact `mcp__<server>__<tool>` function name)',
-        ...mcpTools.map((t) => `- \`${t.namespacedName}\` (${t.serverName}): ${t.description}`)
+        `- Available MCP servers (connect on demand via \`manage_mcp({ action: "connect", server: "<id>" })\`): ${summary}`
       );
     }
 
@@ -1182,8 +2676,6 @@ export class AgentOrchestrator extends EventEmitter {
         }
       }
 
-      const tools = this.buildToolsForSession(session);
-      const toolingManifest = this.buildToolingManifestPrompt(tools);
       const personaBlock = persona
         ? [
             '',
@@ -1192,109 +2684,272 @@ export class AgentOrchestrator extends EventEmitter {
             `Apply the "${persona.name}" persona's domain expertise, framing, and priorities to refine your work while strictly obeying the active ${session.mode.toUpperCase()} mode and its tool permissions.`,
           ].join('\n')
         : '';
-      const systemPrompt = [
-        modeAgent?.systemPrompt || 'You are a helpful local coding agent.',
-        personaBlock,
-        `Active Workspace: ${session.workspacePath}`,
-        `Current Mode: ${session.mode.toUpperCase()}`,
-        persona ? `Active Persona: ${persona.name}` : '',
-        this.config.terminalPolicy === 'turbo'
-          ? 'Turbo Mode: Active — do not pause to ask clarifying questions; make reasonable decisions and execute autonomously.'
-          : '',
-        toolingManifest,
-        agentsMd.exists ? `\n## Workspace AGENTS.md\n${agentsMd.content}` : '',
-        attachmentBlocks.length > 0 ? `\n## Referenced Files\n${attachmentBlocks.join('\n\n')}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n');
 
-      // Preserve prior tool-call context across model/agent switches so a newly loaded model can continue seamlessly
-      const conversation: Array<Record<string, unknown>> = [
-        { role: 'system', content: systemPrompt },
-        ...session.messages
-          .filter((m) => m.content.trim() || (m.toolCalls && m.toolCalls.length > 0))
-          .map((m) => {
-            if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
-              const tcSummary = m.toolCalls
-                .map(
-                  (tc) =>
-                    `[Used ${tc.sourceKind || 'tool'}:${tc.displayName || tc.name} (${tc.status})]` +
-                    (tc.output ? ` -> ${tc.output.slice(0, 400)}` : '')
-                )
-                .join('\n');
-              return {
-                role: 'assistant',
-                content: [m.content, tcSummary].filter(Boolean).join('\n\n'),
-              };
-            }
-            return {
-              role: m.role,
-              content: m.content,
-            };
-          }),
-      ];
+      const agentsMdSnippet = agentsMd.exists
+        ? agentsMd.content.length > 4000
+          ? `${agentsMd.content.slice(0, 4000)}\n...[truncated — call read_file("AGENTS.md") for full contents]`
+          : agentsMd.content
+        : '';
+
+      const swarmPromptBlock =
+        session.swarmContext && this.swarmDelegate
+          ? this.swarmDelegate.getSwarmPromptBlock(session)
+          : '';
+
+      const composeSystemPrompt = (currentTools: BuiltinToolSpec[]) =>
+        [
+          modeAgent?.systemPrompt || 'You are a helpful local coding agent.',
+          personaBlock,
+          swarmPromptBlock,
+          `Active Workspace: ${session.workspacePath}`,
+          `Current Mode: ${session.mode.toUpperCase()}`,
+          persona ? `Active Persona: ${persona.name}` : '',
+          this.config.terminalPolicy === 'turbo' || session.swarmContext
+            ? 'Autonomous Execution: Active — do not pause to ask clarifying questions; execute and coordinate via tools.'
+            : '',
+          this.buildToolingManifestPrompt(currentTools, session.workspacePath),
+          agentsMdSnippet ? `\n## Workspace AGENTS.md\n${agentsMdSnippet}` : '',
+          attachmentBlocks.length > 0 ? `\n## Referenced Files\n${attachmentBlocks.join('\n\n')}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+      let tools = this.buildToolsForSession(session);
+      let systemPrompt = composeSystemPrompt(tools);
+
+      let budget = this.refreshSessionBudget(session);
+      const lastUserMsg = [...session.messages].reverse().find((m) => m.role === 'user');
+
+      // Build active LLM conversation starting strictly from the latest compaction checkpoint
+      let conversation = this.buildConversationForLlm(session, systemPrompt);
+      let toolSchemaTokens = estimatePayloadTokens(tools);
+      const preTurnTokens = Math.max(
+        session.usage?.contextTokens || 0,
+        estimatePayloadTokens(conversation) + toolSchemaTokens
+      );
+
+      // Pre-turn auto-compaction ONLY when there is actual compactable prior history (never stall Turn 1 on static overhead)
+      if (
+        budget.autoCompactEnabled &&
+        preTurnTokens >= budget.autoCompactThresholdTokens &&
+        this.hasCompactableHistory(session, lastUserMsg?.id) &&
+        !controller.signal.aborted
+      ) {
+        await this.compactSession(session.id, {
+          trigger: 'auto',
+          preserveTrailingMessageId: lastUserMsg?.id,
+          signal: controller.signal,
+        });
+        budget = this.refreshSessionBudget(session);
+        conversation = this.buildConversationForLlm(session, systemPrompt);
+      }
 
       // Unlimited tool/skill/MCP calling loop — human Stop/Interrupt controls termination
+      let overflowRetried = false;
+      let nativeToolsDisabled = false;
       while (!controller.signal.aborted) {
-        await this.acquireGpuSlot(session);
-        session.status = 'running';
-        this.emit('session-update', session);
-
-        const assistantMsg: AgentMessage = {
-          id: makeId('msg'),
-          role: 'assistant',
-          content: '',
-          agentId: session.mode,
-          personaId: persona?.id ?? null,
-          modelAlias,
-          toolCalls: [],
-          timestamp: Date.now(),
-        };
-        session.messages.push(assistantMsg);
-        this.emit('session-update', session);
-
+        let holdsGpuSlot = false;
         let rawToolCalls: Array<{ id: string; name: string; argsText: string }> = [];
         let exactInputTokens: number | null = null;
         let exactOutputTokens: number | null = null;
+        let overflowErrorText: string | null = null;
+        let toolCompatFallbackReason: string | null = null;
+        let capturedReasoning = '';
+        let assistantMsg: AgentMessage | null = null;
+        let lastActivityEmitAt = 0;
+
+        const setActivity = (text: string | null, force = false) => {
+          const now = Date.now();
+          if (!force && session.activity === text) return;
+          if (!force && now - lastActivityEmitAt < 320) return;
+          lastActivityEmitAt = now;
+          session.activity = text;
+          this.emit('session-delta', {
+            sessionId: session.id,
+            messageId: assistantMsg?.id || '',
+            delta: '',
+            activity: text,
+          });
+        };
 
         try {
-          const res = await fetch(`http://127.0.0.1:${this.localPort}/v1/chat/completions`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              model: modelAlias,
-              stream: true,
-              stream_options: { include_usage: true },
-              messages: conversation,
-              tools,
-              tool_choice: 'auto',
-            }),
-            signal: controller.signal,
-          });
+          holdsGpuSlot = await this.acquireGpuSlot(session, modelAlias, controller.signal);
+          session.status = 'running';
+          const estPromptTokens =
+            estimatePayloadTokens(conversation) + (nativeToolsDisabled ? 0 : toolSchemaTokens);
+          const curStatus = this.lifecycle.getStatus();
+          const needsModelLoad =
+            !isRemoteModel && (curStatus.state !== 'running' || curStatus.activeAlias !== modelAlias);
+          session.activity = needsModelLoad
+            ? `Loading ${modelAlias} into llama-server...`
+            : `Processing prompt (~${estPromptTokens.toLocaleString()} tok)...`;
 
-          if (!res.ok || !res.body) {
-            const errTxt = await res.text().catch(() => `HTTP ${res.status}`);
-            throw new Error(`llama-server proxy error: ${errTxt}`);
+          assistantMsg = {
+            id: makeId('msg'),
+            role: 'assistant',
+            content: '',
+            agentId: session.mode,
+            personaId: persona?.id ?? null,
+            modelAlias,
+            toolCalls: [],
+            timestamp: Date.now(),
+          };
+          session.messages.push(assistantMsg);
+          this.emit('session-update', session);
+
+          const activeToolsPayload = nativeToolsDisabled || tools.length === 0 ? undefined : tools;
+          this.lifecycle.addLog(
+            'info',
+            'agent',
+            `Dispatching turn for "${modelAlias}" (messages=${conversation.length}, tools=${activeToolsPayload?.length ?? 0}${nativeToolsDisabled ? ' [text-fallback]' : ''}, estTokens=${estPromptTokens.toLocaleString()}, ctxLimit=${budget.maxContextTokens.toLocaleString()})`
+          );
+
+          const requestPayload: Record<string, unknown> = {
+            model: modelAlias,
+            stream: true,
+            messages: conversation,
+          };
+          if (!nativeToolsDisabled) {
+            requestPayload.stream_options = { include_usage: true };
+          }
+          if (activeToolsPayload && activeToolsPayload.length > 0) {
+            requestPayload.tools = activeToolsPayload;
+            requestPayload.tool_choice = 'auto';
           }
 
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let buf = '';
-          const tcAccum = new Map<number, { id: string; name: string; argsText: string }>();
+          const res = await httpPostLocalStream(
+            this.localPort,
+            '/v1/chat/completions',
+            requestPayload,
+            controller.signal
+          );
 
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
-            const lines = buf.split('\n');
-            buf = lines.pop() || '';
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed.startsWith('data:')) continue;
-              const dataStr = trimmed.slice(5).trim();
-              if (dataStr === '[DONE]') continue;
-              try {
-                const parsed = JSON.parse(dataStr) as {
+          if (!res.ok) {
+            const errTxt = (await res.readText().catch(() => `HTTP ${res.status}`)) || `HTTP ${res.status}`;
+            if (isContextOverflowError(errTxt) && !overflowRetried && budget.autoCompactEnabled) {
+              overflowErrorText = errTxt;
+            } else if (
+              !isRemoteModel &&
+              !nativeToolsDisabled &&
+              tools.length > 0 &&
+              (res.status === 400 || res.status === 422 || res.status === 500) &&
+              isToolCompatError(errTxt)
+            ) {
+              toolCompatFallbackReason = errTxt.slice(0, 260);
+            } else {
+              throw new Error(`llama-server proxy error (HTTP ${res.status}): ${errTxt}`);
+            }
+          }
+
+          if (!overflowErrorText && !toolCompatFallbackReason) {
+            if (res.contentType.includes('application/json')) {
+              // Handle non-streaming JSON responses cleanly instead of dropping them in the SSE parser
+              const rawJson = await res.readText();
+              const payload = JSON.parse(rawJson) as {
+                error?: { message?: string } | string;
+                usage?: { prompt_tokens?: number; completion_tokens?: number };
+                timings?: { prompt_n?: number; predicted_n?: number };
+                choices?: Array<{
+                  text?: string | null;
+                  message?: {
+                    content?: string | null;
+                    reasoning_content?: string | null;
+                    reasoning?: string | null;
+                    thinking?: string | null;
+                    tool_calls?: Array<{
+                      id?: string;
+                      function?: { name?: string; arguments?: string };
+                    }>;
+                  };
+                }>;
+              };
+              if (payload.error) {
+                const errMsg =
+                  typeof payload.error === 'string'
+                    ? payload.error
+                    : payload.error.message || JSON.stringify(payload.error);
+                if (isContextOverflowError(errMsg) && !overflowRetried && budget.autoCompactEnabled) {
+                  overflowErrorText = errMsg;
+                } else if (
+                  !isRemoteModel &&
+                  !nativeToolsDisabled &&
+                  tools.length > 0 &&
+                  isToolCompatError(errMsg)
+                ) {
+                  toolCompatFallbackReason = errMsg.slice(0, 260);
+                } else {
+                  throw new Error(errMsg);
+                }
+              } else {
+                if (typeof payload.usage?.prompt_tokens === 'number') {
+                  exactInputTokens = payload.usage.prompt_tokens;
+                } else if (typeof payload.timings?.prompt_n === 'number') {
+                  exactInputTokens = payload.timings.prompt_n;
+                }
+                if (typeof payload.usage?.completion_tokens === 'number') {
+                  exactOutputTokens = payload.usage.completion_tokens;
+                } else if (typeof payload.timings?.predicted_n === 'number') {
+                  exactOutputTokens = payload.timings.predicted_n;
+                }
+                const msg = payload.choices?.[0]?.message;
+                const rText =
+                  typeof msg?.reasoning_content === 'string'
+                    ? msg.reasoning_content
+                    : typeof msg?.reasoning === 'string'
+                      ? msg.reasoning
+                      : typeof msg?.thinking === 'string'
+                        ? msg.thinking
+                        : '';
+                if (rText) {
+                  capturedReasoning = rText;
+                  if (this.config.showReasoningStream !== false) {
+                    assistantMsg.reasoning = rText;
+                    this.emit('session-delta', {
+                      sessionId: session.id,
+                      messageId: assistantMsg.id,
+                      delta: '',
+                      reasoningDelta: rText,
+                    });
+                  }
+                }
+                const msgContent =
+                  typeof msg?.content === 'string'
+                    ? msg.content
+                    : typeof payload.choices?.[0]?.text === 'string'
+                      ? payload.choices[0].text
+                      : '';
+                if (msgContent.length > 0) {
+                  setActivity(null, true);
+                  assistantMsg.content = msgContent;
+                  this.emit('session-delta', {
+                    sessionId: session.id,
+                    messageId: assistantMsg.id,
+                    delta: msgContent,
+                  });
+                }
+                if (Array.isArray(msg?.tool_calls)) {
+                  rawToolCalls = msg.tool_calls
+                    .filter((tc) => Boolean(tc.function?.name))
+                    .map((tc) => ({
+                      id: tc.id || makeId('tc'),
+                      name: tc.function?.name || '',
+                      argsText: tc.function?.arguments || '{}',
+                    }));
+                }
+              }
+            } else {
+              const decoder = new TextDecoder();
+              let buf = '';
+              const tcAccum = new Map<number, { id: string; name: string; argsText: string }>();
+              let hasVisibleContent = false;
+
+              const processSseLine = (line: string): boolean => {
+                const trimmed = line.trim();
+                if (!trimmed.startsWith('data:')) return false;
+                const dataStr = trimmed.slice(5).trim();
+                if (!dataStr || dataStr === '[DONE]') return false;
+                let parsed: {
+                  error?: { message?: string } | string;
                   usage?: {
                     prompt_tokens?: number;
                     completion_tokens?: number;
@@ -1305,10 +2960,18 @@ export class AgentOrchestrator extends EventEmitter {
                     predicted_n?: number;
                   };
                   choices?: Array<{
+                    text?: string;
+                    message?: {
+                      content?: string;
+                      reasoning_content?: string;
+                      reasoning?: string;
+                      thinking?: string;
+                    };
                     delta?: {
                       content?: string;
                       reasoning_content?: string;
                       reasoning?: string;
+                      thinking?: string;
                       tool_calls?: Array<{
                         index?: number;
                         id?: string;
@@ -1317,6 +2980,35 @@ export class AgentOrchestrator extends EventEmitter {
                     };
                   }>;
                 };
+                try {
+                  parsed = JSON.parse(dataStr);
+                } catch {
+                  return false;
+                }
+                if (parsed.error) {
+                  const errMsg =
+                    typeof parsed.error === 'string'
+                      ? parsed.error
+                      : parsed.error.message || JSON.stringify(parsed.error);
+                  if (
+                    isContextOverflowError(errMsg) &&
+                    !overflowRetried &&
+                    budget.autoCompactEnabled
+                  ) {
+                    overflowErrorText = errMsg;
+                    return true;
+                  }
+                  if (
+                    !isRemoteModel &&
+                    !nativeToolsDisabled &&
+                    tools.length > 0 &&
+                    isToolCompatError(errMsg)
+                  ) {
+                    toolCompatFallbackReason = errMsg.slice(0, 260);
+                    return true;
+                  }
+                  throw new Error(errMsg);
+                }
                 if (typeof parsed.usage?.prompt_tokens === 'number') {
                   exactInputTokens = parsed.usage.prompt_tokens;
                 } else if (typeof parsed.timings?.prompt_n === 'number') {
@@ -1327,33 +3019,69 @@ export class AgentOrchestrator extends EventEmitter {
                 } else if (typeof parsed.timings?.predicted_n === 'number') {
                   exactOutputTokens = parsed.timings.predicted_n;
                 }
-                const delta = parsed.choices?.[0]?.delta;
-                if (this.config.showReasoningStream) {
-                  const rChunk =
-                    typeof delta?.reasoning_content === 'string'
-                      ? delta.reasoning_content
-                      : typeof delta?.reasoning === 'string'
-                        ? delta.reasoning
-                        : '';
-                  if (rChunk) {
-                    assistantMsg.reasoning = (assistantMsg.reasoning || '') + rChunk;
+
+                const choice = parsed.choices?.[0];
+                const delta = choice?.delta;
+                const rChunk =
+                  typeof delta?.reasoning_content === 'string'
+                    ? delta.reasoning_content
+                    : typeof delta?.reasoning === 'string'
+                      ? delta.reasoning
+                      : typeof delta?.thinking === 'string'
+                        ? delta.thinking
+                        : typeof choice?.message?.reasoning_content === 'string'
+                          ? choice.message.reasoning_content
+                          : '';
+                if (rChunk) {
+                  capturedReasoning += rChunk;
+                  const estReasonTok = Math.max(1, Math.round(capturedReasoning.length / 4));
+                  const thinkingLabel = `Thinking... (~${estReasonTok} tok)`;
+                  if (this.config.showReasoningStream !== false) {
+                    assistantMsg!.reasoning = (assistantMsg!.reasoning || '') + rChunk;
+                    const now = Date.now();
+                    const emitActivity =
+                      !hasVisibleContent &&
+                      (session.activity !== thinkingLabel && now - lastActivityEmitAt >= 320);
+                    if (emitActivity) {
+                      lastActivityEmitAt = now;
+                      session.activity = thinkingLabel;
+                    }
                     this.emit('session-delta', {
                       sessionId: session.id,
-                      messageId: assistantMsg.id,
+                      messageId: assistantMsg!.id,
                       delta: '',
                       reasoningDelta: rChunk,
+                      ...(emitActivity ? { activity: thinkingLabel } : {}),
                     });
+                  } else if (!hasVisibleContent) {
+                    setActivity(thinkingLabel);
                   }
                 }
-                if (typeof delta?.content === 'string') {
-                  assistantMsg.content += delta.content;
+
+                const contentChunk =
+                  typeof delta?.content === 'string'
+                    ? delta.content
+                    : typeof choice?.message?.content === 'string'
+                      ? choice.message.content
+                      : typeof choice?.text === 'string'
+                        ? choice.text
+                        : '';
+                if (contentChunk.length > 0) {
+                  if (!hasVisibleContent) {
+                    hasVisibleContent = true;
+                    session.activity = null;
+                  }
+                  assistantMsg!.content += contentChunk;
                   this.emit('session-delta', {
                     sessionId: session.id,
-                    messageId: assistantMsg.id,
-                    delta: delta.content,
+                    messageId: assistantMsg!.id,
+                    delta: contentChunk,
+                    activity: null,
                   });
                 }
+
                 if (Array.isArray(delta?.tool_calls)) {
+                  let latestToolName = '';
                   for (const tc of delta.tool_calls) {
                     const idx = tc.index ?? 0;
                     const curr = tcAccum.get(idx) || {
@@ -1365,25 +3093,151 @@ export class AgentOrchestrator extends EventEmitter {
                     if (tc.function?.name) curr.name += tc.function.name;
                     if (tc.function?.arguments) curr.argsText += tc.function.arguments;
                     tcAccum.set(idx, curr);
+                    if (curr.name) latestToolName = curr.name;
+                  }
+                  if (latestToolName) {
+                    setActivity(`Preparing tool call: ${latestToolName}...`);
                   }
                 }
-              } catch {
-                // ignore malformed SSE chunk
+                return false;
+              };
+
+              for await (const chunk of res.stream) {
+                buf += decoder.decode(chunk as Buffer, { stream: true });
+                const lines = buf.split('\n');
+                buf = lines.pop() || '';
+                let shouldStop = false;
+                for (const line of lines) {
+                  if (processSseLine(line)) {
+                    shouldStop = true;
+                    break;
+                  }
+                }
+                if (shouldStop || overflowErrorText || toolCompatFallbackReason) break;
+              }
+              buf += decoder.decode();
+              if (!overflowErrorText && !toolCompatFallbackReason && buf.trim()) {
+                for (const line of buf.split('\n')) {
+                  if (processSseLine(line)) break;
+                }
+              }
+              rawToolCalls = Array.from(tcAccum.values()).filter((t) => t.name.length > 0);
+            }
+
+            if (rawToolCalls.length === 0 && assistantMsg.content) {
+              const fallback = extractFallbackTextToolCalls(assistantMsg.content);
+              if (fallback.calls.length > 0) {
+                rawToolCalls = fallback.calls;
+                assistantMsg.content = fallback.cleanedContent;
+              }
+            }
+            // If a reasoning model emitted only reasoning_content and zero visible content/tools,
+            // surface the reasoning instead of leaving an empty bubble.
+            if (
+              !overflowErrorText &&
+              !toolCompatFallbackReason &&
+              rawToolCalls.length === 0 &&
+              !assistantMsg.content.trim() &&
+              capturedReasoning.trim()
+            ) {
+              assistantMsg.reasoning = capturedReasoning;
+              assistantMsg.content = capturedReasoning.trim();
+              this.emit('session-delta', {
+                sessionId: session.id,
+                messageId: assistantMsg.id,
+                delta: assistantMsg.content,
+                activity: null,
+              });
+            }
+
+            // If a local llama-server returned HTTP 200 with 0 tokens while native tools were attached,
+            // retry once in text tool-calling fallback mode before failing loudly.
+            if (
+              !overflowErrorText &&
+              !toolCompatFallbackReason &&
+              !controller.signal.aborted &&
+              rawToolCalls.length === 0 &&
+              !assistantMsg.content.trim() &&
+              !capturedReasoning.trim()
+            ) {
+              if (!isRemoteModel && !nativeToolsDisabled && tools.length > 0) {
+                toolCompatFallbackReason =
+                  'llama-server returned an empty 0-token completion with native JSON tool definitions';
+              } else {
+                if (session.messages[session.messages.length - 1]?.id === assistantMsg.id) {
+                  session.messages.pop();
+                }
+                throw new Error(
+                  `Model "${modelAlias}" returned an empty response (0 tokens). Open Logs to inspect llama-server output, or verify the GGUF chat template and context size.`
+                );
               }
             }
           }
-          rawToolCalls = Array.from(tcAccum.values()).filter((t) => t.name.length > 0);
         } finally {
-          this.releaseGpuSlot();
+          if (holdsGpuSlot) {
+            this.releaseGpuSlot();
+          }
         }
+
+        if (!assistantMsg) break;
+
+        // Automatic fallback retry if llama-server rejected native tools/GBNF or emitted 0 tokens with tools
+        if (toolCompatFallbackReason) {
+          nativeToolsDisabled = true;
+          if (session.messages[session.messages.length - 1]?.id === assistantMsg.id) {
+            session.messages.pop();
+          }
+          this.lifecycle.addLog(
+            'warn',
+            'agent',
+            `Native tool calling fallback triggered for "${modelAlias}" (${toolCompatFallbackReason}). Retrying with text tool-calling instructions.`
+          );
+          const fallbackSystem = `${systemPrompt}\n${buildTextToolPromptFallback(tools)}`;
+          conversation = this.buildConversationForLlm(session, fallbackSystem, {
+            midTurnContinuation: conversation.length > 2,
+          });
+          session.activity = `Retrying ${modelAlias} in compatible tool mode...`;
+          this.emit('session-update', session);
+          continue;
+        }
+
+        // Automatic overflow recovery if upstream model rejected prompt for exceeding n_ctx
+        if (overflowErrorText) {
+          overflowRetried = true;
+          if (session.messages[session.messages.length - 1]?.id === assistantMsg.id) {
+            session.messages.pop();
+          }
+          this.lifecycle.addLog(
+            'warn',
+            'compaction',
+            `Context overflow detected for "${modelAlias}" — running automatic compaction and retrying.`
+          );
+          await this.compactSession(session.id, {
+            trigger: 'overflow_recovery',
+            preserveTrailingMessageId: lastUserMsg?.id,
+            signal: controller.signal,
+          });
+          budget = this.refreshSessionBudget(session);
+          conversation = this.buildConversationForLlm(session, systemPrompt, {
+            midTurnContinuation: true,
+          });
+          continue;
+        }
+        overflowRetried = false;
+
+        // Refresh budget after inference (captures real n_ctx / n_ctx_train probed on first model load)
+        budget = this.refreshSessionBudget(session);
 
         const isExact = exactInputTokens !== null && exactOutputTokens !== null;
         const turnInput =
-          exactInputTokens !== null ? exactInputTokens : estimatePayloadTokens(conversation);
+          exactInputTokens !== null
+            ? exactInputTokens
+            : estimatePayloadTokens(conversation) + (nativeToolsDisabled ? 0 : toolSchemaTokens);
         const turnOutput =
           exactOutputTokens !== null
             ? exactOutputTokens
             : estimateTextTokens(assistantMsg.content) +
+              estimateTextTokens(capturedReasoning) +
               estimatePayloadTokens(rawToolCalls);
         assistantMsg.usage = {
           inputTokens: turnInput,
@@ -1403,22 +3257,46 @@ export class AgentOrchestrator extends EventEmitter {
 
         if (rawToolCalls.length === 0) {
           session.status = 'idle';
+          session.activity = null;
           session.updatedAt = Date.now();
           saveSessionToDisk(session);
           this.emit('session-update', session);
+
+          // Post-turn auto-compaction if this turn crossed the model's threshold AND there is compactable history
+          if (
+            budget.autoCompactEnabled &&
+            session.usage.contextTokens >= budget.autoCompactThresholdTokens &&
+            this.hasCompactableHistory(session) &&
+            !controller.signal.aborted
+          ) {
+            await this.compactSession(session.id, {
+              trigger: 'auto',
+              signal: controller.signal,
+            });
+          }
           break;
         }
 
         // Execute requested tool calls with permission checks
-        conversation.push({
-          role: 'assistant',
-          content: assistantMsg.content || null,
-          tool_calls: rawToolCalls.map((tc) => ({
-            id: tc.id,
-            type: 'function',
-            function: { name: tc.name, arguments: tc.argsText || '{}' },
-          })),
-        });
+        if (nativeToolsDisabled) {
+          const textCallBlocks = rawToolCalls
+            .map((tc) => `<tool_call>{"name":${JSON.stringify(tc.name)},"arguments":${tc.argsText || '{}'}}<\/tool_call>`)
+            .join('\n');
+          conversation.push({
+            role: 'assistant',
+            content: [assistantMsg.content, textCallBlocks].filter(Boolean).join('\n'),
+          });
+        } else {
+          conversation.push({
+            role: 'assistant',
+            content: assistantMsg.content || null,
+            tool_calls: rawToolCalls.map((tc) => ({
+              id: tc.id,
+              type: 'function',
+              function: { name: tc.name, arguments: tc.argsText || '{}' },
+            })),
+          });
+        }
 
         let pausedForPlanReview = false;
         for (const tc of rawToolCalls) {
@@ -1429,12 +3307,19 @@ export class AgentOrchestrator extends EventEmitter {
           } catch {
             parsedArgs = {};
           }
-          const rec = await this.executeToolWithPolicy(session, assistantMsg, tc.id, tc.name, parsedArgs);
-          conversation.push({
-            role: 'tool',
-            tool_call_id: tc.id,
-            content: rec.output || '',
-          });
+          const rec = await this.executeToolWithPolicy(session, assistantMsg, tc.id, tc.name, parsedArgs, controller.signal);
+          if (nativeToolsDisabled) {
+            conversation.push({
+              role: 'user',
+              content: `[Tool Result: ${tc.name}]\n${rec.output || '(no output)'}`,
+            });
+          } else {
+            conversation.push({
+              role: 'tool',
+              tool_call_id: tc.id,
+              content: rec.output || '',
+            });
+          }
           const normalizedCallName = normalizeUniversalName(tc.name, tc.name);
           if (
             normalizedCallName === 'save-implementation-plan' &&
@@ -1444,36 +3329,116 @@ export class AgentOrchestrator extends EventEmitter {
           }
         }
 
-        const updatedCtx = Math.max(session.usage.contextTokens, estimateTokens(session.messages));
+        // Refresh tools & system prompt manifest in case manage_mcp or lazy MCP execution connected new MCP tools mid-turn
+        const refreshedTools = this.buildToolsForSession(session);
+        if (refreshedTools.length !== tools.length) {
+          tools = refreshedTools;
+          toolSchemaTokens = estimatePayloadTokens(tools);
+          systemPrompt = composeSystemPrompt(tools);
+          const effectiveSys = nativeToolsDisabled
+            ? `${systemPrompt}\n${buildTextToolPromptFallback(tools)}`
+            : systemPrompt;
+          if (conversation[0] && conversation[0].role === 'system') {
+            const rebuiltHead = this.buildConversationForLlm(session, effectiveSys)[0];
+            if (rebuiltHead) conversation[0] = rebuiltHead;
+          }
+        }
+
+        const nextPayloadTokens =
+          estimatePayloadTokens(conversation) + (nativeToolsDisabled ? 0 : toolSchemaTokens);
+        const updatedCtx = Math.max(
+          session.usage.contextTokens,
+          estimateTokens(session.messages),
+          nextPayloadTokens
+        );
         session.tokenEstimate = updatedCtx;
         session.usage.contextTokens = updatedCtx;
         session.updatedAt = Date.now();
         if (pausedForPlanReview) {
           session.status = 'awaiting_plan_review';
+          session.activity = null;
           saveSessionToDisk(session);
           this.emit('session-update', session);
           break;
         }
+
+        // Mid-turn OpenCode auto-compaction: prune old tool outputs first, then compact with LLM if over threshold
+        budget = this.refreshSessionBudget(session);
+        if (
+          budget.autoCompactEnabled &&
+          updatedCtx >= budget.autoCompactThresholdTokens &&
+          this.hasCompactableHistory(session) &&
+          !controller.signal.aborted
+        ) {
+          const { activeMessages } = getActiveWindowSlice(session.messages);
+          const { prunedCount } = this.pruneOldToolOutputs(activeMessages, budget);
+          if (prunedCount > 0) {
+            const rebuilt = this.buildConversationForLlm(session, systemPrompt);
+            const afterPruneTokens = estimatePayloadTokens(rebuilt) + toolSchemaTokens;
+            if (afterPruneTokens < Math.floor(budget.autoCompactThresholdTokens * 0.85)) {
+              conversation = rebuilt;
+              session.usage.contextTokens = afterPruneTokens;
+              session.tokenEstimate = afterPruneTokens;
+              saveSessionToDisk(session);
+              this.emit('session-update', session);
+              continue;
+            }
+          }
+          await this.compactSession(session.id, {
+            trigger: 'auto',
+            signal: controller.signal,
+          });
+          budget = this.refreshSessionBudget(session);
+          conversation = this.buildConversationForLlm(session, systemPrompt, {
+            midTurnContinuation: true,
+          });
+        }
+
         saveSessionToDisk(session);
         this.emit('session-update', session);
       }
     } catch (err) {
       if (!controller.signal.aborted) {
+        const lastMsg = session.messages[session.messages.length - 1];
+        if (
+          lastMsg &&
+          lastMsg.role === 'assistant' &&
+          !lastMsg.content.trim() &&
+          !lastMsg.reasoning?.trim() &&
+          (!lastMsg.toolCalls || lastMsg.toolCalls.length === 0)
+        ) {
+          session.messages.pop();
+        }
         session.status = 'error';
+        session.activity = null;
         session.error = err instanceof Error ? err.message : 'Agent execution error.';
         session.updatedAt = Date.now();
         saveSessionToDisk(session);
         this.emit('session-update', session);
       }
     } finally {
-      this.abortControllers.delete(session.id);
-      // Defensive guardrail: never leave a session stuck in running/queued once the turn exits
-      if (session.status === 'running' || session.status === 'queued') {
+      if (this.abortControllers.get(session.id) === controller) {
+        this.abortControllers.delete(session.id);
+      }
+      // Defensive guardrail: never leave a session stuck in running/queued/compacting once the turn exits
+      if (
+        session.status === 'running' ||
+        session.status === 'queued' ||
+        session.status === 'compacting'
+      ) {
         session.status = 'idle';
+        session.activity = null;
         session.updatedAt = Date.now();
         saveSessionToDisk(session);
         this.emit('session-update', session);
       }
+      this.emit('session-turn-complete', {
+        sessionId: session.id,
+        status: session.status,
+        error: session.error || null,
+        aborted: controller.signal.aborted,
+        usage: session.usage,
+      });
     }
   }
 
@@ -1488,11 +3453,33 @@ export class AgentOrchestrator extends EventEmitter {
     attachments: string[],
     signal: AbortSignal
   ): Promise<void> {
-    await this.acquireGpuSlot(session);
+    let holdsGpuSlot = false;
+    holdsGpuSlot = await this.acquireGpuSlot(session, session.modelAlias, signal);
     session.status = 'running';
     this.emit('session-update', session);
 
     const lastUser = [...session.messages].reverse().find((m) => m.role === 'user');
+    let budget = this.refreshSessionBudget(session);
+    const preHarnessTokens = Math.max(
+      session.usage?.contextTokens || 0,
+      estimateTokens(session.messages)
+    );
+    if (
+      budget.autoCompactEnabled &&
+      preHarnessTokens >= budget.autoCompactThresholdTokens &&
+      this.hasCompactableHistory(session, lastUser?.id) &&
+      !signal.aborted
+    ) {
+      await this.compactSession(session.id, {
+        trigger: 'auto',
+        preserveTrailingMessageId: lastUser?.id,
+        holdGpuSlot: true,
+        signal,
+      });
+      budget = this.refreshSessionBudget(session);
+      session.status = 'running';
+    }
+
     const prompt = lastUser?.content || '';
     const activePersona = this.resolvePersonaProfile(session.personaId);
     const assistantMsg: AgentMessage = {
@@ -1524,6 +3511,7 @@ export class AgentOrchestrator extends EventEmitter {
       const lower = prompt.toLowerCase();
       const userTurnCount = session.messages.filter((m) => m.role === 'user').length;
       const shouldAskClarifying =
+        !session.swarmContext &&
         this.config.terminalPolicy !== 'turbo' &&
         ((session.mode === 'plan' && userTurnCount === 1 && !lower.includes('approved')) ||
           lower.includes('ask me') ||
@@ -1535,7 +3523,10 @@ export class AgentOrchestrator extends EventEmitter {
       let clarifiedNotes = '';
       if (shouldAskClarifying) {
         // Release GPU slot while awaiting human input so other sessions are never blocked
-        this.releaseGpuSlot();
+        if (holdsGpuSlot) {
+          holdsGpuSlot = false;
+          this.releaseGpuSlot();
+        }
         try {
           const qRec = await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'ask-question', {
             title: 'Clarify Scope Before Planning',
@@ -1568,7 +3559,7 @@ export class AgentOrchestrator extends EventEmitter {
           }
         } finally {
           if (!signal.aborted) {
-            await this.acquireGpuSlot(session);
+            holdsGpuSlot = await this.acquireGpuSlot(session, session.modelAlias, signal);
             session.status = 'running';
             this.emit('session-update', session);
           }
@@ -1577,19 +3568,26 @@ export class AgentOrchestrator extends EventEmitter {
 
       // Check if user asked to run a shell command (exercises real workspace approval gate)
       if (
+        !session.swarmContext &&
         session.mode === 'build' &&
         (lower.includes('git status') || lower.includes('test') || lower.includes('build') || lower.includes('run '))
       ) {
         const cmd = lower.includes('git status') ? 'git status -s' : 'npm run lint';
         await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'run-command', {
           command: cmd,
-        });
+        }, signal);
+      }
+
+      // In Swarm harness mode, read and post an initial status message to the shared board
+      if (session.swarmContext && this.swarmDelegate && !signal.aborted) {
+        await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'read_board', { last: 10 }, signal);
       }
 
       // Update live Task Checklist artifact
       const isPlanFlow =
-        session.mode === 'plan' ||
-        (this.config.planReviewPolicy === 'request_review' && !lower.includes('approved'));
+        !session.swarmContext &&
+        (session.mode === 'plan' ||
+          (this.config.planReviewPolicy === 'request_review' && !lower.includes('approved')));
 
       const tasks: TaskChecklistItem[] = isPlanFlow
         ? [
@@ -1728,6 +3726,20 @@ export class AgentOrchestrator extends EventEmitter {
         }
       }
 
+      if (session.swarmContext && this.swarmDelegate && !signal.aborted) {
+        const summaryLine =
+          assistantMsg.content.trim().split('\n')[0]?.slice(0, 260) ||
+          `Completed harness inspection for ${session.swarmContext.memberName}.`;
+        await this.executeToolWithPolicy(
+          session,
+          assistantMsg,
+          makeId('tc'),
+          'post_message',
+          { text: `[${session.swarmContext.role}] ${summaryLine}` },
+          signal
+        );
+      }
+
       if (isPlanFlow) {
         assistantMsg.content +=
           '\n\nI have published an **Implementation Plan** in the Artifacts panel. Click any section to leave inline review comments, or click **Approve & Build** to proceed.';
@@ -1755,17 +3767,34 @@ export class AgentOrchestrator extends EventEmitter {
       session.usage = {
         totalInputTokens: (session.usage?.totalInputTokens || 0) + turnInput,
         totalOutputTokens: (session.usage?.totalOutputTokens || 0) + turnOutput,
-        contextTokens: turnInput + turnOutput,
+        contextTokens: Math.max(turnInput + turnOutput, estimateTokens(session.messages)),
         lastTurnInputTokens: turnInput,
         lastTurnOutputTokens: turnOutput,
         exact: isExact,
       };
       session.tokenEstimate = session.usage.contextTokens;
+      budget = this.refreshSessionBudget(session);
       session.updatedAt = Date.now();
       saveSessionToDisk(session);
       this.emit('session-update', session);
+
+      if (
+        budget.autoCompactEnabled &&
+        session.usage.contextTokens >= budget.autoCompactThresholdTokens &&
+        this.hasCompactableHistory(session) &&
+        !signal.aborted &&
+        !isPlanFlow
+      ) {
+        await this.compactSession(session.id, {
+          trigger: 'auto',
+          holdGpuSlot: true,
+          signal,
+        });
+      }
     } finally {
-      this.releaseGpuSlot();
+      if (holdsGpuSlot) {
+        this.releaseGpuSlot();
+      }
     }
   }
 
@@ -1789,7 +3818,10 @@ export class AgentOrchestrator extends EventEmitter {
       list_files: { key: 'list-files', label: 'list_files' },
       list_dir: { key: 'list-files', label: 'list_files' },
       ls: { key: 'list-files', label: 'list_files' },
-      glob: { key: 'list-files', label: 'list_files' },
+      find_files: { key: 'find-files', label: 'find_files' },
+      glob: { key: 'find-files', label: 'find_files' },
+      find_by_name: { key: 'find-files', label: 'find_files' },
+      find: { key: 'find-files', label: 'find_files' },
       read_file: { key: 'read-file', label: 'read_file' },
       read: { key: 'read-file', label: 'read_file' },
       view_file: { key: 'read-file', label: 'read_file' },
@@ -1797,7 +3829,17 @@ export class AgentOrchestrator extends EventEmitter {
       search_files: { key: 'search-files', label: 'search_files' },
       grep: { key: 'search-files', label: 'search_files' },
       grep_search: { key: 'search-files', label: 'search_files' },
+      rg: { key: 'search-files', label: 'search_files' },
       find_in_files: { key: 'search-files', label: 'search_files' },
+      check_installed: { key: 'check-installed', label: 'check_installed' },
+      inspect_environment: { key: 'check-installed', label: 'check_installed' },
+      check_environment: { key: 'check-installed', label: 'check_installed' },
+      verify_installed: { key: 'check-installed', label: 'check_installed' },
+      manage_mcp: { key: 'manage-mcp', label: 'manage_mcp' },
+      list_mcps: { key: 'manage-mcp', label: 'manage_mcp' },
+      list_mcp_servers: { key: 'manage-mcp', label: 'manage_mcp' },
+      connect_mcp: { key: 'manage-mcp', label: 'manage_mcp' },
+      discover_mcps: { key: 'manage-mcp', label: 'manage_mcp' },
       write_file: { key: 'write-file', label: 'write_file' },
       write: { key: 'write-file', label: 'write_file' },
       create_file: { key: 'write-file', label: 'write_file' },
@@ -1824,6 +3866,18 @@ export class AgentOrchestrator extends EventEmitter {
       ask_user_question: { key: 'ask-question', label: 'ask_question' },
       request_user_input: { key: 'ask-question', label: 'ask_question' },
       clarify_with_user: { key: 'ask-question', label: 'ask_question' },
+      post_message: { key: 'swarm-post', label: 'post_message' },
+      swarm_post: { key: 'swarm-post', label: 'post_message' },
+      message_board_post: { key: 'swarm-post', label: 'post_message' },
+      board_post: { key: 'swarm-post', label: 'post_message' },
+      read_board: { key: 'swarm-read', label: 'read_board' },
+      swarm_read: { key: 'swarm-read', label: 'read_board' },
+      message_board_read: { key: 'swarm-read', label: 'read_board' },
+      board_read: { key: 'swarm-read', label: 'read_board' },
+      swarm_wait: { key: 'swarm-wait', label: 'swarm_wait' },
+      message_board_wait: { key: 'swarm-wait', label: 'swarm_wait' },
+      board_wait: { key: 'swarm-wait', label: 'swarm_wait' },
+      swarm_status: { key: 'swarm-status', label: 'swarm_status' },
     };
 
     const builtinHit = builtinAliasMap[normSnake];
@@ -1854,6 +3908,18 @@ export class AgentOrchestrator extends EventEmitter {
         sourceLabel: `MCP · ${mcpTool.serverName}`,
         displayName: mcpTool.rawName || mcpTool.name,
         mcpTool,
+      };
+    }
+
+    // 2b. Configured (possibly disconnected) MCP server tool call -> allow lazy on-demand connection in mcp.callTool
+    const inferredMcpServerId = this.mcp.inferServerIdFromToolName(rawTrimmed);
+    if (inferredMcpServerId) {
+      const rt = this.mcp.findServerByQuery(inferredMcpServerId);
+      return {
+        canonicalKey: rawTrimmed,
+        sourceKind: 'mcp',
+        sourceLabel: `MCP · ${rt?.name || inferredMcpServerId}`,
+        displayName: rawTrimmed,
       };
     }
 
@@ -1906,7 +3972,14 @@ export class AgentOrchestrator extends EventEmitter {
     if (key === 'read-file') {
       return { action: 'read', resource: String(args.path || args.file_path || '*') };
     }
-    if (key === 'list-files' || key === 'search-files' || key === 'use-skill') {
+    if (
+      key === 'list-files' ||
+      key === 'find-files' ||
+      key === 'search-files' ||
+      key === 'check-installed' ||
+      key === 'manage-mcp' ||
+      key === 'use-skill'
+    ) {
       return { action: 'read', resource: '*' };
     }
     if (key === 'write-file' || key === 'patch-file') {
@@ -1930,7 +4003,8 @@ export class AgentOrchestrator extends EventEmitter {
     assistantMsg: AgentMessage,
     toolCallId: string,
     toolName: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    signal?: AbortSignal
   ): Promise<ToolCallRecord> {
     const resolved = this.resolveToolTarget(toolName, args);
     const rec: ToolCallRecord = {
@@ -1944,6 +4018,21 @@ export class AgentOrchestrator extends EventEmitter {
     };
     assistantMsg.toolCalls = assistantMsg.toolCalls || [];
     assistantMsg.toolCalls.push(rec);
+
+    // Defense-in-depth: read-only Verifier role in a Swarm cannot edit workspace files or publish mutating artifacts
+    if (
+      session.swarmContext?.role === 'verifier' &&
+      (resolved.canonicalKey === 'write-file' ||
+        resolved.canonicalKey === 'patch-file' ||
+        resolved.canonicalKey === 'save-implementation-plan' ||
+        resolved.canonicalKey === 'save-walkthrough')
+    ) {
+      rec.status = 'denied';
+      rec.output =
+        'Blocked: Verifier swarm agents are strictly read-only on files. Report issues to the board via post_message instead.';
+      this.emit('session-update', session);
+      return rec;
+    }
 
     const permTarget = this.mapToolToPermission(resolved, args);
     if (permTarget) {
@@ -2013,21 +4102,200 @@ export class AgentOrchestrator extends EventEmitter {
 
     try {
       const key = resolved.canonicalKey;
-      const filePathArg = String(args.path || args.file_path || args.filename || '');
+      const filePathArg = String(args.path || args.file_path || args.filename || args.dir || args.directory || '');
 
       if (key === 'list-files') {
-        const files = flattenWorkspaceFiles(listWorkspaceTree(session.workspacePath));
-        rec.output = files.slice(0, 120).join('\n') || '(empty workspace)';
+        const depthNum =
+          typeof args.depth === 'number'
+            ? args.depth
+            : typeof args.depth === 'string' && args.depth.trim()
+              ? Number.parseInt(args.depth, 10)
+              : undefined;
+        const listed = listWorkspaceDirectory(session.workspacePath, {
+          subPath: filePathArg || '.',
+          depth: Number.isFinite(depthNum) ? depthNum : undefined,
+        });
+        const body = listed.entries.map((e) => e.path).join('\n');
+        const footer = listed.truncated
+          ? `\n[Showing ${listed.entries.length} of ${listed.totalDiscovered} entries in "${listed.baseRelative}". Pass path="<subdir>" or use find_files(pattern="...") to inspect deeper.]`
+          : `\n[${listed.entries.length} entries in "${listed.baseRelative}". Pass path="<subdir>" or use find_files to inspect deeper subdirectories.]`;
+        rec.output = body ? `${body}${footer}` : `(empty directory: ${listed.baseRelative})`;
+      } else if (key === 'find-files') {
+        const pattern = String(args.pattern || args.glob || args.query || args.name || '');
+        const subPath = String(args.path || args.dir || args.directory || '.');
+        const maxResults =
+          typeof args.max_results === 'number'
+            ? args.max_results
+            : typeof args.maxResults === 'number'
+              ? args.maxResults
+              : 120;
+        const found = findWorkspaceFiles(session.workspacePath, {
+          pattern,
+          subPath,
+          maxResults,
+        });
+        if (found.matches.length === 0) {
+          rec.output = `No files matched "${pattern || '*'}" under "${found.baseRelative}" (scanned ${found.scannedFiles} files).`;
+        } else {
+          const footer =
+            found.totalMatched > found.matches.length
+              ? `\n[Showing ${found.matches.length} of ${found.totalMatched} matches across ${found.scannedFiles} files. Narrow with a more specific pattern or path.]`
+              : `\n[${found.matches.length} match(es) across ${found.scannedFiles} files under "${found.baseRelative}".]`;
+          rec.output = `${found.matches.join('\n')}${footer}`;
+        }
       } else if (key === 'read-file') {
-        const read = readWorkspaceFile(session.workspacePath, filePathArg);
-        rec.output = `${read.relativePath} (${read.lineCount} lines)\n${read.content.slice(0, 12000)}`;
+        const rawStart = args.start_line ?? args.startLine;
+        const rawEnd = args.end_line ?? args.endLine;
+        const startLine =
+          typeof rawStart === 'number'
+            ? rawStart
+            : typeof rawStart === 'string' && rawStart.trim()
+              ? Number.parseInt(rawStart, 10)
+              : undefined;
+        const endLine =
+          typeof rawEnd === 'number'
+            ? rawEnd
+            : typeof rawEnd === 'string' && rawEnd.trim()
+              ? Number.parseInt(rawEnd, 10)
+              : undefined;
+        const read = readWorkspaceFile(session.workspacePath, filePathArg, {
+          startLine: Number.isFinite(startLine) ? startLine : undefined,
+          endLine: Number.isFinite(endLine) ? endLine : undefined,
+        });
+        const maxOutputChars = 24000;
+        const lines = read.content.split('\n');
+        const numbered: string[] = [];
+        let charBudget = 0;
+        let lastIncludedLine = read.startLine - 1;
+        let hitCharCap = false;
+        for (let i = 0; i < lines.length; i += 1) {
+          const lineNo = read.startLine + i;
+          const formatted = `${lineNo}: ${lines[i]}`;
+          if (charBudget + formatted.length + 1 > maxOutputChars && numbered.length > 0) {
+            hitCharCap = true;
+            break;
+          }
+          numbered.push(formatted);
+          charBudget += formatted.length + 1;
+          lastIncludedLine = lineNo;
+        }
+        const header = `${read.relativePath} (lines ${read.startLine}-${lastIncludedLine} of ${read.lineCount})`;
+        const footer =
+          hitCharCap || lastIncludedLine < read.lineCount
+            ? `\n[Truncated at line ${lastIncludedLine} of ${read.lineCount}. Call read_file with path="${read.relativePath}" and start_line=${lastIncludedLine + 1} to read more.]`
+            : '';
+        rec.output = `${header}\n${numbered.join('\n')}${footer}`;
       } else if (key === 'search-files') {
         const q = String(args.query || args.pattern || args.text || '');
-        const hits = searchWorkspaceText(session.workspacePath, q);
+        const subPath = String(args.path || args.dir || args.directory || '.');
+        const glob = typeof args.glob === 'string' ? args.glob : typeof args.include === 'string' ? args.include : undefined;
+        const regex = typeof args.regex === 'boolean' ? args.regex : undefined;
+        const hits = searchWorkspaceText(session.workspacePath, q, {
+          subPath,
+          glob,
+          regex,
+          maxMatches: 80,
+        });
         rec.output =
           hits.length > 0
-            ? hits.map((h) => `${h.file}:${h.line}: ${h.text}`).join('\n')
-            : 'No matches found.';
+            ? `${hits.map((h) => `${h.file}:${h.line}: ${h.text}`).join('\n')}${hits.length >= 80 ? '\n[Showing first 80 matches. Narrow with path or glob.]' : ''}`
+            : `No matches found for "${q}" under "${subPath}"${glob ? ` (glob: ${glob})` : ''}.`;
+      } else if (key === 'check-installed') {
+        const rawNames = Array.isArray(args.names)
+          ? args.names.map(String)
+          : typeof args.name === 'string'
+            ? [args.name]
+            : typeof args.target === 'string'
+              ? [args.target]
+              : typeof args.query === 'string'
+                ? [args.query]
+                : [];
+        if (rawNames.length === 0) {
+          throw new Error('check_installed requires a non-empty "names" array of binaries, apps, packages, or libraries to verify.');
+        }
+        const rawKind = typeof args.kind === 'string' ? args.kind : 'any';
+        const validKind =
+          rawKind === 'cli' ||
+          rawKind === 'package' ||
+          rawKind === 'python' ||
+          rawKind === 'node' ||
+          rawKind === 'library' ||
+          rawKind === 'app'
+            ? rawKind
+            : 'any';
+        const checks = inspectInstalledTargets(rawNames, {
+          kind: validKind,
+          workspacePath: session.workspacePath,
+        });
+        rec.output = checks
+          .map((c) => {
+            if (c.installed) {
+              return `INSTALLED: ${c.query}\n${c.details.map((d) => `  - ${d}`).join('\n')}`;
+            }
+            return `NOT FOUND: ${c.query} (checked enriched PATH, desktop apps, OS package managers, Flatpak/Snap/Homebrew, workspace manifests, Python environments, and native shared libraries)`;
+          })
+          .join('\n\n');
+      } else if (key === 'manage-mcp') {
+        const rawAction = String(
+          args.action || (args.server || args.name || args.id ? 'connect' : 'list')
+        )
+          .trim()
+          .toLowerCase();
+        if (rawAction === 'connect') {
+          const targetQuery = String(args.server || args.name || args.id || '').trim();
+          if (!targetQuery) {
+            throw new Error('manage_mcp with action="connect" requires a "server" ID or name.');
+          }
+          const rt = this.mcp.findServerByQuery(targetQuery);
+          if (!rt) {
+            const avail = this.mcp.listRuntimes().map((r) => `${r.id} (${r.status})`).join(', ') || '(none configured)';
+            throw new Error(`MCP server "${targetQuery}" not found. Configured servers: ${avail}`);
+          }
+          const connected = await this.mcp.ensureServerConnected(rt.id);
+          if (connected.status === 'connected') {
+            this.setMcpConnectedPersisted(rt.id, true);
+            const toolLines =
+              connected.tools.length > 0
+                ? connected.tools
+                    .map((t) => {
+                      const props = Object.keys(
+                        ((t.inputSchema as { properties?: Record<string, unknown> })?.properties || {})
+                      );
+                      return `  - ${t.namespacedName}${props.length > 0 ? `(${props.join(', ')})` : '()'}: ${t.description}`;
+                    })
+                    .join('\n')
+                : '  (server connected but exposes 0 tools)';
+            rec.output = `Connected MCP server "${connected.id}" (${connected.tools.length} tool(s) now available in your tool list):\n${toolLines}`;
+          } else {
+            rec.output = `Failed to connect MCP server "${connected.id}": ${connected.error || 'Unknown error'}${connected.hint ? `\nHint: ${connected.hint}` : ''}`;
+          }
+        } else {
+          const runtimes = this.mcp.listRuntimes();
+          if (runtimes.length === 0) {
+            rec.output = 'No MCP servers are configured in llamero.jsonc or extensions/mcps/.';
+          } else {
+            rec.output = runtimes
+              .map((r) => {
+                const head = `- ${r.id} [${r.type}, ${r.enabled ? r.status : 'disabled'}]`;
+                if (r.status === 'connected') {
+                  const toolsList =
+                    r.tools.length > 0
+                      ? r.tools.map((t) => `    * ${t.namespacedName}: ${t.description}`).join('\n')
+                      : '    (0 tools)';
+                  return `${head} (${r.tools.length} tools)\n${toolsList}`;
+                }
+                const detail = r.authRequired
+                  ? ' — requires OAuth sign-in in Tooling'
+                  : r.error
+                    ? ` — error: ${r.error}`
+                    : r.enabled
+                      ? ' — call manage_mcp({ action: "connect", server: "' + r.id + '" }) to connect'
+                      : '';
+                return `${head}${detail}`;
+              })
+              .join('\n');
+          }
+        }
       } else if (key === 'write-file') {
         const res = writeWorkspaceFile(
           session.workspacePath,
@@ -2050,7 +4318,7 @@ export class AgentOrchestrator extends EventEmitter {
         rec.output = `Patched ${res.relativePath}`;
       } else if (key === 'run-command') {
         const cmd = String(args.command || args.cmd || '');
-        const res = await runWorkspaceShellCommand(session.workspacePath, cmd);
+        const res = await runWorkspaceShellCommand(session.workspacePath, cmd, 30000, signal);
         rec.output = `exit ${res.exitCode}\n${res.output}`;
       } else if (key === 'use-skill') {
         const requested = String(args.name || args.skill || resolved.displayName || '').trim();
@@ -2154,6 +4422,67 @@ export class AgentOrchestrator extends EventEmitter {
           rec.output = lines.join('\n');
         }
         }
+      } else if (key === 'swarm-post') {
+        if (!session.swarmContext || !this.swarmDelegate) {
+          throw new Error('post_message is only available inside an active Swarm session.');
+        }
+        const msgText = String(args.text ?? args.message ?? args.content ?? '').trim();
+        if (!msgText) {
+          throw new Error('post_message requires a non-empty "text" string.');
+        }
+        const channel = typeof args.channel === 'string' && args.channel.trim() ? args.channel.trim() : undefined;
+        const posted = this.swarmDelegate.postMessage(
+          session.swarmContext.swarmId,
+          session.swarmContext.memberName,
+          msgText,
+          channel
+        );
+        rec.output = `Posted to swarm board (#${channel || 'general'}, id=${posted.messageId}, total=${posted.totalCount}${
+          posted.wokenMembers.length > 0 ? `, woke: ${posted.wokenMembers.join(', ')}` : ''
+        }).`;
+      } else if (key === 'swarm-read') {
+        if (!session.swarmContext || !this.swarmDelegate) {
+          throw new Error('read_board is only available inside an active Swarm session.');
+        }
+        const rawLast = args.last ?? args.limit;
+        const last =
+          typeof rawLast === 'number'
+            ? rawLast
+            : typeof rawLast === 'string' && rawLast.trim()
+              ? Number.parseInt(rawLast, 10)
+              : undefined;
+        const channel = typeof args.channel === 'string' && args.channel.trim() ? args.channel.trim() : undefined;
+        const sinceId = typeof args.since_id === 'string' ? args.since_id : typeof args.sinceId === 'string' ? args.sinceId : undefined;
+        rec.output = this.swarmDelegate.readBoard(
+          session.swarmContext.swarmId,
+          session.swarmContext.memberName,
+          { last: Number.isFinite(last) ? last : undefined, channel, sinceId }
+        );
+      } else if (key === 'swarm-wait') {
+        if (!session.swarmContext || !this.swarmDelegate) {
+          throw new Error('swarm_wait is only available inside an active Swarm session.');
+        }
+        const rawTimeout = args.timeout_sec ?? args.timeout ?? args.seconds;
+        const timeoutSec =
+          typeof rawTimeout === 'number'
+            ? rawTimeout
+            : typeof rawTimeout === 'string' && rawTimeout.trim()
+              ? Number.parseInt(rawTimeout, 10)
+              : 30;
+        const channel = typeof args.channel === 'string' && args.channel.trim() ? args.channel.trim() : undefined;
+        rec.output = await this.swarmDelegate.waitBoard(
+          session.swarmContext.swarmId,
+          session.swarmContext.memberName,
+          { timeoutSec: Number.isFinite(timeoutSec) ? timeoutSec : 30, channel, signal }
+        );
+      } else if (key === 'swarm-status') {
+        if (!session.swarmContext || !this.swarmDelegate) {
+          throw new Error('swarm_status is only available inside an active Swarm session.');
+        }
+        rec.output = this.swarmDelegate.getSwarmStatusText(
+          session.swarmContext.swarmId,
+          session.swarmContext.memberName
+        );
       } else if (resolved.mcpTool || resolved.sourceKind === 'mcp') {
         rec.output = await this.mcp.callTool(resolved.mcpTool?.namespacedName || toolName, args);
       } else if (resolved.customTool) {

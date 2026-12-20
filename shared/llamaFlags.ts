@@ -213,6 +213,15 @@ export const LLAMA_CPP_FLAG_CATALOG: LlamaFlagSpec[] = [
     placeholder: './models/mmproj-model-f16.gguf',
   },
   {
+    key: 'noMmproj',
+    flag: '--no-mmproj',
+    aliases: ['--no-mmproj'],
+    category: 'model',
+    label: 'Disable Multimodal Projector (--no-mmproj)',
+    description: 'Explicitly disable multimodal projector auto-loading (recommended for text-only Qwen3.5 / SmolSwarm GGUFs).',
+    valueType: 'boolean',
+  },
+  {
     key: 'offline',
     flag: '--offline',
     aliases: ['--offline'],
@@ -610,6 +619,16 @@ export const LLAMA_CPP_FLAG_CATALOG: LlamaFlagSpec[] = [
     valueType: 'number',
     placeholder: '-1',
     defaultValue: 0,
+  },
+  {
+    key: 'ctxCheckpoints',
+    flag: '--ctx-checkpoints',
+    aliases: ['--ctx-checkpoints'],
+    category: 'context',
+    label: 'Context Checkpoints (--ctx-checkpoints)',
+    description: 'Max KV cache checkpoints per slot for fast multi-turn / swarm prefix reuse (recommended: match -np, e.g. 4).',
+    valueType: 'number',
+    placeholder: '4',
   },
   {
     key: 'ropeScaling',

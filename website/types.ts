@@ -16,8 +16,19 @@ export interface DownloadArtifactMeta {
   downloadUrl: string;
 }
 
+export interface PublicReleaseMeta {
+  sourceMode: 'git-remote' | 'local-workspace';
+  commitSha: string | null;
+  shortSha: string | null;
+  ref: string | null;
+  repoUrl: string | null;
+  builtAt: string | null;
+  dependencies?: Record<string, string>;
+}
+
 export interface PublicDownloadsPayload {
   artifacts: DownloadArtifactMeta[];
+  release?: PublicReleaseMeta | null;
   stats: {
     mcpCount: number;
     pluginCount: number;

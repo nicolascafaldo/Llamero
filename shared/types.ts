@@ -151,6 +151,8 @@ export interface RuntimeStatus {
   effectiveMode: 'live' | 'harness';
   lastCommand: string[] | null;
   lastError: string | null;
+  activeRuntimeCtxSize?: number | null;
+  activeBaseModelCtxSize?: number | null;
   hostInfo: HostEnvironmentInfo;
 }
 
@@ -220,6 +222,7 @@ export interface GgufSecurityReport {
   magicValid: boolean;
   ggufVersion: number | null;
   architecture: string | null;
+  contextLength?: number | null;
   tensorCount: number | null;
   metadataKvCount: number | null;
   alignment: number;

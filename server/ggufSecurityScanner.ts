@@ -157,6 +157,10 @@ const BINARY_EXEC_TEXT_PATTERNS: { id: string; title: string; regex: RegExp }[] 
 ];
 
 const reportCache = new Map<string, { mtimeMs: number; size: number; report: GgufSecurityReport }>();
+const contextLengthCache = new Map<
+  string,
+  { mtimeMs: number; size: number; architecture: string | null; contextLength: number | null }
+>();
 
 function formatHexPreview(buf: Buffer, maxBytes = 32): string {
   const slice = buf.subarray(0, Math.min(maxBytes, buf.length));
@@ -711,6 +715,7 @@ export function inspectGgufBuffers(input: InspectGgufBuffersInput): GgufSecurity
 
   let ggufVersion: number | null = null;
   let architecture: string | null = null;
+  let contextLength: number | null = null;
   let tensorCount: number | null = null;
   let metadataKvCount: number | null = null;
   let alignment = DEFAULT_ALIGNMENT;
@@ -849,6 +854,15 @@ export function inspectGgufBuffers(input: InspectGgufBuffersInput): GgufSecurity
           }
           if (key === 'general.architecture' && typeof captured === 'string') {
             architecture = captured;
+          }
+          if (
+            (key === 'context_length' || key.endsWith('.context_length')) &&
+            typeof captured === 'number' &&
+            Number.isFinite(captured) &&
+            captured >= 256 &&
+            captured <= 16_777_216
+          ) {
+            contextLength = Math.round(captured);
           }
         });
 
@@ -1148,6 +1162,7 @@ export function inspectGgufBuffers(input: InspectGgufBuffersInput): GgufSecurity
     magicValid,
     ggufVersion,
     architecture,
+    contextLength,
     tensorCount,
     metadataKvCount,
     alignment,
@@ -1238,8 +1253,106 @@ export function getCachedGgufScan(filePath: string): GgufSecurityReport | null {
 
 export function clearGgufScanCache(filePath?: string): void {
   if (filePath) {
-    reportCache.delete(path.resolve(filePath));
+    const abs = path.resolve(filePath);
+    reportCache.delete(abs);
+    contextLengthCache.delete(abs);
   } else {
     reportCache.clear();
+    contextLengthCache.clear();
+  }
+}
+
+/**
+ * Fast, cached reader that extracts `general.architecture` and `<arch>.context_length`
+ * directly from a local GGUF file header without requiring full security scanning.
+ */
+export function readGgufBaseContextLength(
+  filePath: string
+): { architecture: string | null; contextLength: number | null } | null {
+  try {
+    const absPath = path.resolve(filePath);
+    if (!fs.existsSync(absPath)) return null;
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile() || stat.size < 24) return null;
+
+    const cached = contextLengthCache.get(absPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return { architecture: cached.architecture, contextLength: cached.contextLength };
+    }
+
+    const scanCached = reportCache.get(absPath);
+    if (scanCached && scanCached.mtimeMs === stat.mtimeMs && scanCached.size === stat.size) {
+      const hit = {
+        architecture: scanCached.report.architecture,
+        contextLength: scanCached.report.contextLength ?? null,
+      };
+      contextLengthCache.set(absPath, { mtimeMs: stat.mtimeMs, size: stat.size, ...hit });
+      return hit;
+    }
+
+    const fd = fs.openSync(absPath, 'r');
+    try {
+      const headLen = Math.min(stat.size, HEAD_READ_WINDOW);
+      const headBuf = readSliceFromFd(fd, 0, headLen);
+      if (headBuf.length < 24 || !headBuf.subarray(0, 4).equals(GGUF_MAGIC)) {
+        return null;
+      }
+
+      const reader = new BoundedReader(headBuf);
+      reader.offset = 4;
+      const version = reader.readUInt32();
+      const tensorCount = reader.readUInt64AsSafeNumber();
+      const kvCount = reader.readUInt64AsSafeNumber();
+      if (
+        version === null ||
+        version < 1 ||
+        version > 3 ||
+        tensorCount === null ||
+        kvCount === null ||
+        kvCount > MAX_KV_COUNT
+      ) {
+        return null;
+      }
+
+      let architecture: string | null = null;
+      let contextLength: number | null = null;
+      const dummyFindings: GgufSecurityFinding[] = [];
+
+      for (let i = 0; i < kvCount; i++) {
+        const keyRes = reader.readString(4096);
+        if (!keyRes || keyRes.value === null) break;
+        const key = keyRes.value;
+        const valueType = reader.readUInt32();
+        if (valueType === null) break;
+
+        const ok = skipOrInspectMetadataValue(reader, key, valueType, dummyFindings, (captured) => {
+          if (key === 'general.architecture' && typeof captured === 'string') {
+            architecture = captured;
+          } else if (
+            (key === 'context_length' || key.endsWith('.context_length')) &&
+            typeof captured === 'number' &&
+            Number.isFinite(captured) &&
+            captured >= 256 &&
+            captured <= 16_777_216
+          ) {
+            contextLength = Math.round(captured);
+          }
+        });
+        if (!ok) break;
+        if (architecture && contextLength !== null) break;
+      }
+
+      contextLengthCache.set(absPath, {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        architecture,
+        contextLength,
+      });
+      return { architecture, contextLength };
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
   }
 }

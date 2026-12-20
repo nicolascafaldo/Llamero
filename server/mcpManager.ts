@@ -10,6 +10,45 @@ import {
   type McpToolInfo,
 } from '../shared/harnessTypes.ts';
 import type { OAuthManager } from './oauthManager.ts';
+import { findBinaryInPath, getEnrichedEnv } from './hostEnvironment.ts';
+
+function compactSchemaNode(node: unknown, depth = 0): unknown {
+  if (depth > 8 || node === null || typeof node !== 'object') return node;
+  if (Array.isArray(node)) {
+    return node.slice(0, 32).map((item) => compactSchemaNode(item, depth + 1));
+  }
+  const src = node as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(src)) {
+    if (
+      key === '$schema' ||
+      key === '$id' ||
+      key === '$comment' ||
+      key === 'title' ||
+      key === 'examples'
+    ) {
+      continue;
+    }
+    if (key === 'description' && typeof val === 'string') {
+      out[key] = val.length > 200 ? `${val.slice(0, 197).trimEnd()}...` : val;
+      continue;
+    }
+    out[key] = compactSchemaNode(val, depth + 1);
+  }
+  return out;
+}
+
+function sanitizeMcpInputSchema(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { type: 'object', properties: {} };
+  }
+  const copy = compactSchemaNode(raw, 0) as Record<string, unknown>;
+  if (!copy.type) copy.type = 'object';
+  if (copy.type === 'object' && (!copy.properties || typeof copy.properties !== 'object')) {
+    copy.properties = {};
+  }
+  return copy;
+}
 
 interface PendingRpc {
   resolve: (value: unknown) => void;
@@ -34,9 +73,16 @@ function validateHttpMcpUrl(rawUrl: string): URL {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('MCP HTTP server must use http:// or https://.');
   }
-  const host = parsed.hostname.toLowerCase();
-  if (host === '169.254.169.254' || host === 'metadata.google.internal') {
-    throw new Error('Blocked metadata host for MCP server URL.');
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === '169.254.169.254' ||
+    host.startsWith('169.254.') ||
+    host.startsWith('::ffff:169.254.') ||
+    host.startsWith('fe80:') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog'
+  ) {
+    throw new Error('Blocked cloud metadata / link-local host for MCP server URL.');
   }
   return parsed;
 }
@@ -135,6 +181,7 @@ export class McpManager extends EventEmitter {
   private configs: Record<string, McpServerConfig> = {};
   private runtimes = new Map<string, McpServerRuntime>();
   private stdioClients = new Map<string, ActiveStdioClient>();
+  private connectingPromises = new Map<string, Promise<McpServerRuntime>>();
   private httpNextId = 1;
   private oauth?: OAuthManager;
 
@@ -226,8 +273,21 @@ export class McpManager extends EventEmitter {
         p.reject(new Error('MCP server disconnected.'));
       }
       client.pending.clear();
+      const proc = client.proc;
       try {
-        client.proc.kill('SIGTERM');
+        proc.kill('SIGTERM');
+        if (proc.exitCode === null && proc.signalCode === null) {
+          const forceKill = setTimeout(() => {
+            try {
+              if (proc.exitCode === null && proc.signalCode === null) {
+                proc.kill('SIGKILL');
+              }
+            } catch {
+              // already exited
+            }
+          }, 2000);
+          forceKill.unref();
+        }
       } catch {
         // ignore
       }
@@ -243,6 +303,46 @@ export class McpManager extends EventEmitter {
       rt.exitCode = undefined;
     }
     this.emit('update', this.listRuntimes());
+  }
+
+  public getServerConfig(serverId: string): McpServerConfig | undefined {
+    return this.configs[serverId];
+  }
+
+  public findServerByQuery(query: string): McpServerRuntime | null {
+    const trimmed = query.trim();
+    if (!trimmed) return null;
+    const lower = trimmed.toLowerCase();
+    const normKebab = sanitizeToolIdentifier(trimmed);
+    const normSnake = sanitizeSnakeIdentifier(trimmed);
+    return (
+      this.listRuntimes().find(
+        (rt) =>
+          rt.id === trimmed ||
+          rt.id.toLowerCase() === lower ||
+          rt.name.toLowerCase() === lower ||
+          sanitizeToolIdentifier(rt.id) === normKebab ||
+          sanitizeToolIdentifier(rt.name) === normKebab ||
+          sanitizeSnakeIdentifier(rt.id) === normSnake ||
+          sanitizeSnakeIdentifier(rt.name) === normSnake
+      ) || null
+    );
+  }
+
+  public async ensureServerConnected(serverId: string): Promise<McpServerRuntime> {
+    const existing = this.runtimes.get(serverId);
+    if (existing && existing.status === 'connected') {
+      return existing;
+    }
+    const inflight = this.connectingPromises.get(serverId);
+    if (inflight) {
+      return inflight;
+    }
+    const p = this.connectServer(serverId).finally(() => {
+      this.connectingPromises.delete(serverId);
+    });
+    this.connectingPromises.set(serverId, p);
+    return p;
   }
 
   public async connectServer(serverId: string): Promise<McpServerRuntime> {
@@ -315,9 +415,12 @@ export class McpManager extends EventEmitter {
 
     const args = Array.isArray(cfg.args) ? cfg.args.map((a) => expandHome(String(a))) : [];
     const expandedEnv = expandRecordEnv(cfg.env);
-    const proc = spawn(command, args, {
+    const mergedEnv = getEnrichedEnv(expandedEnv);
+    const resolvedCmd = findBinaryInPath(command, mergedEnv) || command;
+    const proc = spawn(resolvedCmd, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...expandedEnv },
+      env: mergedEnv,
+      shell: false,
     });
 
     const client: ActiveStdioClient = {
@@ -457,7 +560,7 @@ export class McpManager extends EventEmitter {
           rawName: t.name,
           namespacedName: `mcp__${serverSlug}__${toolSnake}`,
           description: t.description || `MCP tool ${t.name} from ${cfg.name}`,
-          inputSchema: t.inputSchema || { type: 'object', properties: {} },
+          inputSchema: sanitizeMcpInputSchema(t.inputSchema),
         };
       })
       .sort((a, b) => compareAlphaNum(a.name, b.name));
@@ -548,7 +651,7 @@ export class McpManager extends EventEmitter {
           rawName: t.name,
           namespacedName: `mcp__${serverSlug}__${toolSnake}`,
           description: t.description || `MCP tool ${t.name} from ${cfg.name}`,
-          inputSchema: t.inputSchema || { type: 'object', properties: {} },
+          inputSchema: sanitizeMcpInputSchema(t.inputSchema),
         };
       })
       .sort((a, b) => compareAlphaNum(a.name, b.name));
@@ -589,15 +692,18 @@ export class McpManager extends EventEmitter {
     }
 
     const text = await res.text();
-    // Support both direct JSON response and SSE `data: {...}` envelope
-    const jsonLine = text.trim().startsWith('data:')
-      ? text
-          .split('\n')
-          .map((l) => l.trim())
-          .find((l) => l.startsWith('data:'))
-          ?.slice(5)
-          .trim() || '{}'
-      : text;
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    // Support both direct JSON responses and Streamable HTTP SSE (`event: message\ndata: {...}`) envelopes
+    let jsonLine = text.trim();
+    if (contentType.includes('text/event-stream') || /^(?:event|data):/m.test(jsonLine)) {
+      const dataLines = jsonLine
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.slice(5).trim())
+        .filter((l) => l.length > 0 && l !== '[DONE]');
+      jsonLine = dataLines[dataLines.length - 1] || '{}';
+    }
 
     const parsed = JSON.parse(jsonLine) as { result?: unknown; error?: { message?: string } };
     if (parsed.error) {
@@ -652,10 +758,77 @@ export class McpManager extends EventEmitter {
     return byBare || null;
   }
 
+  public inferServerIdFromToolName(requestedName: string): string | null {
+    const trimmed = requestedName.trim();
+    if (!trimmed) return null;
+    const candidates: string[] = [];
+
+    const mcpDunder = trimmed.match(/^mcp__([a-zA-Z0-9_-]+)__/i);
+    if (mcpDunder) candidates.push(mcpDunder[1]);
+
+    const sepMatch = trimmed.match(/^([a-zA-Z0-9_-]+)[:./][a-zA-Z0-9_.-]+$/);
+    if (sepMatch) candidates.push(sepMatch[1]);
+
+    const kebabMatch = trimmed.match(/^mcp-([a-zA-Z0-9-]+)-/i);
+    if (kebabMatch) candidates.push(kebabMatch[1]);
+
+    for (const cand of candidates) {
+      const rt = this.findServerByQuery(cand);
+      if (rt) return rt.id;
+    }
+
+    // Prefix match against configured server IDs for legacy `mcp-<server-with-hyphens>-<tool>`
+    const normReq = sanitizeSnakeIdentifier(trimmed);
+    if (normReq.startsWith('mcp_')) {
+      const rest = normReq.slice(4);
+      const sorted = this.listRuntimes().sort(
+        (a, b) => sanitizeSnakeIdentifier(b.id).length - sanitizeSnakeIdentifier(a.id).length
+      );
+      for (const rt of sorted) {
+        const slug = sanitizeSnakeIdentifier(rt.id);
+        if (rest.startsWith(`${slug}_`)) return rt.id;
+      }
+    }
+    return null;
+  }
+
   public async callTool(namespacedName: string, args: Record<string, unknown>): Promise<string> {
-    const match = this.findTool(namespacedName);
+    let match = this.findTool(namespacedName);
     if (!match) {
-      throw new Error(`MCP tool "${namespacedName}" is not currently connected.`);
+      const inferredServerId = this.inferServerIdFromToolName(namespacedName);
+      if (inferredServerId) {
+        const srvCfg = this.configs[inferredServerId];
+        if (srvCfg && srvCfg.enabled) {
+          const rt = await this.ensureServerConnected(inferredServerId);
+          if (rt.status === 'connected') {
+            match = this.findTool(namespacedName);
+          } else if (rt.error) {
+            throw new Error(
+              `MCP server "${rt.name}" failed to connect on demand: ${rt.error}${rt.hint ? ` (${rt.hint})` : ''}`
+            );
+          }
+        }
+      }
+    }
+    if (!match) {
+      const connectedNames = this.listAllTools()
+        .slice(0, 20)
+        .map((t) => t.namespacedName);
+      const disconnectedServers = this.listRuntimes()
+        .filter((r) => r.enabled && r.status !== 'connected')
+        .map((r) => r.id);
+      const hintParts: string[] = [];
+      if (connectedNames.length > 0) {
+        hintParts.push(`Connected MCP tools: ${connectedNames.join(', ')}`);
+      }
+      if (disconnectedServers.length > 0) {
+        hintParts.push(
+          `Disconnected MCP servers (call manage_mcp with action="connect" first): ${disconnectedServers.join(', ')}`
+        );
+      }
+      throw new Error(
+        `MCP tool "${namespacedName}" is not currently available.${hintParts.length > 0 ? ` ${hintParts.join(' | ')}` : ''}`
+      );
     }
     const cfg = this.configs[match.serverId];
     if (!cfg) {

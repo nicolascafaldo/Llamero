@@ -34,7 +34,7 @@ const SAFE_CORES_PATTERN = /^[0-9,-]{1,32}$/;
 export function createDefaultLlamaArgs(overrides?: Partial<LlamaServerArgs>): LlamaServerArgs {
   return {
     ngl: 99,
-    ctxSize: 32768,
+    ctxSize: 0,
     batchSize: 2048,
     ubatchSize: 512,
     parallel: 1,
@@ -218,7 +218,7 @@ export function normalizeModelEntry(aliasKey: string, raw: Partial<ModelEntry>):
     wrapper: tasksetCores ? { type: wrapperType, tasksetCores } : { type: wrapperType },
     llamaArgs: createDefaultLlamaArgs({
       ngl: normalizeNgl(rawArgs.ngl),
-      ctxSize: typeof rawArgs.ctxSize === 'number' && Number.isFinite(rawArgs.ctxSize) ? Math.max(0, Math.min(2097152, Math.round(rawArgs.ctxSize))) : 32768,
+      ctxSize: typeof rawArgs.ctxSize === 'number' && Number.isFinite(rawArgs.ctxSize) ? Math.max(0, Math.min(2097152, Math.round(rawArgs.ctxSize))) : 0,
       batchSize: typeof rawArgs.batchSize === 'number' && Number.isFinite(rawArgs.batchSize) ? Math.max(32, Math.min(65536, Math.round(rawArgs.batchSize))) : 2048,
       ubatchSize: typeof rawArgs.ubatchSize === 'number' && Number.isFinite(rawArgs.ubatchSize) ? Math.max(32, Math.min(65536, Math.round(rawArgs.ubatchSize))) : 512,
       parallel: typeof rawArgs.parallel === 'number' && Number.isFinite(rawArgs.parallel) ? Math.max(-1, Math.min(64, Math.round(rawArgs.parallel))) : 1,

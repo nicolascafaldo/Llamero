@@ -13,7 +13,8 @@ import type {
   RuntimeStatus,
 } from '../shared/types.ts';
 import { buildLlamaServerCommand, formatShellPreview, resolveLocalModelPath } from './configStore.ts';
-import { scanGgufFile } from './ggufSecurityScanner.ts';
+import { readGgufBaseContextLength, scanGgufFile } from './ggufSecurityScanner.ts';
+import { findBinaryInPath, getEnrichedEnv } from './hostEnvironment.ts';
 
 const MAX_LOG_ENTRIES = 400;
 const MOCK_CHILD_SCRIPT = path.resolve(process.cwd(), 'server', 'mockLlamaChild.mjs');
@@ -30,12 +31,17 @@ function findBinary(binName: string): string | null {
     }
   }
 
+  // Enriched PATH lookup covers ~/.local/bin, Homebrew (/opt/homebrew/bin), Nix, Cargo, etc.
+  const enrichedHit = findBinaryInPath(cleaned);
+  if (enrichedHit) return enrichedHit;
+
   try {
     const cmd = process.platform === 'win32' ? 'where' : 'which';
     const result = spawnSync(cmd, [cleaned], {
       encoding: 'utf8',
       timeout: 2000,
       shell: false,
+      env: getEnrichedEnv(),
     });
     if (result.status === 0 && result.stdout) {
       const firstLine = result.stdout.trim().split(/\r?\n/)[0]?.trim();
@@ -43,12 +49,6 @@ function findBinary(binName: string): string | null {
     }
   } catch {
     // ignore
-  }
-
-  // Fallback for desktop menu launches where ~/.local/bin may not be in PATH
-  const localCandidate = path.join(os.homedir(), '.local', 'bin', path.basename(cleaned));
-  if (fs.existsSync(localCandidate)) {
-    return localCandidate;
   }
 
   return null;
@@ -92,6 +92,9 @@ export class LlamaLifecycleManager extends EventEmitter {
   private lastSwapDurationMs: number | null = null;
   private lastCommand: string[] | null = null;
   private lastError: string | null = null;
+  private activeRuntimeCtxSize: number | null = null;
+  private activeBaseModelCtxSize: number | null = null;
+  private detectedBaseCtxByAlias = new Map<string, number>();
   private logs: DaemonLogEntry[] = [];
   private logSeq = 0;
   private transitionPromise: Promise<void> | null = null;
@@ -197,8 +200,114 @@ export class LlamaLifecycleManager extends EventEmitter {
       effectiveMode: this.getEffectiveMode(),
       lastCommand: this.lastCommand,
       lastError: this.lastError,
+      activeRuntimeCtxSize: this.activeRuntimeCtxSize,
+      activeBaseModelCtxSize: this.activeBaseModelCtxSize,
       hostInfo: this.hostInfo,
     };
+  }
+
+  public getDetectedModelContext(alias: string): {
+    runtimeCtxSize: number | null;
+    baseModelCtxSize: number | null;
+  } {
+    const runtimeCtxSize = this.activeAlias === alias ? this.activeRuntimeCtxSize : null;
+    let baseModelCtxSize =
+      (this.activeAlias === alias ? this.activeBaseModelCtxSize : null) ??
+      this.detectedBaseCtxByAlias.get(alias) ??
+      null;
+
+    if (baseModelCtxSize === null) {
+      const model = this.config.models[alias];
+      if (model && model.source === 'local' && model.ggufPath) {
+        const resolved = resolveLocalModelPath(model.ggufPath, this.config.modelsDir);
+        const abs = path.isAbsolute(resolved) ? resolved : path.resolve(process.cwd(), resolved);
+        const parsed = readGgufBaseContextLength(abs);
+        if (parsed?.contextLength) {
+          baseModelCtxSize = parsed.contextLength;
+          this.detectedBaseCtxByAlias.set(alias, baseModelCtxSize);
+        }
+      }
+    }
+
+    return { runtimeCtxSize, baseModelCtxSize };
+  }
+
+  private async probeActiveServerContext(alias: string): Promise<void> {
+    const baseUrl = `http://127.0.0.1:${this.config.upstreamPort}`;
+    let runtimeCtx: number | null = null;
+    let baseCtx: number | null = null;
+
+    try {
+      const propsRes = await fetch(`${baseUrl}/props`, { signal: AbortSignal.timeout(1500) });
+      if (propsRes.ok) {
+        const props = (await propsRes.json()) as {
+          n_ctx?: number;
+          default_generation_settings?: { n_ctx?: number; params?: { n_ctx?: number } };
+          model_meta?: { n_ctx_train?: number };
+        };
+        const candidateRuntime =
+          props.default_generation_settings?.n_ctx ??
+          props.default_generation_settings?.params?.n_ctx ??
+          props.n_ctx;
+        if (typeof candidateRuntime === 'number' && Number.isFinite(candidateRuntime) && candidateRuntime >= 256) {
+          runtimeCtx = Math.round(candidateRuntime);
+        }
+        const candidateTrain = props.model_meta?.n_ctx_train;
+        if (typeof candidateTrain === 'number' && Number.isFinite(candidateTrain) && candidateTrain >= 256) {
+          baseCtx = Math.round(candidateTrain);
+        }
+      }
+    } catch {
+      // /props is optional depending on llama-server build
+    }
+
+    try {
+      const modelsRes = await fetch(`${baseUrl}/v1/models`, { signal: AbortSignal.timeout(1500) });
+      if (modelsRes.ok) {
+        const payload = (await modelsRes.json()) as {
+          data?: Array<{
+            id?: string;
+            meta?: { n_ctx_train?: number; n_ctx?: number };
+          }>;
+        };
+        const first = payload.data?.[0];
+        const trainVal = first?.meta?.n_ctx_train;
+        if (typeof trainVal === 'number' && Number.isFinite(trainVal) && trainVal >= 256) {
+          baseCtx = Math.round(trainVal);
+        }
+        if (runtimeCtx === null && typeof first?.meta?.n_ctx === 'number' && first.meta.n_ctx >= 256) {
+          runtimeCtx = Math.round(first.meta.n_ctx);
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    // Also try passive GGUF header read if server didn't expose n_ctx_train
+    if (baseCtx === null) {
+      const model = this.config.models[alias];
+      if (model && model.source === 'local' && model.ggufPath) {
+        const resolved = resolveLocalModelPath(model.ggufPath, this.config.modelsDir);
+        const abs = path.isAbsolute(resolved) ? resolved : path.resolve(process.cwd(), resolved);
+        const parsed = readGgufBaseContextLength(abs);
+        if (parsed?.contextLength) {
+          baseCtx = parsed.contextLength;
+        }
+      }
+    }
+
+    this.activeRuntimeCtxSize = runtimeCtx;
+    this.activeBaseModelCtxSize = baseCtx ?? runtimeCtx;
+    if (this.activeBaseModelCtxSize !== null) {
+      this.detectedBaseCtxByAlias.set(alias, this.activeBaseModelCtxSize);
+    }
+    if (runtimeCtx !== null || baseCtx !== null) {
+      this.addLog(
+        'info',
+        'context',
+        `Detected context for "${alias}": active n_ctx=${runtimeCtx ?? 'n/a'}, base n_ctx_train=${baseCtx ?? 'n/a'}.`
+      );
+    }
   }
 
   private emitStatus(): void {
@@ -260,9 +369,10 @@ export class LlamaLifecycleManager extends EventEmitter {
       throw new Error(`Model alias "${alias}" is not registered in models.yaml.`);
     }
 
-    // Wait for any in-progress transition first
-    if (this.transitionPromise) {
-      await this.transitionPromise;
+    // Serialize transitions safely: loop so concurrent waiters re-check after waking,
+    // and swallow a prior transition's error so loading a different valid model isn't blocked.
+    while (this.transitionPromise) {
+      await this.transitionPromise.catch(() => {});
     }
 
     if (this.state === 'running' && this.activeAlias === alias && this.child && !this.child.killed) {
@@ -306,8 +416,8 @@ export class LlamaLifecycleManager extends EventEmitter {
   }
 
   public async unloadActive(reason = 'manual'): Promise<void> {
-    if (this.transitionPromise) {
-      await this.transitionPromise;
+    while (this.transitionPromise) {
+      await this.transitionPromise.catch(() => {});
     }
     if (!this.child) {
       this.state = 'idle';
@@ -347,49 +457,61 @@ export class LlamaLifecycleManager extends EventEmitter {
       `Sending SIGTERM to "${stoppingAlias}" (pid=${proc.pid ?? 'n/a'}, reason=${reason}).`
     );
 
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(killTimer);
-        resolve();
-      };
+    if (proc.exitCode === null && proc.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        let forceResolveTimer: NodeJS.Timeout | null = null;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(killTimer);
+          if (forceResolveTimer) clearTimeout(forceResolveTimer);
+          resolve();
+        };
 
-      proc.once('exit', (code, signal) => {
-        this.addLog(
-          'lifecycle',
-          'lifecycle',
-          `Process "${stoppingAlias}" exited (code=${code ?? 'null'}, signal=${signal ?? 'null'}). VRAM/RAM released.`
-        );
-        finish();
-      });
-
-      const killTimer = setTimeout(() => {
-        if (!settled && proc.pid) {
+        proc.once('exit', (code, signal) => {
           this.addLog(
-            'warn',
             'lifecycle',
-            `Graceful stop exceeded ${this.config.gracefulStopTimeoutMs}ms for "${stoppingAlias}" — escalating to SIGKILL.`
+            'lifecycle',
+            `Process "${stoppingAlias}" exited (code=${code ?? 'null'}, signal=${signal ?? 'null'}). VRAM/RAM released.`
           );
-          try {
-            proc.kill('SIGKILL');
-          } catch {
-            // already dead
-          }
-        }
-      }, this.config.gracefulStopTimeoutMs);
+          finish();
+        });
 
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        finish();
-      }
-    });
+        const killTimer = setTimeout(() => {
+          if (!settled && proc.pid) {
+            this.addLog(
+              'warn',
+              'lifecycle',
+              `Graceful stop exceeded ${this.config.gracefulStopTimeoutMs}ms for "${stoppingAlias}" — escalating to SIGKILL.`
+            );
+            try {
+              proc.kill('SIGKILL');
+            } catch {
+              finish();
+              return;
+            }
+            // Hard fallback so a zombie process can never permanently lock transitionPromise
+            forceResolveTimer = setTimeout(() => finish(), 1500);
+            forceResolveTimer.unref();
+          } else {
+            finish();
+          }
+        }, this.config.gracefulStopTimeoutMs);
+
+        try {
+          proc.kill('SIGTERM');
+        } catch {
+          finish();
+        }
+      });
+    }
 
     this.child = null;
     this.activeAlias = null;
     this.targetAlias = null;
+    this.activeRuntimeCtxSize = null;
+    this.activeBaseModelCtxSize = null;
     this.startedAt = null;
     this.readyAt = null;
     this.lastRequestCompletedAt = null;
@@ -408,6 +530,8 @@ export class LlamaLifecycleManager extends EventEmitter {
     this.state = 'starting';
     this.targetAlias = model.alias;
     this.activeAlias = null;
+    this.activeRuntimeCtxSize = null;
+    this.activeBaseModelCtxSize = null;
     this.startedAt = Date.now();
     this.readyAt = null;
     this.lastError = null;
@@ -493,9 +617,7 @@ export class LlamaLifecycleManager extends EventEmitter {
       child = spawn(built.bin, built.args, {
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-        },
+        env: getEnrichedEnv(),
       });
     } else {
       // Spawn the real local HTTP harness process with the exact llama-server flags
@@ -557,6 +679,8 @@ export class LlamaLifecycleManager extends EventEmitter {
           this.addLog('warn', 'lifecycle', `Active model "${model.alias}" exited unexpectedly (${childStatus.exitInfo}).`);
           this.child = null;
           this.activeAlias = null;
+          this.activeRuntimeCtxSize = null;
+          this.activeBaseModelCtxSize = null;
           this.state = 'idle';
           this.emitStatus();
         }
@@ -614,6 +738,7 @@ export class LlamaLifecycleManager extends EventEmitter {
             'health',
             `GET /health -> 200 OK after ${pollAttempts} poll(s) (${this.readyAt - (this.startedAt ?? this.readyAt)}ms). Model "${model.alias}" ready.`
           );
+          await this.probeActiveServerContext(model.alias);
           this.emitStatus();
           return;
         }

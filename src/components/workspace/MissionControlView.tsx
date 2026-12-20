@@ -456,7 +456,12 @@ export function MissionControlView({
                               100,
                               Math.round(
                                 (s.usage.contextTokens /
-                                  Math.max(1, daemonConfig.models[s.modelAlias]?.llamaArgs.ctxSize || 32768)) *
+                                  Math.max(
+                                    1,
+                                    s.contextBudget?.maxContextTokens ||
+                                      daemonConfig.models[s.modelAlias]?.llamaArgs.ctxSize ||
+                                      32768
+                                  )) *
                                   100
                               )
                             )}

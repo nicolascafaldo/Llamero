@@ -30,6 +30,7 @@ import {
   Power,
   RotateCcw,
   Globe,
+  Users,
 } from 'lucide-react';
 import type { DaemonConfig, RuntimeStatus } from '../../../shared/types';
 import type {
@@ -46,6 +47,11 @@ import type {
   WorkspaceEntry,
 } from '../../../shared/harnessTypes';
 import type { ProviderModelOption } from '../../../shared/oauthTypes';
+import type {
+  SwarmLaunchRequest,
+  SwarmRun,
+  SwarmStateSnapshot,
+} from '../../../shared/swarmTypes';
 import type { ThemeId } from '../../themes/theme';
 import { ArtifactsWorkbench, type RightTab } from './ArtifactsWorkbench';
 import { MissionControlView } from './MissionControlView';
@@ -94,7 +100,7 @@ interface WorkspaceViewProps {
   onDeleteSession: (sessionId: string) => Promise<void>;
   onSendPrompt: (sessionId: string, content: string, attachments: string[]) => Promise<void>;
   onStopSession: (sessionId: string) => Promise<void>;
-  onCompactSession: (sessionId: string) => Promise<void>;
+  onCompactSession: (sessionId: string, instructions?: string) => Promise<void>;
   onInitAgentsMd: (sessionId: string) => Promise<void>;
   onAddComment: (
     sessionId: string,
@@ -109,6 +115,14 @@ interface WorkspaceViewProps {
   onDisconnectMcp: (id: string) => Promise<void>;
   onLoadModel?: (alias: string) => Promise<void>;
   onUnloadActive?: () => Promise<void>;
+  swarmState: SwarmStateSnapshot | null;
+  onLaunchSwarm: (req: SwarmLaunchRequest) => Promise<SwarmRun | null>;
+  onPostSwarmBoard: (swarmId: string, text: string, channel?: string) => Promise<void>;
+  onStopSwarm: (swarmId: string) => Promise<void>;
+  onStopSwarmMember: (swarmId: string, memberName: string) => Promise<void>;
+  onCleanupSwarmWorktrees: (swarmId: string) => Promise<void>;
+  onDeleteSwarm: (swarmId: string) => Promise<void>;
+  onEnableSwarmModelSlots?: (modelAlias: string, slots: number) => Promise<void>;
   onToast: (text: string, kind?: 'info' | 'error') => void;
 }
 
@@ -362,6 +376,14 @@ export function WorkspaceView({
   onDisconnectMcp,
   onLoadModel,
   onUnloadActive,
+  swarmState,
+  onLaunchSwarm,
+  onPostSwarmBoard,
+  onStopSwarm,
+  onStopSwarmMember,
+  onCleanupSwarmWorktrees,
+  onDeleteSwarm,
+  onEnableSwarmModelSlots,
   onToast,
 }: WorkspaceViewProps) {
   const [subView, setSubView] = useState<'session' | 'mission'>('session');
@@ -391,6 +413,8 @@ export function WorkspaceView({
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
+  const [compactingManual, setCompactingManual] = useState(false);
+  const [showCompactedHistory, setShowCompactedHistory] = useState(false);
   const [usagePopoverOpen, setUsagePopoverOpen] = useState(false);
   const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
   const [slashNavigated, setSlashNavigated] = useState(false);
@@ -549,6 +573,24 @@ export function WorkspaceView({
     prevStatusRef.current = activeSession?.status;
   }, [activeSession, refreshWorkspace]);
 
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const isActiveBusy =
+    activeSession?.status === 'running' ||
+    activeSession?.status === 'queued' ||
+    activeSession?.status === 'compacting';
+  useEffect(() => {
+    if (!isActiveBusy) {
+      setElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setElapsedSec(0);
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isActiveBusy, activeSession?.id]);
+
   useEffect(() => {
     streamEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [activeSession?.messages.length, activeSession?.status]);
@@ -633,10 +675,83 @@ export function WorkspaceView({
     () => remoteModels.find((m) => m.id === activeModelAlias) || null,
     [remoteModels, activeModelAlias]
   );
-  const activeModelCtx =
-    activeRemoteModel?.ctxSize ||
-    daemonConfig.models[activeModelAlias]?.llamaArgs.ctxSize ||
-    32768;
+  const resolvedContextBudget = useMemo(() => {
+    if (activeSession?.contextBudget) {
+      return activeSession.contextBudget;
+    }
+    const autoCompactEnabled = harnessConfig.autoCompact !== false;
+    if (activeRemoteModel && activeRemoteModel.ctxSize > 0) {
+      const maxCtx = activeRemoteModel.ctxSize;
+      const reserve = Math.min(16384, Math.max(2048, Math.floor(maxCtx * 0.15)));
+      const threshold = Math.max(1024, Math.min(Math.floor(maxCtx * 0.8), maxCtx - reserve));
+      return {
+        maxContextTokens: maxCtx,
+        baseModelContextTokens: maxCtx,
+        configuredContextTokens: maxCtx,
+        source: 'remote_provider' as const,
+        autoCompactThresholdTokens: threshold,
+        autoCompactRatio: Number((threshold / maxCtx).toFixed(3)),
+        autoCompactEnabled,
+      };
+    }
+    const localModel = daemonConfig.models[activeModelAlias];
+    const configuredCtx = localModel?.llamaArgs.ctxSize && localModel.llamaArgs.ctxSize > 0
+      ? localModel.llamaArgs.ctxSize
+      : null;
+    if (configuredCtx) {
+      const reserve = Math.min(8192, Math.max(1024, Math.floor(configuredCtx * 0.15)));
+      const threshold = Math.max(1024, Math.min(Math.floor(configuredCtx * 0.8), configuredCtx - reserve));
+      return {
+        maxContextTokens: configuredCtx,
+        baseModelContextTokens:
+          daemonStatus.activeAlias === activeModelAlias ? daemonStatus.activeBaseModelCtxSize ?? null : null,
+        configuredContextTokens: configuredCtx,
+        source: 'configured' as const,
+        autoCompactThresholdTokens: threshold,
+        autoCompactRatio: Number((threshold / configuredCtx).toFixed(3)),
+        autoCompactEnabled,
+      };
+    }
+    const detectedBase =
+      daemonStatus.activeAlias === activeModelAlias
+        ? daemonStatus.activeBaseModelCtxSize || daemonStatus.activeRuntimeCtxSize || null
+        : null;
+    const maxCtx = detectedBase && detectedBase >= 256 ? detectedBase : 32768;
+    const threshold = Math.max(1024, Math.floor(maxCtx / 3));
+    return {
+      maxContextTokens: maxCtx,
+      baseModelContextTokens: detectedBase,
+      configuredContextTokens: null,
+      source: detectedBase ? ('base_model' as const) : ('fallback' as const),
+      autoCompactThresholdTokens: threshold,
+      autoCompactRatio: Number((threshold / maxCtx).toFixed(3)),
+      autoCompactEnabled,
+    };
+  }, [
+    activeSession?.contextBudget,
+    harnessConfig.autoCompact,
+    activeRemoteModel,
+    daemonConfig.models,
+    activeModelAlias,
+    daemonStatus.activeAlias,
+    daemonStatus.activeBaseModelCtxSize,
+    daemonStatus.activeRuntimeCtxSize,
+  ]);
+  const activeModelCtx = resolvedContextBudget.maxContextTokens;
+  const autoCompactThreshold = resolvedContextBudget.autoCompactThresholdTokens;
+  const autoCompactEnabled = resolvedContextBudget.autoCompactEnabled;
+  const thresholdPercent = Math.min(
+    100,
+    Math.round((autoCompactThreshold / Math.max(1, activeModelCtx)) * 100)
+  );
+  const contextSourceLabel =
+    resolvedContextBudget.source === 'configured'
+      ? 'set ctx'
+      : resolvedContextBudget.source === 'remote_provider'
+        ? 'provider ctx'
+        : resolvedContextBudget.source === 'base_model'
+          ? 'base model · 1/3 auto'
+          : 'base fallback · 1/3 auto';
   const sessionUsage = activeSession?.usage || {
     totalInputTokens: 0,
     totalOutputTokens: 0,
@@ -648,6 +763,13 @@ export function WorkspaceView({
   const usedTokens = sessionUsage.contextTokens;
   const ctxPercent = Math.min(100, Math.round((usedTokens / Math.max(1, activeModelCtx)) * 100));
   const ctxRemaining = Math.max(0, activeModelCtx - usedTokens);
+  const nearAutoCompact =
+    autoCompactEnabled && usedTokens >= Math.floor(autoCompactThreshold * 0.85);
+  const atAutoCompact = autoCompactEnabled && usedTokens >= autoCompactThreshold;
+
+  useEffect(() => {
+    setShowCompactedHistory(false);
+  }, [activeSession?.id]);
 
   const handlePickFolder = async () => {
     if (window.llamadDesktop?.isDesktop) {
@@ -877,9 +999,15 @@ export function WorkspaceView({
       }
       const sess = await ensureActiveSession();
       if (cmd === 'compact') {
-        await onCompactSession(sess.id);
-        onToast('Compacted context');
+        if (compactingManual || sess.status === 'compacting') return;
         setInput('');
+        setCompactingManual(true);
+        try {
+          await onCompactSession(sess.id, trailing || undefined);
+          onToast('Session context compacted');
+        } finally {
+          setCompactingManual(false);
+        }
         return;
       }
       if (cmd === 'init') {
@@ -1167,6 +1295,46 @@ export function WorkspaceView({
               type="button"
               onClick={() => {
                 setSubView('session');
+                setWorkbenchTab('swarm');
+                if (!workbenchOpen) {
+                  setWorkbenchOpen(true);
+                  void onUpdateHarnessConfig({
+                    workspacePrefs: {
+                      ...harnessConfig.workspacePrefs,
+                      workbenchOpen: true,
+                    },
+                  });
+                }
+              }}
+              title="Multi-Agent Swarm Board (SmolSwarm & Coordinator Team)"
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-sm border text-xs transition-colors cursor-pointer ${
+                subView === 'session' && workbenchOpen && workbenchTab === 'swarm'
+                  ? 'border-accent/60 bg-surface text-accent hover:border-accent'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:bg-surface hover:border-accent'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" />
+              {swarmState &&
+                swarmState.runs.some((r) => r.status === 'running') && (
+                  <span className="font-mono text-[10px] text-accent tabular-nums">
+                    {swarmState.runs
+                      .filter((r) => r.status === 'running')
+                      .reduce(
+                        (sum, r) =>
+                          sum +
+                          r.members.filter(
+                            (m) => m.state === 'working' || m.state === 'waiting'
+                          ).length,
+                        0
+                      )}
+                  </span>
+                )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSubView('session');
                 setWorkbenchTab('browser');
                 if (!workbenchOpen) {
                   setWorkbenchOpen(true);
@@ -1279,103 +1447,202 @@ export function WorkspaceView({
                   </div>
                 ) : (
                   <div className="max-w-3xl mx-auto space-y-6">
-                    {activeSession.messages.map((msg) => (
-                      <div
-                        key={msg.id}
-                        className={
-                          msg.role === 'user'
-                            ? 'rounded-sm border border-border-subtle bg-surface/85 px-4 py-3 space-y-2'
-                            : 'space-y-2'
-                        }
-                      >
-                        <div className="flex items-center justify-between gap-3 text-[11px] text-ink-muted font-mono">
-                          <span className="text-ink-secondary flex items-center gap-1.5 min-w-0 truncate">
-                            {msg.role === 'user' ? (
-                              'you'
-                            ) : msg.role === 'system' ? (
-                              'system'
-                            ) : (
-                              <>
-                                <span>{msg.agentId || activeSession.mode}</span>
-                                {msg.personaId && (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span className="text-accent-secondary">
-                                      {personaNameMap.get(msg.personaId) || msg.personaId}
+                    {(() => {
+                      const archivedMsgs = activeSession.messages.filter((m) => Boolean(m.compactedIntoId));
+                      const visibleMsgs = showCompactedHistory
+                        ? activeSession.messages
+                        : activeSession.messages.filter((m) => !m.compactedIntoId);
+                      return (
+                        <>
+                          {archivedMsgs.length > 0 && (
+                            <div className="flex items-center justify-center">
+                              <button
+                                type="button"
+                                onClick={() => setShowCompactedHistory((v) => !v)}
+                                className="inline-flex items-center gap-2 rounded-sm border border-border-subtle bg-surface/70 px-3 py-1 font-mono text-[11px] text-ink-muted hover:text-ink hover:border-accent transition-colors cursor-pointer"
+                              >
+                                <Minimize2 className="h-3 w-3 text-accent" />
+                                <span>
+                                  {showCompactedHistory
+                                    ? `Hide ${archivedMsgs.length} compacted earlier message${archivedMsgs.length === 1 ? '' : 's'}`
+                                    : `${archivedMsgs.length} earlier message${archivedMsgs.length === 1 ? '' : 's'} compacted out of model context — view history`}
+                                </span>
+                              </button>
+                            </div>
+                          )}
+                          {visibleMsgs.map((msg) => {
+                            if (msg.compacted) {
+                              const meta = msg.compaction;
+                              const triggerLabel =
+                                meta?.trigger === 'auto'
+                                  ? 'Auto-compacted'
+                                  : meta?.trigger === 'overflow_recovery'
+                                    ? 'Overflow auto-compact'
+                                    : 'Compacted';
+                              const methodLabel =
+                                meta?.method === 'llm' ? 'LLM handoff' : 'structured handoff';
+                              return (
+                                <div
+                                  key={msg.id}
+                                  className={`rounded-sm border border-accent/40 bg-surface/80 px-4 py-3 space-y-2 ${
+                                    msg.compactedIntoId ? 'opacity-60' : ''
+                                  }`}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-ink-muted">
+                                    <span className="flex items-center gap-1.5 text-accent font-medium">
+                                      <Minimize2 className="h-3 w-3 shrink-0" />
+                                      <span>{triggerLabel}</span>
+                                      <span aria-hidden="true" className="text-ink-muted/60">·</span>
+                                      <span className="text-ink-secondary">{methodLabel}</span>
                                     </span>
-                                  </>
-                                )}
-                                <span aria-hidden="true">·</span>
-                                <span className="truncate">{msg.modelAlias || activeSession.modelAlias}</span>
-                              </>
-                            )}
-                          </span>
-                          <span className="flex items-center gap-2 tabular-nums shrink-0">
-                            {msg.usage && msg.usage.totalTokens > 0 && (
-                              <span
-                                title={
+                                    <span className="flex items-center gap-2 tabular-nums">
+                                      {meta && (
+                                        <>
+                                          <span>
+                                            {formatTokenCount(meta.tokensBefore)} → {formatTokenCount(meta.tokensAfter)} tok
+                                          </span>
+                                          <span aria-hidden="true">·</span>
+                                          <span>{meta.summarizedMessageCount} msgs</span>
+                                          {meta.prunedToolOutputCount > 0 && (
+                                            <>
+                                              <span aria-hidden="true">·</span>
+                                              <span>{meta.prunedToolOutputCount} pruned</span>
+                                            </>
+                                          )}
+                                        </>
+                                      )}
+                                      <span>{formatTimestamp(msg.timestamp)}</span>
+                                    </span>
+                                  </div>
+                                  <details open={!msg.compactedIntoId}>
+                                    <summary className="cursor-pointer select-none font-mono text-[11px] text-ink-secondary hover:text-ink">
+                                      {msg.content
+                                        ? 'Active continuation handoff summary (sent to model)'
+                                        : 'Generating structured handoff summary...'}
+                                    </summary>
+                                    {msg.content && (
+                                      <div className="mt-2.5 text-xs text-ink whitespace-pre-wrap leading-relaxed border-t border-border-subtle pt-2.5">
+                                        {msg.content}
+                                      </div>
+                                    )}
+                                  </details>
+                                </div>
+                              );
+                            }
+
+                            return (
+                              <div
+                                key={msg.id}
+                                className={
                                   msg.role === 'user'
-                                    ? `Input: ${msg.usage.inputTokens.toLocaleString()} tokens (${msg.usage.source})`
-                                    : `Input: ${msg.usage.inputTokens.toLocaleString()} · Output: ${msg.usage.outputTokens.toLocaleString()} (${msg.usage.source})`
+                                    ? `rounded-sm border border-border-subtle bg-surface/85 px-4 py-3 space-y-2 ${
+                                        msg.compactedIntoId ? 'opacity-55' : ''
+                                      }`
+                                    : `space-y-2 ${msg.compactedIntoId ? 'opacity-55' : ''}`
                                 }
                               >
-                                {msg.usage.source === 'estimated' ? '~' : ''}
-                                {msg.role === 'user'
-                                  ? `${formatTokenCount(msg.usage.inputTokens)} in`
-                                  : `${formatTokenCount(msg.usage.inputTokens)} in · ${formatTokenCount(msg.usage.outputTokens)} out`}
-                              </span>
-                            )}
-                            <span>{formatTimestamp(msg.timestamp)}</span>
-                          </span>
-                        </div>
+                                <div className="flex items-center justify-between gap-3 text-[11px] text-ink-muted font-mono">
+                                  <span className="text-ink-secondary flex items-center gap-1.5 min-w-0 truncate">
+                                    {msg.role === 'user' ? (
+                                      'you'
+                                    ) : msg.role === 'system' ? (
+                                      'system'
+                                    ) : (
+                                      <>
+                                        <span>{msg.agentId || activeSession.mode}</span>
+                                        {msg.personaId && (
+                                          <>
+                                            <span aria-hidden="true">·</span>
+                                            <span className="text-accent-secondary">
+                                              {personaNameMap.get(msg.personaId) || msg.personaId}
+                                            </span>
+                                          </>
+                                        )}
+                                        <span aria-hidden="true">·</span>
+                                        <span className="truncate">{msg.modelAlias || activeSession.modelAlias}</span>
+                                      </>
+                                    )}
+                                  </span>
+                                  <span className="flex items-center gap-2 tabular-nums shrink-0">
+                                    {msg.usage && msg.usage.totalTokens > 0 && (
+                                      <span
+                                        title={
+                                          msg.role === 'user'
+                                            ? `Input: ${msg.usage.inputTokens.toLocaleString()} tokens (${msg.usage.source})`
+                                            : `Input: ${msg.usage.inputTokens.toLocaleString()} · Output: ${msg.usage.outputTokens.toLocaleString()} (${msg.usage.source})`
+                                        }
+                                      >
+                                        {msg.usage.source === 'estimated' ? '~' : ''}
+                                        {msg.role === 'user'
+                                          ? `${formatTokenCount(msg.usage.inputTokens)} in`
+                                          : `${formatTokenCount(msg.usage.inputTokens)} in · ${formatTokenCount(msg.usage.outputTokens)} out`}
+                                      </span>
+                                    )}
+                                    <span>{formatTimestamp(msg.timestamp)}</span>
+                                  </span>
+                                </div>
 
-                        {msg.attachments && msg.attachments.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-accent">
-                            {msg.attachments.map((f) => (
-                              <span key={f} className="inline-flex items-center gap-1">
-                                <FileCode2 className="h-3 w-3" />@{f}
-                              </span>
-                            ))}
-                          </div>
-                        )}
+                                {msg.attachments && msg.attachments.length > 0 && (
+                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-accent">
+                                    {msg.attachments.map((f) => (
+                                      <span key={f} className="inline-flex items-center gap-1">
+                                        <FileCode2 className="h-3 w-3" />@{f}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
 
-                        {msg.toolCalls && msg.toolCalls.length > 0 && (
-                          <div className="space-y-0.5">
-                            {msg.toolCalls.map((tc) => (
-                              <ToolCallRow
-                                key={tc.id}
-                                tc={tc}
-                                onResolveApproval={onResolveApproval}
-                                onOpenQuestion={(qid) =>
-                                  setMinimizedQuestionIds((prev) => {
-                                    const copy = { ...prev };
-                                    delete copy[qid];
-                                    return copy;
-                                  })
-                                }
-                              />
-                            ))}
-                          </div>
-                        )}
+                                {msg.toolCalls && msg.toolCalls.length > 0 && (
+                                  <div className="space-y-0.5">
+                                    {msg.toolCalls.map((tc) => (
+                                      <ToolCallRow
+                                        key={tc.id}
+                                        tc={tc}
+                                        onResolveApproval={onResolveApproval}
+                                        onOpenQuestion={(qid) =>
+                                          setMinimizedQuestionIds((prev) => {
+                                            const copy = { ...prev };
+                                            delete copy[qid];
+                                            return copy;
+                                          })
+                                        }
+                                      />
+                                    ))}
+                                  </div>
+                                )}
 
-                        {msg.reasoning && (
-                          <details className="rounded-sm border border-border-subtle bg-surface/60 px-3 py-2 text-xs text-ink-muted">
-                            <summary className="cursor-pointer select-none font-mono text-[11px] text-ink-secondary hover:text-ink">
-                              Thoughts
-                            </summary>
-                            <div className="mt-2 font-mono text-[11px] whitespace-pre-wrap leading-relaxed text-ink-muted max-h-64 overflow-y-auto">
-                              {msg.reasoning}
-                            </div>
-                          </details>
-                        )}
+                                {msg.reasoning && (() => {
+                                  const isLastMsg =
+                                    msg.id === activeSession.messages[activeSession.messages.length - 1]?.id;
+                                  const isStreamingThoughts =
+                                    activeSession.status === 'running' && isLastMsg && !msg.content;
+                                  return (
+                                    <details
+                                      key={`${msg.id}-${isStreamingThoughts ? 'thinking' : 'done'}`}
+                                      open={isStreamingThoughts}
+                                      className="rounded-sm border border-border-subtle bg-surface/60 px-3 py-2 text-xs text-ink-muted"
+                                    >
+                                      <summary className="cursor-pointer select-none font-mono text-[11px] text-ink-secondary hover:text-ink">
+                                        {isStreamingThoughts ? 'Thinking...' : 'Thoughts'}
+                                      </summary>
+                                      <div className="mt-2 font-mono text-[11px] whitespace-pre-wrap leading-relaxed text-ink-muted max-h-64 overflow-y-auto">
+                                        {msg.reasoning}
+                                      </div>
+                                    </details>
+                                  );
+                                })()}
 
-                        {msg.content && (
-                          <div className="text-sm text-ink whitespace-pre-wrap leading-relaxed">
-                            {msg.content}
-                          </div>
-                        )}
-                      </div>
-                    ))}
+                                {msg.content && (
+                                  <div className="text-sm text-ink whitespace-pre-wrap leading-relaxed">
+                                    {msg.content}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </>
+                      );
+                    })()}
 
                     {/* Minimized Pending Question Banner */}
                     {activeSessionQuestion && !showQuestionModal && (
@@ -1434,29 +1701,58 @@ export function WorkspaceView({
                       </div>
                     )}
 
+                    {activeSession.status === 'awaiting_approval' && (
+                      <div className="rounded-sm border border-status-warn/50 bg-status-warn/10 px-3.5 py-2.5 text-xs font-mono text-status-warn flex items-center gap-2">
+                        <span>///</span>
+                        <span>Paused — approve or deny the pending tool action above to continue.</span>
+                      </div>
+                    )}
+
                     {activeSession.status === 'running' && (() => {
                       const lastMsg = activeSession.messages[activeSession.messages.length - 1];
                       const activeTool = lastMsg?.toolCalls?.find((tc) => tc.status === 'running');
                       const activeLabel = activeTool
                         ? `[${activeTool.sourceLabel || 'Tool'}] ${activeTool.displayName || activeTool.name}`
                         : null;
-                      return (
-                        <div className="text-xs font-mono text-ink-muted flex items-center gap-2">
-                          <span className="text-accent">///</span>
-                          <span>
-                            {activeLabel
-                              ? `Running ${activeLabel}...`
+                      const statusMessage =
+                        daemonStatus.state === 'starting'
+                          ? `Loading ${daemonStatus.targetAlias || activeSession.modelAlias} into llama-server...`
+                          : activeLabel
+                            ? `Running ${activeLabel}...`
+                            : activeSession.activity
+                              ? activeSession.activity
                               : `Generating with ${activeSession.mode}${
                                   activeSession.personaId
                                     ? ` / ${personaNameMap.get(activeSession.personaId) || activeSession.personaId}`
                                     : ''
-                                } · ${activeSession.modelAlias}...`}
-                          </span>
+                                } · ${activeSession.modelAlias}...`;
+                      return (
+                        <div className="text-xs font-mono text-ink-muted flex items-center gap-2">
+                          <span className="text-accent animate-pulse">///</span>
+                          <span>{statusMessage}</span>
+                          {elapsedSec >= 1 && (
+                            <span className="text-ink-muted/70 tabular-nums">({elapsedSec}s)</span>
+                          )}
                         </div>
                       );
                     })()}
+                    {activeSession.status === 'compacting' && (
+                      <div className="text-xs font-mono text-accent flex items-center gap-2">
+                        <span className="animate-pulse">///</span>
+                        <span>Compacting session context with {activeSession.modelAlias}...</span>
+                        {elapsedSec >= 1 && (
+                          <span className="text-ink-muted/70 tabular-nums">({elapsedSec}s)</span>
+                        )}
+                      </div>
+                    )}
                     {activeSession.status === 'queued' && (
-                      <div className="text-xs font-mono text-status-warn">Queued for GPU...</div>
+                      <div className="text-xs font-mono text-status-warn flex items-center gap-2">
+                        <span>///</span>
+                        <span>Queued for GPU...</span>
+                        {elapsedSec >= 1 && (
+                          <span className="text-ink-muted/70 tabular-nums">({elapsedSec}s)</span>
+                        )}
+                      </div>
                     )}
                     {activeSession.error && (
                       <div className="text-xs text-status-err">{activeSession.error}</div>
@@ -1740,9 +2036,9 @@ export function WorkspaceView({
                             <span aria-hidden="true" className="text-accent/55">/</span>
                             <span
                               className={
-                                ctxPercent >= 90
+                                atAutoCompact || ctxPercent >= 90
                                   ? 'text-status-err'
-                                  : ctxPercent >= 75
+                                  : nearAutoCompact || ctxPercent >= 75
                                     ? 'text-status-warn'
                                     : ''
                               }
@@ -1752,7 +2048,7 @@ export function WorkspaceView({
                           </button>
 
                           {usagePopoverOpen && (
-                            <div className="absolute bottom-full right-0 mb-2 w-72 rounded-sm border border-border-strong hover:border-accent bg-surface shadow-xl p-3.5 space-y-3 z-30 text-xs transition-colors">
+                            <div className="absolute bottom-full right-0 mb-2 w-80 rounded-sm border border-border-strong hover:border-accent bg-surface shadow-xl p-3.5 space-y-3 z-30 text-xs transition-colors">
                               <div className="flex items-center justify-between">
                                 <span className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
                                   <span>Token Usage</span>
@@ -1785,44 +2081,83 @@ export function WorkspaceView({
                                     {usedTokens.toLocaleString()} / {activeModelCtx.toLocaleString()}
                                   </span>
                                 </div>
+                                <div className="flex items-center justify-between text-ink-muted text-[10px]">
+                                  <span>Model limit source</span>
+                                  <span>
+                                    {contextSourceLabel}
+                                    {activeSession.contextBudget?.parallelSlots &&
+                                    activeSession.contextBudget.parallelSlots > 1
+                                      ? ` · per-slot (-np ${activeSession.contextBudget.parallelSlots})`
+                                      : ''}
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-between text-ink-muted">
+                                  <span>Auto-compact at</span>
+                                  <span className={atAutoCompact ? 'text-status-warn' : ''}>
+                                    {autoCompactEnabled
+                                      ? `${autoCompactThreshold.toLocaleString()} tok (${thresholdPercent}%)`
+                                      : 'Off'}
+                                  </span>
+                                </div>
                                 <div className="flex items-center justify-between text-ink-muted">
                                   <span>Remaining</span>
                                   <span>{ctxRemaining.toLocaleString()} tok</span>
                                 </div>
                               </div>
 
-                              <div className="h-1.5 w-full bg-elevated overflow-hidden">
+                              <div className="relative h-1.5 w-full bg-elevated overflow-hidden">
                                 <div
                                   className={`h-full ${
-                                    ctxPercent >= 90
+                                    atAutoCompact || ctxPercent >= 90
                                       ? 'bg-status-err'
-                                      : ctxPercent >= 75
+                                      : nearAutoCompact || ctxPercent >= 75
                                         ? 'bg-status-warn'
                                         : 'kinetic-meter-fill'
                                   }`}
                                   style={{ width: `${ctxPercent}%` }}
                                 />
+                                {autoCompactEnabled && (
+                                  <div
+                                    title={`Auto-compact threshold (${autoCompactThreshold.toLocaleString()} tok)`}
+                                    className="absolute top-0 bottom-0 w-0.5 bg-ink/80"
+                                    style={{ left: `${thresholdPercent}%` }}
+                                  />
+                                )}
                               </div>
 
-                              <div className="flex items-center justify-between pt-0.5">
+                              <div className="flex items-center justify-between pt-0.5 gap-2">
                                 <button
                                   type="button"
-                                  onClick={() => setUsagePopoverOpen(false)}
-                                  className="text-[11px] text-ink-muted hover:text-ink"
+                                  onClick={() =>
+                                    void onUpdateHarnessConfig({ autoCompact: !autoCompactEnabled })
+                                  }
+                                  className="font-mono text-[10px] text-ink-muted hover:text-ink transition-colors cursor-pointer"
                                 >
-                                  Close
+                                  Auto-compact: <span className={autoCompactEnabled ? 'text-accent' : 'text-ink-muted'}>{autoCompactEnabled ? 'ON' : 'OFF'}</span>
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setUsagePopoverOpen(false);
-                                    void executeSlashOrPrompt('/compact');
-                                  }}
-                                  className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-elevated hover:border-accent transition-colors cursor-pointer"
-                                >
-                                  <Minimize2 className="h-3 w-3" />
-                                  Compact
-                                </button>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setUsagePopoverOpen(false)}
+                                    className="text-[11px] text-ink-muted hover:text-ink cursor-pointer"
+                                  >
+                                    Close
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={compactingManual || activeSession.status === 'compacting'}
+                                    onClick={() => {
+                                      setUsagePopoverOpen(false);
+                                      void executeSlashOrPrompt('/compact');
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-sm border border-border-strong bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-elevated hover:border-accent transition-colors disabled:opacity-40 cursor-pointer"
+                                  >
+                                    <Minimize2 className="h-3 w-3" />
+                                    {compactingManual || activeSession.status === 'compacting'
+                                      ? 'Compacting...'
+                                      : 'Compact'}
+                                  </button>
+                                </div>
                               </div>
                             </div>
                           )}
@@ -1832,6 +2167,7 @@ export function WorkspaceView({
                       {activeSession &&
                       (activeSession.status === 'running' ||
                         activeSession.status === 'queued' ||
+                        activeSession.status === 'compacting' ||
                         activeSession.status === 'awaiting_question') ? (
                         <button
                           type="button"
@@ -1885,17 +2221,34 @@ export function WorkspaceView({
       {subView === 'session' && workbenchOpen && (
         <div
           className={`hidden lg:block shrink-0 h-full transition-all ${
-            workbenchTab === 'browser' ? 'w-[420px] xl:w-[480px]' : 'w-[390px] xl:w-[430px]'
+            workbenchTab === 'browser' || workbenchTab === 'swarm'
+              ? 'w-[420px] xl:w-[480px]'
+              : 'w-[390px] xl:w-[430px]'
           }`}
         >
           <ArtifactsWorkbench
             session={activeSession}
+            daemonConfig={daemonConfig}
+            remoteModels={remoteModels}
+            defaultModelAlias={activeModelAlias || daemonStatus.activeAlias || modelAliases[0] || ''}
             workspacePath={harnessConfig.activeWorkspace}
             tree={tree}
             gitBranch={gitBranch}
             gitChanges={gitChanges}
             activeTab={workbenchTab}
             onTabChange={setWorkbenchTab}
+            swarmState={swarmState}
+            onLaunchSwarm={onLaunchSwarm}
+            onPostBoardMessage={onPostSwarmBoard}
+            onStopSwarm={onStopSwarm}
+            onStopMember={onStopSwarmMember}
+            onCleanupWorktrees={onCleanupSwarmWorktrees}
+            onDeleteSwarm={onDeleteSwarm}
+            onInspectSession={(sid) => {
+              selectSession(sid);
+              setSubView('session');
+            }}
+            onEnableSwarmModelSlots={onEnableSwarmModelSlots}
             onRefreshWorkspace={refreshWorkspace}
             onAttachFile={handleAttachFile}
             onAddComment={onAddComment}

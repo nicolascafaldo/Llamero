@@ -10,4 +10,5 @@ healthCheckTimeoutMs: 120000
 healthPollIntervalMs: 250
 gracefulStopTimeoutMs: 5000
 executionMode: auto
+ggufSecurityScan: false
 models: {}

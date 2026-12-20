@@ -133,6 +133,40 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && url === '/props') {
+    const parsedCtx = Number.parseInt(ctx, 10);
+    const baseModelTrainCtx = Number.isFinite(parsedCtx) && parsedCtx > 0 ? Math.max(parsedCtx, 65536) : 65536;
+    const effectiveCtx = Number.isFinite(parsedCtx) && parsedCtx > 0 ? parsedCtx : baseModelTrainCtx;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        default_generation_settings: { n_ctx: effectiveCtx },
+        model_meta: { n_ctx_train: baseModelTrainCtx },
+      })
+    );
+    return;
+  }
+
+  if (req.method === 'GET' && url === '/v1/models') {
+    const parsedCtx = Number.parseInt(ctx, 10);
+    const baseModelTrainCtx = Number.isFinite(parsedCtx) && parsedCtx > 0 ? Math.max(parsedCtx, 65536) : 65536;
+    const effectiveCtx = Number.isFinite(parsedCtx) && parsedCtx > 0 ? parsedCtx : baseModelTrainCtx;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        object: 'list',
+        data: [
+          {
+            id: alias,
+            object: 'model',
+            meta: { n_ctx_train: baseModelTrainCtx, n_ctx: effectiveCtx },
+          },
+        ],
+      })
+    );
+    return;
+  }
+
   if (req.method === 'POST' && (url === '/v1/chat/completions' || url === '/v1/completions')) {
     if (!ready) {
       res.writeHead(503, { 'Content-Type': 'application/json' });
@@ -208,7 +242,7 @@ const server = http.createServer(async (req, res) => {
           }
         }, 28);
 
-        req.on('close', () => clearInterval(interval));
+        res.on('close', () => clearInterval(interval));
         return;
       }
 

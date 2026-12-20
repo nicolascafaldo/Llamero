@@ -24,6 +24,11 @@ import type {
 } from '../shared/harnessTypes';
 import type { OAuthStateSnapshot } from '../shared/oauthTypes';
 import type { NetworkStateSnapshot } from '../shared/networkTypes';
+import type {
+  SwarmLaunchRequest,
+  SwarmRun,
+  SwarmStateSnapshot,
+} from '../shared/swarmTypes';
 import { HomeView, type HomeDestination } from './components/HomeView';
 import { ModelConfigView } from './components/ModelConfigView';
 import type { LocalScanResult } from './components/RegistryView';
@@ -78,6 +83,7 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
   const [oauthState, setOauthState] = useState<OAuthStateSnapshot | null>(null);
   const [backendBuild, setBackendBuild] = useState<BackendBuildState | null>(null);
   const [networkState, setNetworkState] = useState<NetworkStateSnapshot | null>(null);
+  const [swarmState, setSwarmState] = useState<SwarmStateSnapshot | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -152,11 +158,12 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
 
   const fetchInitialState = async () => {
     try {
-      const [daemonRes, harnessRes, backendRes, networkRes] = await Promise.all([
+      const [daemonRes, harnessRes, backendRes, networkRes, swarmRes] = await Promise.all([
         fetch('/api/state'),
         fetch('/api/harness/state'),
         fetch('/api/runtime/backend').catch(() => null),
         fetch('/api/network/state').catch(() => null),
+        fetch('/api/swarm/state').catch(() => null),
       ]);
       if (!daemonRes.ok) throw new Error(`HTTP ${daemonRes.status}`);
       const data = await daemonRes.json();
@@ -186,6 +193,10 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
         setNetworkState((await networkRes.json()) as NetworkStateSnapshot);
       }
 
+      if (swarmRes && swarmRes.ok) {
+        setSwarmState((await swarmRes.json()) as SwarmStateSnapshot);
+      }
+
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed to connect to Llamad daemon.');
@@ -197,7 +208,14 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
   useEffect(() => {
     void fetchInitialState();
 
+    let hasConnectedOnce = false;
     const es = new EventSource('/api/events');
+    es.onopen = () => {
+      if (hasConnectedOnce) {
+        void fetchInitialState();
+      }
+      hasConnectedOnce = true;
+    };
     es.addEventListener('status', (evt) => {
       try {
         setStatus(JSON.parse((evt as MessageEvent).data));
@@ -271,30 +289,36 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
     });
     es.addEventListener('session-delta', (evt) => {
       try {
-        const { sessionId, messageId, delta, reasoningDelta } = JSON.parse(
+        const { sessionId, messageId, delta, reasoningDelta, activity } = JSON.parse(
           (evt as MessageEvent).data
         ) as {
           sessionId: string;
           messageId: string;
           delta?: string;
           reasoningDelta?: string;
+          activity?: string | null;
         };
         setSessions((prev) =>
           prev.map((s) => {
             if (s.id !== sessionId) return s;
+            const nextActivity = activity !== undefined ? activity : s.activity;
+            const hasMsgDelta = Boolean(messageId && (delta || reasoningDelta));
             return {
               ...s,
-              messages: s.messages.map((m) =>
-                m.id === messageId
-                  ? {
-                      ...m,
-                      content: delta ? m.content + delta : m.content,
-                      ...(reasoningDelta
-                        ? { reasoning: (m.reasoning || '') + reasoningDelta }
-                        : {}),
-                    }
-                  : m
-              ),
+              activity: nextActivity,
+              messages: hasMsgDelta
+                ? s.messages.map((m) =>
+                    m.id === messageId
+                      ? {
+                          ...m,
+                          content: delta ? m.content + delta : m.content,
+                          ...(reasoningDelta
+                            ? { reasoning: (m.reasoning || '') + reasoningDelta }
+                            : {}),
+                        }
+                      : m
+                  )
+                : s.messages,
             };
           })
         );
@@ -359,11 +383,80 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
         // ignore
       }
     });
+    es.addEventListener('swarm-update', (evt) => {
+      try {
+        setSwarmState(JSON.parse((evt as MessageEvent).data));
+      } catch {
+        // ignore
+      }
+    });
 
     return () => {
       es.close();
     };
   }, [refreshLocalScan]);
+
+  // Safety resync poll ONLY while any session is actively running/queued/compacting,
+  // ensuring the UI never stalls even if an SSE connection drops under heavy local load.
+  const hasActiveSession = sessions.some(
+    (s) => s.status === 'running' || s.status === 'queued' || s.status === 'compacting'
+  );
+  useEffect(() => {
+    if (!hasActiveSession) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch('/api/harness/state');
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          sessions?: AgentSession[];
+          pendingApprovals?: PendingApproval[];
+          pendingQuestions?: PendingQuestion[];
+        };
+        if (cancelled) return;
+        if (Array.isArray(data.sessions)) {
+          const polledSessions = data.sessions;
+          setSessions((prev) => {
+            const prevById = new Map(prev.map((s) => [s.id, s]));
+            return polledSessions.map((remote) => {
+              const local = prevById.get(remote.id);
+              if (!local || remote.status !== local.status) return remote;
+              if (remote.messages.length !== local.messages.length) return remote;
+              const lastIdx = remote.messages.length - 1;
+              if (lastIdx < 0) return remote;
+              const rLast = remote.messages[lastIdx];
+              const lLast = local.messages[lastIdx];
+              if (rLast.id !== lLast.id) return remote;
+              // Preserve slightly newer in-flight SSE deltas if the poll response raced ahead
+              const mergedLast = {
+                ...rLast,
+                content: lLast.content.length > rLast.content.length ? lLast.content : rLast.content,
+                reasoning:
+                  (lLast.reasoning?.length || 0) > (rLast.reasoning?.length || 0)
+                    ? lLast.reasoning
+                    : rLast.reasoning,
+              };
+              const msgs = [...remote.messages];
+              msgs[lastIdx] = mergedLast;
+              return { ...remote, messages: msgs };
+            });
+          });
+        }
+        if (Array.isArray(data.pendingApprovals)) {
+          setPendingApprovals(data.pendingApprovals);
+        }
+        if (Array.isArray(data.pendingQuestions)) {
+          setPendingQuestions(data.pendingQuestions);
+        }
+      } catch {
+        // ignore transient poll failures
+      }
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [hasActiveSession]);
 
   const handleHomeNavigate = (dest: HomeDestination) => {
     if (dest === 'settings') {
@@ -694,9 +787,20 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content, attachments }),
     });
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
       pushToast(data.error || 'Failed to send prompt', 'error');
+      return;
+    }
+    if (data.session) {
+      const updated = data.session as AgentSession;
+      setSessions((prev) => {
+        const idx = prev.findIndex((s) => s.id === updated.id);
+        if (idx === -1) return [updated, ...prev];
+        const copy = [...prev];
+        copy[idx] = updated;
+        return copy.sort((a, b) => b.updatedAt - a.updatedAt);
+      });
     }
   };
 
@@ -705,9 +809,11 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
     pushToast('Stopped active agent run');
   };
 
-  const handleCompactSession = async (sessionId: string) => {
+  const handleCompactSession = async (sessionId: string, instructions?: string) => {
     const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(instructions?.trim() ? { instructions: instructions.trim() } : {}),
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
@@ -815,6 +921,121 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
     if (data.runtimes) setMcpRuntimes(data.runtimes);
   };
 
+  const handleLaunchSwarm = async (req: SwarmLaunchRequest): Promise<SwarmRun | null> => {
+    const res = await fetch('/api/swarm/launch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      pushToast(data.error || 'Could not launch swarm', 'error');
+      return null;
+    }
+    if (data.snapshot) setSwarmState(data.snapshot);
+    pushToast(`Swarm "${data.run.title}" launched (${data.run.members.length} agents)`);
+    return data.run as SwarmRun;
+  };
+
+  const handlePostSwarmBoard = async (swarmId: string, text: string, channel?: string) => {
+    const res = await fetch(`/api/swarm/${encodeURIComponent(swarmId)}/post`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, channel }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      pushToast(data.error || 'Could not post message to board', 'error');
+      return;
+    }
+    if (data.snapshot) setSwarmState(data.snapshot);
+  };
+
+  const handleStopSwarm = async (swarmId: string) => {
+    const res = await fetch(`/api/swarm/${encodeURIComponent(swarmId)}/stop`, { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) {
+      pushToast(data.error || 'Could not stop swarm', 'error');
+      return;
+    }
+    if (data.snapshot) setSwarmState(data.snapshot);
+    pushToast('Swarm stopped');
+  };
+
+  const handleStopSwarmMember = async (swarmId: string, memberName: string) => {
+    const res = await fetch(
+      `/api/swarm/${encodeURIComponent(swarmId)}/members/${encodeURIComponent(memberName)}/stop`,
+      { method: 'POST' }
+    );
+    const data = await res.json();
+    if (!res.ok) {
+      pushToast(data.error || `Could not stop @${memberName}`, 'error');
+      return;
+    }
+    if (data.snapshot) setSwarmState(data.snapshot);
+  };
+
+  const handleCleanupSwarmWorktrees = async (swarmId: string) => {
+    const res = await fetch(`/api/swarm/${encodeURIComponent(swarmId)}/worktrees/cleanup`, {
+      method: 'POST',
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      pushToast(data.error || 'Worktree cleanup failed', 'error');
+      return;
+    }
+    if (data.snapshot) setSwarmState(data.snapshot);
+    pushToast('Cleaned up swarm git worktrees');
+  };
+
+  const handleDeleteSwarm = async (swarmId: string) => {
+    const res = await fetch(`/api/swarm/${encodeURIComponent(swarmId)}`, { method: 'DELETE' });
+    const data = await res.json();
+    if (!res.ok) {
+      pushToast(data.error || 'Could not delete swarm run', 'error');
+      return;
+    }
+    if (data.snapshot) setSwarmState(data.snapshot);
+  };
+
+  const handleEnableSwarmModelSlots = async (modelAlias: string, slots: number) => {
+    if (!config || !config.models[modelAlias]) return;
+    const target = config.models[modelAlias];
+    const existingExtra = [...(target.llamaArgs.extraArgs || [])];
+    if (!existingExtra.includes('--no-mmproj')) {
+      existingExtra.push('--no-mmproj');
+    }
+    if (!existingExtra.some((t) => t === '--ctx-checkpoints' || t.startsWith('--ctx-checkpoints='))) {
+      existingExtra.push('--ctx-checkpoints', String(Math.max(4, slots)));
+    }
+    const updatedModel: ModelEntry = {
+      ...target,
+      llamaArgs: {
+        ...target.llamaArgs,
+        parallel: Math.max(4, slots),
+        ctxSize: target.llamaArgs.ctxSize >= 65536 ? target.llamaArgs.ctxSize : 131072,
+        flashAttn: 'on',
+        cacheTypeK: 'q8_0',
+        cacheTypeV: 'q8_0',
+        jinja: true,
+        extraArgs: existingExtra,
+      },
+    };
+    const res = await fetch(`/api/models/${encodeURIComponent(modelAlias)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(updatedModel),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      pushToast(data.error || `Could not update ${modelAlias}`, 'error');
+      return;
+    }
+    if (data.config) setConfig(data.config);
+    if (data.rawYaml) setRawYaml(data.rawYaml);
+    pushToast(`Enabled Swarm preset (-np ${updatedModel.llamaArgs.parallel}) on ${modelAlias}`);
+  };
+
   const openCreateModal = () => {
     setEditingModel(null);
     setDrawerMode('create');
@@ -847,7 +1068,7 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
       wrapper: { type: 'none' },
       llamaArgs: {
         ngl: 99,
-        ctxSize: 32768,
+        ctxSize: 0,
         batchSize: 2048,
         ubatchSize: 512,
         parallel: 1,
@@ -975,6 +1196,14 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
           onResolveQuestion={handleResolveQuestion}
           onConnectMcp={handleConnectMcp}
           onDisconnectMcp={handleDisconnectMcp}
+          swarmState={swarmState}
+          onLaunchSwarm={handleLaunchSwarm}
+          onPostSwarmBoard={handlePostSwarmBoard}
+          onStopSwarm={handleStopSwarm}
+          onStopSwarmMember={handleStopSwarmMember}
+          onCleanupSwarmWorktrees={handleCleanupSwarmWorktrees}
+          onDeleteSwarm={handleDeleteSwarm}
+          onEnableSwarmModelSlots={handleEnableSwarmModelSlots}
           onToast={pushToast}
         />
         {toastPortal}

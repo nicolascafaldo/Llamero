@@ -13,6 +13,8 @@ __pycache__/
 .llamad/sessions/
 .llamad/artifacts/
 .llamad/network/
+.llamad/release-git-cache/
+releases/synced/
 *.log
 
 # Environment secrets

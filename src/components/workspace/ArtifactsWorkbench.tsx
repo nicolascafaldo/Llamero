@@ -16,24 +16,44 @@ import {
   Play,
   Send,
 } from 'lucide-react';
+import type { DaemonConfig } from '../../../shared/types';
 import type {
   AgentSession,
   ArtifactType,
   GitChangeFile,
   WorkspaceEntry,
 } from '../../../shared/harnessTypes';
+import type { ProviderModelOption } from '../../../shared/oauthTypes';
+import type {
+  SwarmLaunchRequest,
+  SwarmRun,
+  SwarmStateSnapshot,
+} from '../../../shared/swarmTypes';
 import { WorkspaceBrowserPanel } from './WorkspaceBrowserPanel';
+import { SwarmBoardPanel } from './SwarmBoardPanel';
 
-export type RightTab = 'plan' | 'tasks' | 'files' | 'changes' | 'browser' | 'walkthrough';
+export type RightTab = 'plan' | 'tasks' | 'files' | 'changes' | 'browser' | 'swarm' | 'walkthrough';
 
 interface ArtifactsWorkbenchProps {
   session: AgentSession | null;
+  daemonConfig: DaemonConfig;
+  remoteModels?: ProviderModelOption[];
+  defaultModelAlias: string;
   workspacePath: string;
   tree: WorkspaceEntry[];
   gitBranch: string | null;
   gitChanges: GitChangeFile[];
   activeTab?: RightTab;
   onTabChange?: (tab: RightTab) => void;
+  swarmState: SwarmStateSnapshot | null;
+  onLaunchSwarm: (req: SwarmLaunchRequest) => Promise<SwarmRun | null>;
+  onPostBoardMessage: (swarmId: string, text: string, channel?: string) => Promise<void>;
+  onStopSwarm: (swarmId: string) => Promise<void>;
+  onStopMember: (swarmId: string, memberName: string) => Promise<void>;
+  onCleanupWorktrees: (swarmId: string) => Promise<void>;
+  onDeleteSwarm: (swarmId: string) => Promise<void>;
+  onInspectSession: (sessionId: string) => void;
+  onEnableSwarmModelSlots?: (modelAlias: string, slots: number) => Promise<void>;
   onRefreshWorkspace: () => Promise<void>;
   onAttachFile: (relativePath: string) => void;
   onAddComment: (
@@ -81,12 +101,24 @@ function splitMarkdownBlocks(markdown: string): PlanBlock[] {
 
 export function ArtifactsWorkbench({
   session,
+  daemonConfig,
+  remoteModels = [],
+  defaultModelAlias,
   workspacePath,
   tree,
   gitBranch,
   gitChanges,
   activeTab,
   onTabChange,
+  swarmState,
+  onLaunchSwarm,
+  onPostBoardMessage,
+  onStopSwarm,
+  onStopMember,
+  onCleanupWorktrees,
+  onDeleteSwarm,
+  onInspectSession,
+  onEnableSwarmModelSlots,
   onRefreshWorkspace,
   onAttachFile,
   onAddComment,
@@ -251,9 +283,21 @@ export function ArtifactsWorkbench({
       );
     });
 
+  const activeSwarmAgentsCount = useMemo(() => {
+    if (!swarmState) return 0;
+    return swarmState.runs
+      .filter((r) => r.status === 'running')
+      .reduce(
+        (acc, r) =>
+          acc + r.members.filter((m) => m.state === 'working' || m.state === 'waiting').length,
+        0
+      );
+  }, [swarmState]);
+
   const tabs: { id: RightTab; label: string; count?: number }[] = [
     { id: 'files', label: 'Files' },
     { id: 'changes', label: 'Changes', count: gitChanges.length || undefined },
+    { id: 'swarm', label: 'Swarm', count: activeSwarmAgentsCount || undefined },
     { id: 'plan', label: 'Plan', count: openComments.length || undefined },
     { id: 'tasks', label: 'Tasks', count: taskCount || undefined },
     { id: 'browser', label: 'Browser' },
@@ -642,6 +686,25 @@ export function ArtifactsWorkbench({
 
       {/* BROWSER TAB */}
       {tab === 'browser' && <WorkspaceBrowserPanel onToast={onToast} />}
+
+      {/* SWARM TAB */}
+      {tab === 'swarm' && (
+        <SwarmBoardPanel
+          swarmState={swarmState}
+          daemonConfig={daemonConfig}
+          remoteModels={remoteModels}
+          defaultModelAlias={defaultModelAlias}
+          workspacePath={workspacePath}
+          onLaunchSwarm={onLaunchSwarm}
+          onPostBoardMessage={onPostBoardMessage}
+          onStopSwarm={onStopSwarm}
+          onStopMember={onStopMember}
+          onCleanupWorktrees={onCleanupWorktrees}
+          onDeleteSwarm={onDeleteSwarm}
+          onInspectSession={onInspectSession}
+          onEnableSwarmModelSlots={onEnableSwarmModelSlots}
+        />
+      )}
 
       {/* WALKTHROUGH TAB */}
       {tab === 'walkthrough' && (

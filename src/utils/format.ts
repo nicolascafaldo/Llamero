@@ -39,6 +39,7 @@ export function formatCountdown(sec: number | null): string {
 }
 
 export function formatCtx(ctx: number): string {
+  if (!ctx || ctx <= 0) return 'Base';
   if (ctx >= 1024) {
     const k = ctx / 1024;
     return Number.isInteger(k) ? `${k}K` : `${k.toFixed(1)}K`;
