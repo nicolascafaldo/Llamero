@@ -976,7 +976,7 @@ export function WorkspaceView({
         : null);
     const detectedBase = baseCtx || runtimeCtx || null;
     const maxCtx = rawPerSlot && rawPerSlot >= 256 ? rawPerSlot : 32768;
-    const threshold = Math.max(1024, Math.floor(Math.min(maxCtx * 0.78, 65536)));
+    const threshold = Math.max(1024, Math.floor(Math.min(maxCtx * 0.78, 32768)));
     return {
       maxContextTokens: maxCtx,
       baseModelContextTokens: detectedBase,

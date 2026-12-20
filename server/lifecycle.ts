@@ -96,6 +96,15 @@ export class LlamaLifecycleManager extends EventEmitter {
   private activeBaseModelCtxSize: number | null = null;
   private detectedRuntimeCtxByAlias = new Map<string, number>();
   private detectedBaseCtxByAlias = new Map<string, number>();
+  private lastGenerationProgress: {
+    alias: string;
+    updatedAt: number;
+    phase: 'prompt' | 'generate';
+    tokensGenerated?: number;
+    tokPerSec?: number;
+    promptProgress?: number;
+    promptTokens?: number;
+  } | null = null;
   private logs: DaemonLogEntry[] = [];
   private logSeq = 0;
   private transitionPromise: Promise<void> | null = null;
@@ -119,6 +128,13 @@ export class LlamaLifecycleManager extends EventEmitter {
 
   public getConfig(): DaemonConfig {
     return this.config;
+  }
+
+  public getLiveGenerationProgress(alias?: string) {
+    const p = this.lastGenerationProgress;
+    if (!p) return null;
+    if (alias && p.alias !== alias) return null;
+    return p;
   }
 
   public updateConfig(next: DaemonConfig): void {
@@ -741,6 +757,33 @@ export class LlamaLifecycleManager extends EventEmitter {
         else {
           startupStderr.shift();
           startupStderr.push(line);
+        }
+        // Track live llama-server generation & prompt-eval heartbeats so buffered --jinja tool calls never look stalled
+        const genMatch = line.match(/\bn_gen\s*=\s*(\d+)(?:.*?tg(?:_3s)?\s*=\s*([0-9.]+)\s*t\/s)?/i);
+        if (genMatch) {
+          const tokensGenerated = Number.parseInt(genMatch[1], 10);
+          const tokPerSec = genMatch[2] ? Number.parseFloat(genMatch[2]) : undefined;
+          this.lastGenerationProgress = {
+            alias: model.alias,
+            updatedAt: Date.now(),
+            phase: 'generate',
+            tokensGenerated: Number.isFinite(tokensGenerated) ? tokensGenerated : undefined,
+            tokPerSec: tokPerSec && Number.isFinite(tokPerSec) ? tokPerSec : undefined,
+          };
+          this.emit('generation-progress', this.lastGenerationProgress);
+        } else if (/prompt processing progress/i.test(line)) {
+          const progMatch = line.match(/progress\s*=\s*([0-9.]+)/i);
+          const tokMatch = line.match(/n_tokens\s*=\s*(\d+)/i);
+          const promptProgress = progMatch ? Number.parseFloat(progMatch[1]) : undefined;
+          const promptTokens = tokMatch ? Number.parseInt(tokMatch[1], 10) : undefined;
+          this.lastGenerationProgress = {
+            alias: model.alias,
+            updatedAt: Date.now(),
+            phase: 'prompt',
+            promptProgress: promptProgress !== undefined && Number.isFinite(promptProgress) ? promptProgress : undefined,
+            promptTokens: promptTokens !== undefined && Number.isFinite(promptTokens) ? promptTokens : undefined,
+          };
+          this.emit('generation-progress', this.lastGenerationProgress);
         }
         this.addLog('stderr', model.alias, line);
       }

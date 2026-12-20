@@ -670,11 +670,13 @@ function runWorkspaceShellCommand(
     return Promise.resolve({ exitCode: 130, output: '[Cancelled before execution]' });
   }
   return new Promise((resolve) => {
+    const isPosix = process.platform !== 'win32';
     const child = spawn('/bin/bash', ['-lc', command], {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
       env,
       shell: false,
+      detached: isPosix,
     });
 
     let settled = false;
@@ -689,19 +691,27 @@ function runWorkspaceShellCommand(
       }
     };
 
-    const terminateChild = () => {
+    const killTree = (sig: NodeJS.Signals) => {
+      if (isPosix && child.pid) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // fall back to direct child kill
+        }
+      }
       try {
-        child.kill('SIGTERM');
+        child.kill(sig);
       } catch {
         // ignore
       }
+    };
+
+    const terminateChild = () => {
+      killTree('SIGTERM');
       const killFallback = setTimeout(() => {
-        try {
-          if (child.exitCode === null && child.signalCode === null) {
-            child.kill('SIGKILL');
-          }
-        } catch {
-          // ignore
+        if (child.exitCode === null && child.signalCode === null) {
+          killTree('SIGKILL');
         }
       }, 1500);
       killFallback.unref();
@@ -975,7 +985,7 @@ export class AgentOrchestrator extends EventEmitter {
     );
     const autoCompactThresholdTokens = Math.max(
       1024,
-      maxContextTokens > 81920 ? Math.min(rawThreshold, 65536) : rawThreshold
+      maxContextTokens > 40960 ? Math.min(rawThreshold, 32768) : rawThreshold
     );
 
     return {
@@ -3636,6 +3646,15 @@ export class AgentOrchestrator extends EventEmitter {
                 if (stallTimer) clearTimeout(stallTimer);
                 const limitMs = sawFirstChunk ? 120_000 : 300_000;
                 stallTimer = setTimeout(() => {
+                  // If local llama-server is actively generating or evaluating prompt (e.g. buffering a --jinja tool call),
+                  // re-arm the watchdog instead of killing a live slow generation!
+                  if (!isRemoteModel) {
+                    const live = this.lifecycle.getLiveGenerationProgress(modelAlias);
+                    if (live && Date.now() - live.updatedAt < 45_000) {
+                      resetStallTimer();
+                      return;
+                    }
+                  }
                   streamStalled = true;
                   try {
                     res.stream.destroy(
@@ -3648,6 +3667,36 @@ export class AgentOrchestrator extends EventEmitter {
                   }
                 }, limitMs);
               };
+
+              const onGenProgress = (prog: {
+                alias: string;
+                updatedAt: number;
+                phase: 'prompt' | 'generate';
+                tokensGenerated?: number;
+                tokPerSec?: number;
+                promptProgress?: number;
+                promptTokens?: number;
+              }) => {
+                if (prog.alias !== modelAlias || controller.signal.aborted) return;
+                resetStallTimer();
+                if (prog.phase === 'prompt' && prog.promptProgress !== undefined) {
+                  const pct = Math.min(100, Math.max(0, Math.round(prog.promptProgress * 100)));
+                  const tokLabel = prog.promptTokens ? ` · ${prog.promptTokens.toLocaleString()} tok` : '';
+                  setActivity(`Evaluating prompt (${pct}%${tokLabel})...`);
+                } else if (prog.phase === 'generate' && prog.tokensGenerated !== undefined) {
+                  const speedLabel = prog.tokPerSec ? ` · ${prog.tokPerSec.toFixed(1)} t/s` : '';
+                  const activeTc = Array.from(tcAccum.values()).reverse().find((t) => t.name.length > 0);
+                  if (activeTc) {
+                    setActivity(`Preparing tool call: ${activeTc.name} (${prog.tokensGenerated} tok${speedLabel})...`);
+                  } else {
+                    setActivity(`Generating with ${modelAlias} (${prog.tokensGenerated} tok${speedLabel})...`);
+                  }
+                }
+              };
+              if (!isRemoteModel) {
+                this.lifecycle.on('generation-progress', onGenProgress);
+              }
+
               resetStallTimer();
               try {
                 for await (const chunk of res.stream) {
@@ -3667,6 +3716,9 @@ export class AgentOrchestrator extends EventEmitter {
                 }
               } finally {
                 if (stallTimer) clearTimeout(stallTimer);
+                if (!isRemoteModel) {
+                  this.lifecycle.off('generation-progress', onGenProgress);
+                }
               }
               if (streamStalled) {
                 throw new Error(
@@ -5276,9 +5328,9 @@ export class AgentOrchestrator extends EventEmitter {
           session.swarmContext.memberName
         );
       } else if (resolved.mcpTool || resolved.sourceKind === 'mcp') {
-        rec.output = await this.mcp.callTool(resolved.mcpTool?.namespacedName || toolName, args);
+        rec.output = await this.mcp.callTool(resolved.mcpTool?.namespacedName || toolName, args, signal);
       } else if (resolved.customTool) {
-        const res = await runCustomTool(resolved.customTool, session.workspacePath, args);
+        const res = await runCustomTool(resolved.customTool, session.workspacePath, args, 30000, signal);
         rec.output = `exit ${res.exitCode}\n${res.output}`;
       } else {
         throw new Error(

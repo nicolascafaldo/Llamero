@@ -792,7 +792,14 @@ export class McpManager extends EventEmitter {
     return null;
   }
 
-  public async callTool(namespacedName: string, args: Record<string, unknown>): Promise<string> {
+  public async callTool(
+    namespacedName: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<string> {
+    if (signal?.aborted) {
+      throw new Error('Cancelled by user.');
+    }
     let match = this.findTool(namespacedName);
     if (!match) {
       const inferredServerId = this.inferServerIdFromToolName(namespacedName);
@@ -837,21 +844,42 @@ export class McpManager extends EventEmitter {
 
     const wireName = match.rawName || match.name;
     const execTimeout = resolveMcpTimeout(cfg, 'execution');
-    const result =
+    const rpcPromise =
       cfg.type === 'stdio'
-        ? await this.sendStdioRpc(
+        ? this.sendStdioRpc(
             cfg.id,
             'tools/call',
             { name: wireName, arguments: args },
             execTimeout
           )
-        : await this.sendHttpRpc(
+        : this.sendHttpRpc(
             validateHttpMcpUrl(expandEnvPlaceholders(cfg.url || '')).toString(),
             await this.buildHttpHeaders(cfg),
             'tools/call',
             { name: wireName, arguments: args },
             execTimeout
           );
+
+    const result = signal
+      ? await new Promise<unknown>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(new Error('Cancelled by user.'));
+            return;
+          }
+          const onAbort = () => reject(new Error('Cancelled by user.'));
+          signal.addEventListener('abort', onAbort, { once: true });
+          rpcPromise.then(
+            (val) => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(val);
+            },
+            (err) => {
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            }
+          );
+        })
+      : await rpcPromise;
 
     if (typeof result === 'string') return result;
     const obj = result as { content?: Array<{ type?: string; text?: string }> } | undefined;

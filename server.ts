@@ -497,8 +497,17 @@ async function startServer() {
             finishTracking();
             lifecycle.addLog('error', 'proxy', `Upstream stream error: ${err.message}`);
             if (!res.headersSent) {
-              res.status(502).json({ error: { message: 'Upstream llama-server stream failed.' } });
-            } else if (!res.writableEnded) {
+              res.status(502).json({ error: { message: `Upstream llama-server stream failed: ${err.message}` } });
+            } else if (!res.writableEnded && !res.destroyed) {
+              if (isEventStream) {
+                try {
+                  res.write(
+                    `data: ${JSON.stringify({ error: { message: `Upstream llama-server stream error: ${err.message}` } })}\n\n`
+                  );
+                } catch {
+                  // ignore write error on already-closed socket
+                }
+              }
               res.end();
             }
           });
@@ -527,6 +536,15 @@ async function startServer() {
               type: 'upstream_error',
             },
           });
+        } else if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.write(
+              `data: ${JSON.stringify({ error: { message: `Upstream llama-server connection dropped: ${err.message}` } })}\n\n`
+            );
+          } catch {
+            // ignore
+          }
+          res.end();
         }
       });
 

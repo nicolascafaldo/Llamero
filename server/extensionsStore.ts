@@ -1002,8 +1002,12 @@ export function runCustomTool(
   tool: CustomToolDefinition,
   workspacePath: string,
   toolArgs: Record<string, unknown>,
-  timeoutMs = 30000
+  timeoutMs = 30000,
+  signal?: AbortSignal
 ): Promise<{ exitCode: number; output: string }> {
+  if (signal?.aborted) {
+    return Promise.resolve({ exitCode: 130, output: '[Cancelled before execution]' });
+  }
   return new Promise((resolve) => {
     const extraArgs: string[] = [];
     if (typeof toolArgs.args === 'string' && toolArgs.args.trim()) {
@@ -1012,9 +1016,11 @@ export function runCustomTool(
       extraArgs.push(...toolArgs.args.map(String));
     }
 
+    const isPosix = process.platform !== 'win32';
     const proc = spawn(tool.command, [...tool.args, ...extraArgs], {
       cwd: workspacePath,
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: isPosix,
       env: getEnrichedEnv({
         LLAMERO_WORKSPACE: workspacePath,
         LLAMERO_TOOL_NAME: tool.name,
@@ -1026,15 +1032,42 @@ export function runCustomTool(
     let stderr = '';
     let done = false;
 
-    const timer = setTimeout(() => {
-      if (!done) {
-        done = true;
-        proc.kill('SIGKILL');
-        resolve({
-          exitCode: 124,
-          output: `${stdout}${stderr}\n[Timed out after ${Math.round(timeoutMs / 1000)}s]`.trim(),
-        });
+    const killGroup = (sig: NodeJS.Signals) => {
+      if (isPosix && proc.pid) {
+        try {
+          process.kill(-proc.pid, sig);
+          return;
+        } catch {
+          // fallback
+        }
       }
+      try {
+        proc.kill(sig);
+      } catch {
+        // ignore
+      }
+    };
+
+    const finish = (result: { exitCode: number; output: string }) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      killGroup('SIGKILL');
+      finish({ exitCode: 130, output: `${stdout}${stderr}\n[Cancelled by user]`.trim() });
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      killGroup('SIGKILL');
+      finish({
+        exitCode: 124,
+        output: `${stdout}${stderr}\n[Timed out after ${Math.round(timeoutMs / 1000)}s]`.trim(),
+      });
     }, timeoutMs);
 
     proc.stdout?.on('data', (chunk) => {
@@ -1045,18 +1078,12 @@ export function runCustomTool(
     });
 
     proc.on('error', (err) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve({ exitCode: 1, output: `Failed to spawn ${tool.command}: ${err.message}` });
+      finish({ exitCode: 1, output: `Failed to spawn ${tool.command}: ${err.message}` });
     });
 
     proc.on('close', (code) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
       const combined = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join('\n');
-      resolve({ exitCode: code ?? 0, output: combined || '(no output)' });
+      finish({ exitCode: code ?? 0, output: combined || '(no output)' });
     });
 
     try {
