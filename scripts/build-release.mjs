@@ -341,6 +341,7 @@ try {
     '.env.example',
     'AGENTS.md',
     'README.md',
+    'README-STORE.md',
     'llamero.jsonc',
     'models.yaml',
   ];

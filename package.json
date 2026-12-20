@@ -1,7 +1,8 @@
 {
-  "name": "react-example",
+  "name": "llamero",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "Local-first llama.cpp model daemon, OpenAI-compatible API proxy, Electron desktop app, and autonomous coding-agent harness",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
