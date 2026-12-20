@@ -103,7 +103,9 @@ function findFreePort(preferred = 3000) {
       });
     });
     server.listen(preferred, '127.0.0.1', () => {
-      server.close(() => resolve(preferred));
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr && addr.port > 0 ? addr.port : preferred;
+      server.close(() => resolve(port));
     });
   });
 }
@@ -269,7 +271,7 @@ async function createDesktopWindow(port) {
 
   const localOrigin = `http://127.0.0.1:${port}`;
   mainWindow.webContents.session.webRequest.onBeforeSendHeaders(
-    { urls: [`${localOrigin}/*`] },
+    { urls: [`${localOrigin}/*`, `ws://127.0.0.1:${port}/*`] },
     (details, callback) => {
       details.requestHeaders['X-Llamero-Desktop-Token'] = DESKTOP_TOKEN;
       callback({ requestHeaders: details.requestHeaders });
@@ -371,6 +373,16 @@ app.whenReady().then(async () => {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[llamero:fatal] ${message}`);
+    try {
+      const logDir = path.join(ROOT_DIR, '.llamad');
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.appendFileSync(
+        path.join(logDir, 'desktop-crash.log'),
+        `[${new Date().toISOString()}] ${message}\n`
+      );
+    } catch {
+      // ignore log write failures
+    }
     dialog.showErrorBox('Llamero Failed to Start', message);
     stopLocalDaemon();
     app.quit();
