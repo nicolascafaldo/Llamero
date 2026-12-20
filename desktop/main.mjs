@@ -6,6 +6,7 @@
  */
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -15,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
+const DESKTOP_TOKEN = crypto.randomBytes(32).toString('hex');
 
 // Enforce a single desktop instance so double-clicking or relaunching never
 // spawns duplicate Electron windows or multiple backend servers.
@@ -141,16 +143,20 @@ function waitForDaemon(port, proc, timeoutMs = 20000) {
 
     const poll = () => {
       if (settled) return;
-      const req = http.get(`http://127.0.0.1:${port}/api/state`, (res) => {
-        res.resume();
-        if (res.statusCode && res.statusCode < 500) {
-          finish(null);
-        } else if (Date.now() - started > timeoutMs) {
-          finish(new Error('Llamero daemon did not become ready in time.'));
-        } else {
-          pollTimer = setTimeout(poll, 200);
+      const req = http.get(
+        `http://127.0.0.1:${port}/api/state`,
+        { headers: { 'X-Llamero-Desktop-Token': DESKTOP_TOKEN } },
+        (res) => {
+          res.resume();
+          if (res.statusCode && res.statusCode < 500) {
+            finish(null);
+          } else if (Date.now() - started > timeoutMs) {
+            finish(new Error('Llamero daemon did not become ready in time.'));
+          } else {
+            pollTimer = setTimeout(poll, 200);
+          }
         }
-      });
+      );
       req.on('error', () => {
         if (settled) return;
         if (Date.now() - started > timeoutMs) {
@@ -171,7 +177,7 @@ function waitForDaemon(port, proc, timeoutMs = 20000) {
   });
 }
 
-function startLocalDaemon(port) {
+function startLocalDaemon(port, preferredWebPort = 3000) {
   const distExists = fs.existsSync(path.join(ROOT_DIR, 'dist', 'index.html'));
   const standaloneServer = path.join(ROOT_DIR, 'server.mjs');
   const useStandalone = fs.existsSync(standaloneServer);
@@ -184,6 +190,9 @@ function startLocalDaemon(port) {
     ...process.env,
     PORT: String(port),
     LLAMAD_HOST: '127.0.0.1',
+    LLAMERO_DESKTOP_MODE: '1',
+    LLAMERO_DESKTOP_TOKEN: DESKTOP_TOKEN,
+    LLAMERO_WEB_PORT: String(preferredWebPort),
     NODE_ENV: useStandalone || distExists ? 'production' : 'development',
     DISABLE_HMR: 'true',
   };
@@ -259,6 +268,13 @@ async function createDesktopWindow(port) {
   });
 
   const localOrigin = `http://127.0.0.1:${port}`;
+  mainWindow.webContents.session.webRequest.onBeforeSendHeaders(
+    { urls: [`${localOrigin}/*`] },
+    (details, callback) => {
+      details.requestHeaders['X-Llamero-Desktop-Token'] = DESKTOP_TOKEN;
+      callback({ requestHeaders: details.requestHeaders });
+    }
+  );
   mainWindow.once('ready-to-show', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show();
@@ -337,18 +353,13 @@ ipcMain.handle('llamad:relaunch', async () => {
 
 app.whenReady().then(async () => {
   try {
-    const preferredPort = Number.parseInt(process.env.PORT || '3000', 10) || 3000;
-    const existingRunning = await probeExistingLlameroDaemon(preferredPort);
-
-    if (existingRunning) {
-      activePort = preferredPort;
-      ownsDaemon = false;
-      console.log(`[llamero] Attached to existing Llamero daemon on http://127.0.0.1:${activePort}`);
-    } else {
-      activePort = await findFreePort(preferredPort);
-      const proc = startLocalDaemon(activePort);
-      await waitForDaemon(activePort, proc);
-    }
+    const preferredWebPort = Number.parseInt(process.env.PORT || '3000', 10) || 3000;
+    // Always bind the private desktop control plane on an ephemeral loopback port
+    // protected by DESKTOP_TOKEN; the user-facing web server (default :3000) stays OFF
+    // until manually started from Settings inside the desktop app.
+    activePort = await findFreePort(0);
+    const proc = startLocalDaemon(activePort, preferredWebPort);
+    await waitForDaemon(activePort, proc);
 
     await createDesktopWindow(activePort);
 

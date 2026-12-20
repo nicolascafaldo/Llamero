@@ -28,6 +28,8 @@ import {
   type AgentProfile,
   type CustomSlashCommand,
   type HarnessConfig,
+  type LifecycleHookConfig,
+  type LifecycleHookEvent,
   type PermissionAction,
   type PermissionEffect,
   type PermissionRule,
@@ -39,6 +41,7 @@ import { YamlConfigView } from './YamlConfigView';
 import { KineticSlashes } from './LlameroMark';
 import { ProvidersPanel } from './ProvidersPanel';
 import { NetworkView } from './NetworkView';
+import { WebServerControlCard } from './WebServerControlCard';
 import { PillSwitch } from './ui/PillSwitch';
 import type { OAuthStateSnapshot } from '../../shared/oauthTypes';
 import type { NetworkStateSnapshot } from '../../shared/networkTypes';
@@ -177,6 +180,12 @@ export function SettingsView({
   const [ruleResource, setRuleResource] = useState('');
   const [ruleEffect, setRuleEffect] = useState<PermissionEffect>('ask');
 
+  // Lifecycle hook form state
+  const [hookEvent, setHookEvent] = useState<LifecycleHookEvent>('PostToolUse');
+  const [hookMatcher, setHookMatcher] = useState('*');
+  const [hookCommand, setHookCommand] = useState('');
+  const [hookDesc, setHookDesc] = useState('');
+
   // Custom sub-agent form state
   const [agentName, setAgentName] = useState('');
   const [agentDesc, setAgentDesc] = useState('');
@@ -290,6 +299,44 @@ export function SettingsView({
   const handleDeleteSlashCommand = async (id: string) => {
     await onUpdateHarnessConfig({
       slashCommands: harnessConfig.slashCommands.filter((c) => c.id !== id),
+    });
+  };
+
+  const handleAddHook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!hookCommand.trim()) return;
+    const nextHook: LifecycleHookConfig = {
+      id: `hook-${Date.now().toString(36)}`,
+      event: hookEvent,
+      matcher:
+        hookEvent === 'PreToolUse' || hookEvent === 'PostToolUse'
+          ? hookMatcher.trim() || '*'
+          : undefined,
+      command: hookCommand.trim(),
+      description: hookDesc.trim() || undefined,
+      enabled: true,
+    };
+    setSaving(true);
+    try {
+      await onUpdateHarnessConfig({
+        hooks: [...(harnessConfig.hooks || []), nextHook],
+      });
+      setHookCommand('');
+      setHookDesc('');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleHook = async (id: string, enabled: boolean) => {
+    await onUpdateHarnessConfig({
+      hooks: (harnessConfig.hooks || []).map((h) => (h.id === id ? { ...h, enabled } : h)),
+    });
+  };
+
+  const handleDeleteHook = async (id: string) => {
+    await onUpdateHarnessConfig({
+      hooks: (harnessConfig.hooks || []).filter((h) => h.id !== id),
     });
   };
 
@@ -534,12 +581,15 @@ export function SettingsView({
 
       {/* 0b. NETWORK & TUNNELS (WIREGUARD, TOR BRIDGES, VPN) */}
       {activeTab === 'network' && (
-        <NetworkView
-          networkState={networkState || null}
-          onUpdateNetworkState={onUpdateNetworkState || (() => {})}
-          onRefreshNetwork={onRefreshNetwork || (async () => {})}
-          onToast={onToast || (() => {})}
-        />
+        <div className="space-y-5">
+          <WebServerControlCard onToast={onToast} />
+          <NetworkView
+            networkState={networkState || null}
+            onUpdateNetworkState={onUpdateNetworkState || (() => {})}
+            onRefreshNetwork={onRefreshNetwork || (async () => {})}
+            onToast={onToast || (() => {})}
+          />
+        </div>
       )}
 
       {/* 1. APPEARANCE & THEMES */}
@@ -822,6 +872,133 @@ export function SettingsView({
               </div>
             </form>
           </section>
+
+          <section className="space-y-3">
+            <div>
+              <h2 className="kinetic-heading text-sm text-ink flex items-center gap-2">
+                <span>Lifecycle Hooks</span>
+                <KineticSlashes size="xs" />
+              </h2>
+              <p className="text-xs text-ink-muted mt-0.5">
+                Deterministic shell commands persisted in <code className="font-mono">llamero.jsonc</code>.{' '}
+                <code className="font-mono">PreToolUse</code> hooks that exit with code{' '}
+                <code className="font-mono">2</code> block the tool call and return stdout/stderr to the model.
+                Receives <code className="font-mono">LLAMERO_HOOK_EVENT</code>,{' '}
+                <code className="font-mono">LLAMERO_HOOK_TOOL</code>,{' '}
+                <code className="font-mono">LLAMERO_HOOK_ARGS</code>, and{' '}
+                <code className="font-mono">LLAMERO_HOOK_WORKSPACE</code>.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              {(harnessConfig.hooks || []).length === 0 ? (
+                <div className="rounded-sm border border-dashed border-border-subtle bg-surface/50 px-4 py-3 text-xs text-ink-muted">
+                  No lifecycle hooks configured yet. Add a hook below to run formatters, linters, or safety checks automatically.
+                </div>
+              ) : (
+                (harnessConfig.hooks || []).map((hook) => (
+                  <div
+                    key={hook.id}
+                    className="kinetic-card rounded-sm border border-border-subtle bg-surface px-4 py-2.5 flex items-center justify-between gap-3 text-xs overflow-hidden"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2 font-mono flex-wrap">
+                        <Terminal className="h-3.5 w-3.5 text-accent shrink-0" />
+                        <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] font-semibold text-accent-secondary">
+                          {hook.event}
+                        </span>
+                        {hook.matcher && (
+                          <span className="text-[11px] text-ink-muted">match: {hook.matcher}</span>
+                        )}
+                        {hook.description && (
+                          <span className="font-sans text-[11px] text-ink-secondary truncate">
+                            — {hook.description}
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono text-[11px] text-ink truncate pl-5">
+                        {hook.command}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <PillSwitch
+                        variant="inline"
+                        checked={hook.enabled}
+                        ariaLabel={`Toggle hook ${hook.id}`}
+                        onChange={(next) => void handleToggleHook(hook.id, next)}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteHook(hook.id)}
+                        className="p-1 rounded-sm border border-transparent text-ink-muted hover:text-status-err hover:border-status-err hover:bg-elevated transition-colors cursor-pointer"
+                        title="Delete hook"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <form
+              onSubmit={handleAddHook}
+              className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end"
+            >
+              <div className="sm:col-span-3">
+                <label className="block text-[11px] text-ink-muted mb-1">Event</label>
+                <select
+                  value={hookEvent}
+                  onChange={(e) => setHookEvent(e.target.value as LifecycleHookEvent)}
+                  className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                >
+                  <option value="PreToolUse">PreToolUse</option>
+                  <option value="PostToolUse">PostToolUse</option>
+                  <option value="SessionStart">SessionStart</option>
+                  <option value="TurnComplete">TurnComplete</option>
+                </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] text-ink-muted mb-1">Tool Matcher</label>
+                <input
+                  type="text"
+                  value={hookMatcher}
+                  disabled={hookEvent !== 'PreToolUse' && hookEvent !== 'PostToolUse'}
+                  onChange={(e) => setHookMatcher(e.target.value)}
+                  placeholder="e.g. write_file"
+                  className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors disabled:opacity-45"
+                />
+              </div>
+              <div className="sm:col-span-5">
+                <label className="block text-[11px] text-ink-muted mb-1">Shell Command</label>
+                <input
+                  type="text"
+                  value={hookCommand}
+                  onChange={(e) => setHookCommand(e.target.value)}
+                  placeholder="e.g. npx prettier --write ."
+                  className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <button
+                  type="submit"
+                  disabled={saving || !hookCommand.trim()}
+                  className="kinetic-btn w-full bg-accent px-3 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 whitespace-nowrap cursor-pointer"
+                >
+                  Add Hook
+                </button>
+              </div>
+              <div className="sm:col-span-12">
+                <input
+                  type="text"
+                  value={hookDesc}
+                  onChange={(e) => setHookDesc(e.target.value)}
+                  placeholder="Optional description (e.g. Block writes to production configs)"
+                  className="w-full rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none transition-colors"
+                />
+              </div>
+            </form>
+          </section>
         </div>
       )}
 
@@ -1038,13 +1215,16 @@ export function SettingsView({
 
       {/* 5. DAEMON & YAML */}
       {activeTab === 'daemon' && (
-        <YamlConfigView
-          config={config}
-          rawYaml={rawYaml}
-          hostInfo={hostInfo}
-          onSaveRawYaml={onSaveRawYaml}
-          onUpdateSettings={onUpdateSettings}
-        />
+        <div className="space-y-5">
+          <WebServerControlCard onToast={onToast} />
+          <YamlConfigView
+            config={config}
+            rawYaml={rawYaml}
+            hostInfo={hostInfo}
+            onSaveRawYaml={onSaveRawYaml}
+            onUpdateSettings={onUpdateSettings}
+          />
+        </div>
       )}
     </div>
   );

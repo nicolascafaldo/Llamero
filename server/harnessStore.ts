@@ -328,6 +328,7 @@ export function reloadExtensionsIntoConfig(config: HarnessConfig): HarnessConfig
     customTools: scanCustomToolsFromDir(paths.toolsDir),
     disabledTools:
       jsonc.disabledTools !== undefined ? jsonc.disabledTools : config.disabledTools,
+    hooks: jsonc.hooks !== undefined ? jsonc.hooks : config.hooks || [],
   };
 }
 
@@ -494,6 +495,7 @@ export function saveHarnessConfig(
     syncMcps?: boolean;
     syncPlugins?: boolean;
     syncDisabledTools?: boolean;
+    syncHooks?: boolean;
   }
 ): HarnessConfig {
   ensureStateDirs();
@@ -506,11 +508,12 @@ export function saveHarnessConfig(
     if (opts?.syncPlugins) {
       syncSlashPluginsToDir(extPaths.pluginsDir, config.slashCommands || []);
     }
-    if (opts?.syncMcps || opts?.syncPlugins || opts?.syncDisabledTools) {
+    if (opts?.syncMcps || opts?.syncPlugins || opts?.syncDisabledTools || opts?.syncHooks) {
       writeLlameroJsonc(extPaths.configFile, {
         mcp: config.mcpServers || {},
         plugins: config.slashCommands || [],
         disabledTools: config.disabledTools || [],
+        ...(opts?.syncHooks ? { hooks: config.hooks || [] } : {}),
       });
     }
   }
@@ -625,7 +628,7 @@ export function deleteSessionFromDisk(sessionId: string): void {
 }
 
 /**
- * Simple glob matcher supporting `*` and `**` for OpenCode permission resources.
+ * Simple glob matcher supporting `*` and `**` for Llamero permission resources.
  */
 function globMatches(pattern: string, value: string): boolean {
   const escaped = pattern
@@ -691,7 +694,7 @@ const SAFE_AUTO_SHELL_PREFIXES = [
 const SHELL_CHAIN_OR_REDIRECT_PATTERN = /[;&|`<>]|\$\(/;
 
 /**
- * Evaluates OpenCode last-rule-wins permission table combined with Antigravity's
+ * Evaluates Llamero's last-rule-wins permission table combined with Llamero's
  * Terminal Execution Policy (off / auto / turbo) and session-level allow overrides.
  */
 export function evaluatePermission(params: {
@@ -704,7 +707,7 @@ export function evaluatePermission(params: {
   const { action, resource, rules, terminalPolicy, sessionAllowedKeys } = params;
   const normalized = resource.trim();
 
-  // Last matching OpenCode rule wins
+  // Last matching Llamero rule wins
   let effect: PermissionEffect = action === 'read' ? 'allow' : 'ask';
   let matchedRule = 'default';
 
@@ -729,7 +732,7 @@ export function evaluatePermission(params: {
     return { effect: 'allow', matchedRule: 'session-allowed' };
   }
 
-  // Antigravity Terminal Execution Policy modulation
+  // Llamero Terminal Execution Policy modulation
   if (action === 'shell') {
     if (terminalPolicy === 'off') {
       return { effect: 'ask', matchedRule: 'terminalPolicy:off' };

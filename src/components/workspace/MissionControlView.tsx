@@ -84,7 +84,7 @@ export function MissionControlView({
     [personas, personaId]
   );
 
-  // Detect file-write overlap across sessions (Antigravity conflict guardrail)
+  // Detect file-write overlap across sessions (Llamero conflict guardrail)
   const overlappingFiles = useMemo(() => {
     const fileToSessions = new Map<string, string[]>();
     for (const s of sessions) {

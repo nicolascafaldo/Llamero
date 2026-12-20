@@ -61,6 +61,46 @@ import {
   getHostEnvironmentSummary,
   inspectInstalledTargets,
 } from './hostEnvironment.ts';
+import {
+  captureWorkspaceCheckpoint,
+  restoreWorkspaceCheckpoint,
+} from './checkpointService.ts';
+import {
+  findSymbolInWorkspace,
+  generateRepoMap,
+  runQuickFileSyntaxCheck,
+  runWorkspaceDiagnostics,
+} from './codeIntelligenceService.ts';
+import { runLifecycleHooks } from './hooksService.ts';
+
+/**
+ * Resolves total prompt tokens for a turn, including KV-cached prefix tokens.
+ * llama-server reports newly evaluated tokens in `timings.prompt_n` and cached prefix tokens
+ * in `timings.cache_n`; taking the max against `usage.prompt_tokens` ensures cached tokens
+ * are never dropped from context-window accounting.
+ */
+function extractExactPromptTokens(
+  usage?: { prompt_tokens?: number },
+  timings?: { prompt_n?: number; cache_n?: number }
+): number | null {
+  const fromUsage =
+    typeof usage?.prompt_tokens === 'number' && Number.isFinite(usage.prompt_tokens)
+      ? usage.prompt_tokens
+      : null;
+  const hasPromptN =
+    typeof timings?.prompt_n === 'number' && Number.isFinite(timings.prompt_n);
+  const hasCacheN =
+    typeof timings?.cache_n === 'number' && Number.isFinite(timings.cache_n);
+  const fromTimings =
+    hasPromptN || hasCacheN
+      ? (hasPromptN ? timings!.prompt_n! : 0) + (hasCacheN ? timings!.cache_n! : 0)
+      : null;
+
+  if (fromUsage !== null && fromTimings !== null) {
+    return Math.max(fromUsage, fromTimings);
+  }
+  return fromUsage ?? fromTimings;
+}
 
 interface ApprovalResolver {
   approval: PendingApproval;
@@ -297,6 +337,9 @@ function httpPostLocalStream(
           'Content-Type': 'application/json',
           Accept: 'text/event-stream, application/json',
           'Content-Length': Buffer.byteLength(bodyStr),
+          ...(process.env.LLAMERO_DESKTOP_TOKEN
+            ? { 'X-Llamero-Desktop-Token': process.env.LLAMERO_DESKTOP_TOKEN }
+            : {}),
         },
       },
       (res) => {
@@ -865,6 +908,7 @@ export class AgentOrchestrator extends EventEmitter {
       syncMcps: patch.mcpServers !== undefined,
       syncPlugins: patch.slashCommands !== undefined,
       syncDisabledTools: patch.disabledTools !== undefined,
+      syncHooks: patch.hooks !== undefined,
     });
     if (patch.autoCompact !== undefined) {
       for (const s of this.sessions.values()) {
@@ -1088,6 +1132,13 @@ export class AgentOrchestrator extends EventEmitter {
       });
     }
     this.emit('session-update', session);
+    if (this.config.hooks && this.config.hooks.some((h) => h.enabled && h.event === 'SessionStart')) {
+      void runLifecycleHooks(this.config.hooks, {
+        event: 'SessionStart',
+        workspacePath: session.workspacePath,
+        sessionId: session.id,
+      }).catch(() => {});
+    }
     return session;
   }
 
@@ -1299,7 +1350,7 @@ export class AgentOrchestrator extends EventEmitter {
   }
 
   /**
-   * OpenCode-style tool output pruning: preserves recent tool outputs up to a protected budget,
+   * Llamero tool output pruning: preserves recent tool outputs up to a protected budget,
    * and trims older bulky completed tool outputs to compact placeholders while keeping arguments & status.
    */
   private pruneOldToolOutputs(
@@ -1645,7 +1696,7 @@ export class AgentOrchestrator extends EventEmitter {
       estimateTokens(session.messages)
     );
 
-    // Phase 1: Prune bulky older tool outputs before summarizing (OpenCode-style prune)
+    // Phase 1: Prune bulky older tool outputs before summarizing (Llamero prune)
     const { prunedCount } = this.pruneOldToolOutputs(messagesToCompact, budget);
 
     const prevStatus = session.status;
@@ -1736,7 +1787,12 @@ export class AgentOrchestrator extends EventEmitter {
 
         const res = await fetch(`http://127.0.0.1:${this.localPort}/v1/chat/completions`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(process.env.LLAMERO_DESKTOP_TOKEN
+              ? { 'X-Llamero-Desktop-Token': process.env.LLAMERO_DESKTOP_TOKEN }
+              : {}),
+          },
           body: JSON.stringify({
             model: modelAlias,
             stream: true,
@@ -1753,11 +1809,11 @@ export class AgentOrchestrator extends EventEmitter {
           if (contentType.includes('application/json')) {
             const payload = (await res.json()) as {
               usage?: { prompt_tokens?: number; completion_tokens?: number };
-              timings?: { prompt_n?: number; predicted_n?: number };
+              timings?: { prompt_n?: number; cache_n?: number; predicted_n?: number };
               choices?: Array<{ message?: { content?: string } }>;
             };
             compactionInputTokens =
-              payload.usage?.prompt_tokens ?? payload.timings?.prompt_n ?? 0;
+              extractExactPromptTokens(payload.usage, payload.timings) ?? 0;
             compactionOutputTokens =
               payload.usage?.completion_tokens ?? payload.timings?.predicted_n ?? 0;
             const content = payload.choices?.[0]?.message?.content;
@@ -1788,13 +1844,12 @@ export class AgentOrchestrator extends EventEmitter {
                 try {
                   const parsed = JSON.parse(dataStr) as {
                     usage?: { prompt_tokens?: number; completion_tokens?: number };
-                    timings?: { prompt_n?: number; predicted_n?: number };
+                    timings?: { prompt_n?: number; cache_n?: number; predicted_n?: number };
                     choices?: Array<{ delta?: { content?: string } }>;
                   };
-                  if (typeof parsed.usage?.prompt_tokens === 'number') {
-                    compactionInputTokens = parsed.usage.prompt_tokens;
-                  } else if (typeof parsed.timings?.prompt_n === 'number') {
-                    compactionInputTokens = parsed.timings.prompt_n;
+                  const promptTok = extractExactPromptTokens(parsed.usage, parsed.timings);
+                  if (promptTok !== null) {
+                    compactionInputTokens = promptTok;
                   }
                   if (typeof parsed.usage?.completion_tokens === 'number') {
                     compactionOutputTokens = parsed.usage.completion_tokens;
@@ -1992,6 +2047,15 @@ export class AgentOrchestrator extends EventEmitter {
       timestamp: Date.now(),
     };
     session.messages.push(userMsg);
+    // Capture automatic pre-turn shadow git checkpoint (zero impact on user's git index/HEAD)
+    if (!session.swarmContext) {
+      try {
+        const cp = captureWorkspaceCheckpoint(session.workspacePath, userMsg.id, text);
+        session.checkpoints = [...(session.checkpoints || []), cp].slice(-30);
+      } catch {
+        // non-fatal
+      }
+    }
     session.status = 'running';
     session.activity = 'Preparing context...';
     session.error = null;
@@ -2008,6 +2072,70 @@ export class AgentOrchestrator extends EventEmitter {
     // Run turn asynchronously so POST returns immediately while SSE streams live progress
     void this.runAgentTurn(session, attachments);
     return session;
+  }
+
+  public rewindSessionToCheckpoint(
+    sessionId: string,
+    checkpointId: string,
+    restoreFiles = true
+  ): {
+    session: AgentSession;
+    restoredPrompt: string;
+    filesRestored: boolean;
+    removedFiles: number;
+    restoredFilesCount: number;
+  } {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error('Session not found.');
+
+    const checkpoints = session.checkpoints || [];
+    const cpIdx = checkpoints.findIndex((c) => c.id === checkpointId || c.messageId === checkpointId);
+    if (cpIdx < 0) {
+      throw new Error('Checkpoint not found in session.');
+    }
+    const cp = checkpoints[cpIdx];
+
+    // Stop any running turn before mutating workspace/messages
+    if (session.status === 'running' || session.status === 'queued' || session.status === 'compacting') {
+      this.stopSession(session.id);
+    }
+
+    let filesRestored = false;
+    let removedFiles = 0;
+    let restoredFilesCount = 0;
+    if (restoreFiles && cp.treeSha) {
+      const res = restoreWorkspaceCheckpoint(session.workspacePath, cp.treeSha);
+      filesRestored = res.restored;
+      removedFiles = res.removedFiles;
+      restoredFilesCount = res.restoredFiles;
+    }
+
+    const msgIdx = session.messages.findIndex((m) => m.id === cp.messageId);
+    const restoredPrompt = msgIdx >= 0 ? session.messages[msgIdx].content : '';
+    if (msgIdx >= 0) {
+      session.messages = session.messages.slice(0, msgIdx);
+    }
+    session.checkpoints = checkpoints.slice(0, cpIdx);
+    session.status = 'idle';
+    session.activity = null;
+    session.error = null;
+    const estCtx = estimateTokens(session.messages);
+    session.tokenEstimate = estCtx;
+    session.usage = {
+      ...session.usage,
+      contextTokens: estCtx,
+    };
+    session.updatedAt = Date.now();
+    saveSessionToDisk(session);
+    this.emit('session-update', session);
+
+    return {
+      session,
+      restoredPrompt,
+      filesRestored,
+      removedFiles,
+      restoredFilesCount,
+    };
   }
 
   private hasCompactableHistory(session: AgentSession, excludeMessageId?: string): boolean {
@@ -2268,6 +2396,66 @@ export class AgentOrchestrator extends EventEmitter {
               },
             },
             required: ['names'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'repo_map',
+          description:
+            'Generate a compact structural symbol map (classes, interfaces, types, exported functions, methods with line numbers) across the workspace or a subdirectory. Use this to orient quickly without reading whole files.',
+          parameters: {
+            type: 'object',
+            properties: {
+              path: {
+                type: 'string',
+                description: 'Optional relative file or subdirectory path (defaults to workspace root)',
+              },
+              max_files: {
+                type: 'number',
+                description: 'Max source files to scan (default 50, max 120)',
+              },
+            },
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'find_symbol',
+          description:
+            'Find definitions and references of a function, class, interface, type, or method across the workspace with exact file:line citations.',
+          parameters: {
+            type: 'object',
+            properties: {
+              name: {
+                type: 'string',
+                description: 'Exact symbol name to locate',
+              },
+              path: {
+                type: 'string',
+                description: 'Optional relative subdirectory to scope the search',
+              },
+            },
+            required: ['name'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'get_diagnostics',
+          description:
+            'Run fast language diagnostics (tsc --noEmit, python py_compile/ruff, cargo check, go vet) on the workspace or a specific file and return structured file:line errors.',
+          parameters: {
+            type: 'object',
+            properties: {
+              path: {
+                type: 'string',
+                description: 'Optional relative file or directory path to filter diagnostics',
+              },
+            },
           },
         },
       },
@@ -2588,18 +2776,28 @@ export class AgentOrchestrator extends EventEmitter {
     const host = getHostEnvironmentSummary();
     const wsOrientation = getWorkspaceOrientationSummary(workspacePath);
     const lines: string[] = [
-      '## Host & Workspace',
-      `- OS: ${host.osName} (${host.arch}) | Home: ${host.homeDir} | Shell: ${host.shell}`,
-      ...(host.packageManagers.length > 0
-        ? [`- Package Managers: ${host.packageManagers.join(', ')}`]
+      '## Host & Workspace Environment',
+      `- OS: ${host.osName} (${host.arch}) | Display: ${host.displayServer} | Home: ${host.homeDir} | Shell: ${host.shell}`,
+      ...(host.osPackageManagers.length > 0
+        ? [`- OS Package Managers: ${host.osPackageManagers.join(', ')}`]
+        : []),
+      ...(host.appPackageManagers.length > 0
+        ? [`- Desktop App Managers: ${host.appPackageManagers.join(', ')}`]
+        : []),
+      ...(host.languageManagers.length > 0
+        ? [`- Language Package Managers: ${host.languageManagers.join(', ')}`]
+        : []),
+      ...(host.containerRuntimes.length > 0
+        ? [`- Container Runtimes: ${host.containerRuntimes.join(', ')}`]
         : []),
       ...(host.runtimes.length > 0 ? [`- Core CLIs: ${host.runtimes.join(', ')}`] : []),
       ...(wsOrientation ? wsOrientation.split('\n').map((l) => `- ${l}`) : []),
       '',
-      '## Verification & Navigation Rules',
+      '## Package & Environment Disambiguation Rules',
+      ...host.packageManagerGuide.map((rule) => `- ${rule}`),
       '- Never claim a file, app, binary, package, library, or MCP server is missing without checking first.',
-      '- Navigate files with `find_files`, `list_files`, `search_files`, and `read_file` (with `start_line`/`end_line`).',
-      '- Verify installed apps, CLIs, OS packages, Flatpaks, Python/Node packages, or native libraries via `check_installed` before claiming anything is not installed.',
+      '- Always call `check_installed` first to verify installed software — it automatically inspects PATH binaries, OS packages (`rpm`/`dpkg`/`pacman`/`brew`), Flatpaks, Snaps, standalone `/opt` & AppImage installs, `.desktop` app launchers, Python venvs, Node `node_modules` / global npm, and native libraries in one call.',
+      '- Navigate workspace files with `find_files`, `list_files`, `search_files`, and `read_file` (with `start_line`/`end_line`).',
     ];
 
     // Keep skills compact (names only) — full instructions load on demand via `use_skill`
@@ -2848,7 +3046,7 @@ export class AgentOrchestrator extends EventEmitter {
               const payload = JSON.parse(rawJson) as {
                 error?: { message?: string } | string;
                 usage?: { prompt_tokens?: number; completion_tokens?: number };
-                timings?: { prompt_n?: number; predicted_n?: number };
+                timings?: { prompt_n?: number; cache_n?: number; predicted_n?: number };
                 choices?: Array<{
                   text?: string | null;
                   message?: {
@@ -2881,10 +3079,9 @@ export class AgentOrchestrator extends EventEmitter {
                   throw new Error(errMsg);
                 }
               } else {
-                if (typeof payload.usage?.prompt_tokens === 'number') {
-                  exactInputTokens = payload.usage.prompt_tokens;
-                } else if (typeof payload.timings?.prompt_n === 'number') {
-                  exactInputTokens = payload.timings.prompt_n;
+                const promptTok = extractExactPromptTokens(payload.usage, payload.timings);
+                if (promptTok !== null) {
+                  exactInputTokens = promptTok;
                 }
                 if (typeof payload.usage?.completion_tokens === 'number') {
                   exactOutputTokens = payload.usage.completion_tokens;
@@ -2957,6 +3154,7 @@ export class AgentOrchestrator extends EventEmitter {
                   };
                   timings?: {
                     prompt_n?: number;
+                    cache_n?: number;
                     predicted_n?: number;
                   };
                   choices?: Array<{
@@ -3009,10 +3207,9 @@ export class AgentOrchestrator extends EventEmitter {
                   }
                   throw new Error(errMsg);
                 }
-                if (typeof parsed.usage?.prompt_tokens === 'number') {
-                  exactInputTokens = parsed.usage.prompt_tokens;
-                } else if (typeof parsed.timings?.prompt_n === 'number') {
-                  exactInputTokens = parsed.timings.prompt_n;
+                const promptTok = extractExactPromptTokens(parsed.usage, parsed.timings);
+                if (promptTok !== null) {
+                  exactInputTokens = promptTok;
                 }
                 if (typeof parsed.usage?.completion_tokens === 'number') {
                   exactOutputTokens = parsed.usage.completion_tokens;
@@ -3362,7 +3559,7 @@ export class AgentOrchestrator extends EventEmitter {
           break;
         }
 
-        // Mid-turn OpenCode auto-compaction: prune old tool outputs first, then compact with LLM if over threshold
+        // Mid-turn Llamero auto-compaction: prune old tool outputs first, then compact with LLM if over threshold
         budget = this.refreshSessionBudget(session);
         if (
           budget.autoCompactEnabled &&
@@ -3439,13 +3636,21 @@ export class AgentOrchestrator extends EventEmitter {
         aborted: controller.signal.aborted,
         usage: session.usage,
       });
+      if (this.config.hooks && this.config.hooks.some((h) => h.enabled && h.event === 'TurnComplete')) {
+        void runLifecycleHooks(this.config.hooks, {
+          event: 'TurnComplete',
+          workspacePath: session.workspacePath,
+          sessionId: session.id,
+          turnStatus: controller.signal.aborted ? 'aborted' : session.status,
+        }).catch(() => {});
+      }
     }
   }
 
   /**
    * Deterministic real-workspace workflow when llama-server binary is not installed yet
    * (local subprocess harness mode). Actually reads real workspace files, exercises
-   * OpenCode permission rules, updates Antigravity artifacts, and streams via the
+   * Llamero permission rules, updates Llamero artifacts, and streams via the
    * local harness /v1/chat/completions endpoint.
    */
   private async runLocalHarnessTurn(
@@ -3455,47 +3660,47 @@ export class AgentOrchestrator extends EventEmitter {
   ): Promise<void> {
     let holdsGpuSlot = false;
     holdsGpuSlot = await this.acquireGpuSlot(session, session.modelAlias, signal);
-    session.status = 'running';
-    this.emit('session-update', session);
-
-    const lastUser = [...session.messages].reverse().find((m) => m.role === 'user');
-    let budget = this.refreshSessionBudget(session);
-    const preHarnessTokens = Math.max(
-      session.usage?.contextTokens || 0,
-      estimateTokens(session.messages)
-    );
-    if (
-      budget.autoCompactEnabled &&
-      preHarnessTokens >= budget.autoCompactThresholdTokens &&
-      this.hasCompactableHistory(session, lastUser?.id) &&
-      !signal.aborted
-    ) {
-      await this.compactSession(session.id, {
-        trigger: 'auto',
-        preserveTrailingMessageId: lastUser?.id,
-        holdGpuSlot: true,
-        signal,
-      });
-      budget = this.refreshSessionBudget(session);
-      session.status = 'running';
-    }
-
-    const prompt = lastUser?.content || '';
-    const activePersona = this.resolvePersonaProfile(session.personaId);
-    const assistantMsg: AgentMessage = {
-      id: makeId('msg'),
-      role: 'assistant',
-      content: '',
-      agentId: session.mode,
-      personaId: activePersona?.id ?? null,
-      modelAlias: session.modelAlias,
-      toolCalls: [],
-      timestamp: Date.now(),
-    };
-    session.messages.push(assistantMsg);
-    this.emit('session-update', session);
-
     try {
+      session.status = 'running';
+      this.emit('session-update', session);
+
+      const lastUser = [...session.messages].reverse().find((m) => m.role === 'user');
+      let budget = this.refreshSessionBudget(session);
+      const preHarnessTokens = Math.max(
+        session.usage?.contextTokens || 0,
+        estimateTokens(session.messages)
+      );
+      if (
+        budget.autoCompactEnabled &&
+        preHarnessTokens >= budget.autoCompactThresholdTokens &&
+        this.hasCompactableHistory(session, lastUser?.id) &&
+        !signal.aborted
+      ) {
+        await this.compactSession(session.id, {
+          trigger: 'auto',
+          preserveTrailingMessageId: lastUser?.id,
+          holdGpuSlot: true,
+          signal,
+        });
+        budget = this.refreshSessionBudget(session);
+        session.status = 'running';
+      }
+
+      const prompt = lastUser?.content || '';
+      const activePersona = this.resolvePersonaProfile(session.personaId);
+      const assistantMsg: AgentMessage = {
+        id: makeId('msg'),
+        role: 'assistant',
+        content: '',
+        agentId: session.mode,
+        personaId: activePersona?.id ?? null,
+        modelAlias: session.modelAlias,
+        toolCalls: [],
+        timestamp: Date.now(),
+      };
+      session.messages.push(assistantMsg);
+      this.emit('session-update', session);
+
       // 1. Always inspect the real local workspace first
       await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'list-files', {});
 
@@ -3666,7 +3871,12 @@ export class AgentOrchestrator extends EventEmitter {
 
       const res = await fetch(`http://127.0.0.1:${this.localPort}/v1/chat/completions`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(process.env.LLAMERO_DESKTOP_TOKEN
+            ? { 'X-Llamero-Desktop-Token': process.env.LLAMERO_DESKTOP_TOKEN }
+            : {}),
+        },
         body: JSON.stringify({
           model: session.modelAlias,
           stream: true,
@@ -3697,13 +3907,12 @@ export class AgentOrchestrator extends EventEmitter {
             try {
               const parsed = JSON.parse(payload) as {
                 usage?: { prompt_tokens?: number; completion_tokens?: number };
-                timings?: { prompt_n?: number; predicted_n?: number };
+                timings?: { prompt_n?: number; cache_n?: number; predicted_n?: number };
                 choices?: Array<{ delta?: { content?: string } }>;
               };
-              if (typeof parsed.usage?.prompt_tokens === 'number') {
-                exactInputTokens = parsed.usage.prompt_tokens;
-              } else if (typeof parsed.timings?.prompt_n === 'number') {
-                exactInputTokens = parsed.timings.prompt_n;
+              const promptTok = extractExactPromptTokens(parsed.usage, parsed.timings);
+              if (promptTok !== null) {
+                exactInputTokens = promptTok;
               }
               if (typeof parsed.usage?.completion_tokens === 'number') {
                 exactOutputTokens = parsed.usage.completion_tokens;
@@ -3813,7 +4022,7 @@ export class AgentOrchestrator extends EventEmitter {
     const normKebab = normalizeUniversalName(rawTrimmed, rawTrimmed);
     const normSnake = toSnakeToolName(rawTrimmed);
 
-    // 1. Built-in tool canonicalization + standard cross-harness aliases (OpenCode, Claude Code, LM Studio, llama.cpp)
+    // 1. Built-in tool canonicalization + standard cross-client aliases (Llamero, llama.cpp)
     const builtinAliasMap: Record<string, { key: string; label: string }> = {
       list_files: { key: 'list-files', label: 'list_files' },
       list_dir: { key: 'list-files', label: 'list_files' },
@@ -3832,6 +4041,12 @@ export class AgentOrchestrator extends EventEmitter {
       rg: { key: 'search-files', label: 'search_files' },
       find_in_files: { key: 'search-files', label: 'search_files' },
       check_installed: { key: 'check-installed', label: 'check_installed' },
+      repo_map: { key: 'repo-map', label: 'repo_map' },
+      symbol_map: { key: 'repo-map', label: 'repo_map' },
+      find_symbol: { key: 'find-symbol', label: 'find_symbol' },
+      goto_definition: { key: 'find-symbol', label: 'find_symbol' },
+      get_diagnostics: { key: 'get-diagnostics', label: 'get_diagnostics' },
+      diagnostics: { key: 'get-diagnostics', label: 'get_diagnostics' },
       inspect_environment: { key: 'check-installed', label: 'check_installed' },
       check_environment: { key: 'check-installed', label: 'check_installed' },
       verify_installed: { key: 'check-installed', label: 'check_installed' },
@@ -4019,19 +4234,40 @@ export class AgentOrchestrator extends EventEmitter {
     assistantMsg.toolCalls = assistantMsg.toolCalls || [];
     assistantMsg.toolCalls.push(rec);
 
-    // Defense-in-depth: read-only Verifier role in a Swarm cannot edit workspace files or publish mutating artifacts
+    // Defense-in-depth: read-only Verifier role in a Swarm cannot edit workspace files, publish mutating artifacts, or invoke MCP/custom script tools
     if (
       session.swarmContext?.role === 'verifier' &&
       (resolved.canonicalKey === 'write-file' ||
         resolved.canonicalKey === 'patch-file' ||
         resolved.canonicalKey === 'save-implementation-plan' ||
-        resolved.canonicalKey === 'save-walkthrough')
+        resolved.canonicalKey === 'save-walkthrough' ||
+        Boolean(resolved.mcpTool) ||
+        resolved.sourceKind === 'mcp' ||
+        Boolean(resolved.customTool))
     ) {
       rec.status = 'denied';
       rec.output =
-        'Blocked: Verifier swarm agents are strictly read-only on files. Report issues to the board via post_message instead.';
+        'Blocked: Verifier swarm agents are strictly read-only on files and cannot invoke MCP or custom tools. Report issues to the board via post_message instead.';
       this.emit('session-update', session);
       return rec;
+    }
+
+    // Declarative PreToolUse lifecycle hooks (exit code 2 blocks tool execution)
+    if (this.config.hooks && this.config.hooks.length > 0) {
+      const preHook = await runLifecycleHooks(this.config.hooks, {
+        event: 'PreToolUse',
+        workspacePath: session.workspacePath,
+        sessionId: session.id,
+        toolName,
+        canonicalKey: resolved.canonicalKey,
+        toolArgs: args,
+      });
+      if (preHook.blocked) {
+        rec.status = 'denied';
+        rec.output = preHook.blockReason || 'Blocked by PreToolUse hook.';
+        this.emit('session-update', session);
+        return rec;
+      }
     }
 
     const permTarget = this.mapToolToPermission(resolved, args);
@@ -4296,6 +4532,17 @@ export class AgentOrchestrator extends EventEmitter {
               .join('\n');
           }
         }
+      } else if (key === 'repo-map') {
+        const subPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : undefined;
+        const maxFiles = typeof args.max_files === 'number' ? args.max_files : undefined;
+        rec.output = generateRepoMap(session.workspacePath, { subPath, maxFiles });
+      } else if (key === 'find-symbol') {
+        const symName = String(args.name || args.symbol || args.query || '').trim();
+        const subPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : undefined;
+        rec.output = findSymbolInWorkspace(session.workspacePath, symName, { subPath });
+      } else if (key === 'get-diagnostics') {
+        const subPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : undefined;
+        rec.output = runWorkspaceDiagnostics(session.workspacePath, { subPath });
       } else if (key === 'write-file') {
         const res = writeWorkspaceFile(
           session.workspacePath,
@@ -4306,7 +4553,10 @@ export class AgentOrchestrator extends EventEmitter {
           session.touchedFiles.push(res.relativePath);
         }
         rec.diffPreview = res.diffPreview;
-        rec.output = `${res.created ? 'Created' : 'Updated'} ${res.relativePath}`;
+        const quickDiag = runQuickFileSyntaxCheck(session.workspacePath, res.relativePath);
+        rec.output = quickDiag
+          ? `${res.created ? 'Created' : 'Updated'} ${res.relativePath}\n\n[Post-Edit Diagnostics]\n${quickDiag}`
+          : `${res.created ? 'Created' : 'Updated'} ${res.relativePath}`;
       } else if (key === 'patch-file') {
         const oldStr = String(args.oldText ?? args.old_text ?? args.old_string ?? '');
         const newStr = String(args.newText ?? args.new_text ?? args.new_string ?? '');
@@ -4315,7 +4565,10 @@ export class AgentOrchestrator extends EventEmitter {
           session.touchedFiles.push(res.relativePath);
         }
         rec.diffPreview = res.diffPreview;
-        rec.output = `Patched ${res.relativePath}`;
+        const quickDiag = runQuickFileSyntaxCheck(session.workspacePath, res.relativePath);
+        rec.output = quickDiag
+          ? `Patched ${res.relativePath}\n\n[Post-Edit Diagnostics]\n${quickDiag}`
+          : `Patched ${res.relativePath}`;
       } else if (key === 'run-command') {
         const cmd = String(args.command || args.cmd || '');
         const res = await runWorkspaceShellCommand(session.workspacePath, cmd, 30000, signal);
@@ -4492,6 +4745,24 @@ export class AgentOrchestrator extends EventEmitter {
         throw new Error(
           `Unknown tool "${toolName}". Check the Tooling Reference in the system prompt for exact tool, skill, or MCP names.`
         );
+      }
+
+      if (this.config.hooks && this.config.hooks.some((h) => h.enabled && h.event === 'PostToolUse')) {
+        const postHookRes = await runLifecycleHooks(this.config.hooks, {
+          event: 'PostToolUse',
+          workspacePath: session.workspacePath,
+          sessionId: session.id,
+          toolName,
+          canonicalKey: key,
+          toolArgs: args,
+          toolStatus: 'completed',
+        });
+        const hookNotes = postHookRes.outputs
+          .filter((o) => o.output.trim().length > 0 || o.exitCode !== 0)
+          .map((o) => `[Hook ${o.hookId} (exit ${o.exitCode})]\n${o.output || '(no output)'}`);
+        if (hookNotes.length > 0) {
+          rec.output = `${rec.output || ''}\n\n${hookNotes.join('\n\n')}`.trim();
+        }
       }
 
       rec.status = 'completed';

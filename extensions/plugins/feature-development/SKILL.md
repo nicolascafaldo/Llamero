@@ -5,7 +5,7 @@ description: "End-to-end feature development workflow: explore the codebase, des
 
 # feature-development
 
-> Staged port from `SAMPLE/code-development/feature-dev`, genericised (vendor names replaced). Verify paths/commands against OpenCode before relying on details; supporting source material is under `references/` where present.
+> Staged port from `SAMPLE/code-development/feature-dev`, genericised (vendor names replaced). Verify paths/commands against Llamero before relying on details; supporting source material is under `references/` where present.
 
 # Feature Development
 

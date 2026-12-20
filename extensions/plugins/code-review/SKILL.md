@@ -5,7 +5,7 @@ description: "Review a pull request or diff with multiple specialised passes and
 
 # code-review
 
-> Staged port from `SAMPLE/review-tools/code-review`, genericised (vendor names replaced). Verify paths/commands against OpenCode before relying on details; supporting source material is under `references/` where present.
+> Staged port from `SAMPLE/review-tools/code-review`, genericised (vendor names replaced). Verify paths/commands against Llamero before relying on details; supporting source material is under `references/` where present.
 
 Provide a code review for the given pull request.
 

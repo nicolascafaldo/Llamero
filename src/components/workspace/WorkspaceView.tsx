@@ -396,6 +396,79 @@ export function WorkspaceView({
     () => harnessConfig.workspacePrefs?.workbenchOpen ?? true
   );
   const [workbenchTab, setWorkbenchTab] = useState<RightTab>('files');
+  const [customWorkbenchWidth, setCustomWorkbenchWidth] = useState<number | null>(() => {
+    try {
+      const saved = window.localStorage.getItem('llamero-workbench-width');
+      if (saved) {
+        const parsed = Number.parseInt(saved, 10);
+        if (Number.isFinite(parsed) && parsed >= 320 && parsed <= 1600) return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  });
+  const [resizingWorkbench, setResizingWorkbench] = useState(false);
+  const workbenchWidthRef = useRef<number>(440);
+
+  const clampWorkbenchWidth = (raw: number): number => {
+    const viewport = typeof window !== 'undefined' ? window.innerWidth : 1440;
+    const maxW = Math.max(520, Math.min(1400, Math.round(viewport * 0.78)));
+    return Math.max(320, Math.min(maxW, Math.round(raw)));
+  };
+
+  const effectiveWorkbenchWidth = clampWorkbenchWidth(
+    customWorkbenchWidth ??
+      (workbenchTab === 'browser'
+        ? Math.min(720, Math.round((typeof window !== 'undefined' ? window.innerWidth : 1440) * 0.48))
+        : workbenchTab === 'swarm'
+          ? 480
+          : 430)
+  );
+  workbenchWidthRef.current = effectiveWorkbenchWidth;
+
+  const startWorkbenchResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = workbenchWidthRef.current;
+    setResizingWorkbench(true);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: PointerEvent) => {
+      const delta = startX - ev.clientX;
+      const next = clampWorkbenchWidth(startWidth + delta);
+      workbenchWidthRef.current = next;
+      setCustomWorkbenchWidth(next);
+    };
+
+    const onUp = () => {
+      setResizingWorkbench(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      try {
+        window.localStorage.setItem('llamero-workbench-width', String(workbenchWidthRef.current));
+      } catch {
+        // ignore
+      }
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const resetWorkbenchWidth = () => {
+    setCustomWorkbenchWidth(null);
+    try {
+      window.localStorage.removeItem('llamero-workbench-width');
+    } catch {
+      // ignore
+    }
+  };
   const [sessionsDrawerOpen, setSessionsDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<HarnessDrawerTab | null>(null);
   const [modelActionBusy, setModelActionBusy] = useState(false);
@@ -414,6 +487,8 @@ export function WorkspaceView({
   const [attachments, setAttachments] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
   const [compactingManual, setCompactingManual] = useState(false);
+  const [rewindingCheckpointId, setRewindingCheckpointId] = useState<string | null>(null);
+  const [confirmRewindMsgId, setConfirmRewindMsgId] = useState<string | null>(null);
   const [showCompactedHistory, setShowCompactedHistory] = useState(false);
   const [usagePopoverOpen, setUsagePopoverOpen] = useState(false);
   const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
@@ -561,6 +636,47 @@ export function WorkspaceView({
     void refreshWorkspace();
   }, [refreshWorkspace]);
 
+  const checkpointByMessageId = useMemo(() => {
+    const map = new Map<string, NonNullable<AgentSession['checkpoints']>[number]>();
+    for (const cp of activeSession?.checkpoints || []) {
+      map.set(cp.messageId, cp);
+    }
+    return map;
+  }, [activeSession?.checkpoints]);
+
+  const handleRewindCheckpoint = useCallback(
+    async (checkpointId: string, restoreFiles: boolean) => {
+      if (!activeSession) return;
+      setRewindingCheckpointId(checkpointId);
+      try {
+        const res = await fetch(`/api/sessions/${activeSession.id}/rewind`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ checkpointId, restoreFiles }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Rewind failed');
+        }
+        if (typeof data.restoredPrompt === 'string' && data.restoredPrompt.trim()) {
+          setInput(data.restoredPrompt);
+        }
+        setConfirmRewindMsgId(null);
+        await refreshWorkspace();
+        onToast(
+          data.filesRestored
+            ? `Rewound chat & workspace (${data.removedFiles || 0} new file${data.removedFiles === 1 ? '' : 's'} removed)`
+            : 'Rewound chat to checkpoint'
+        );
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : 'Rewind failed', 'error');
+      } finally {
+        setRewindingCheckpointId(null);
+      }
+    },
+    [activeSession, onToast, refreshWorkspace]
+  );
+
   const prevStatusRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (
@@ -695,34 +811,61 @@ export function WorkspaceView({
       };
     }
     const localModel = daemonConfig.models[activeModelAlias];
+    const rawParallel = localModel?.llamaArgs.parallel;
+    const parallelSlots =
+      typeof rawParallel === 'number' && Number.isFinite(rawParallel)
+        ? rawParallel < 0
+          ? 4
+          : Math.max(1, Math.min(32, Math.floor(rawParallel)))
+        : 1;
+    const runtimeCtx =
+      daemonStatus.activeAlias === activeModelAlias &&
+      daemonStatus.activeRuntimeCtxSize &&
+      daemonStatus.activeRuntimeCtxSize >= 256
+        ? daemonStatus.activeRuntimeCtxSize
+        : null;
+    const baseCtx =
+      daemonStatus.activeAlias === activeModelAlias &&
+      daemonStatus.activeBaseModelCtxSize &&
+      daemonStatus.activeBaseModelCtxSize >= 256
+        ? daemonStatus.activeBaseModelCtxSize
+        : null;
     const configuredCtx = localModel?.llamaArgs.ctxSize && localModel.llamaArgs.ctxSize > 0
       ? localModel.llamaArgs.ctxSize
       : null;
     if (configuredCtx) {
-      const reserve = Math.min(8192, Math.max(1024, Math.floor(configuredCtx * 0.15)));
-      const threshold = Math.max(1024, Math.min(Math.floor(configuredCtx * 0.8), configuredCtx - reserve));
+      const perSlot =
+        parallelSlots > 1 ? Math.max(1024, Math.floor(configuredCtx / parallelSlots)) : configuredCtx;
+      const effectiveMax = runtimeCtx && runtimeCtx < perSlot ? runtimeCtx : perSlot;
+      const reserve = Math.min(8192, Math.max(1024, Math.floor(effectiveMax * 0.15)));
+      const threshold = Math.max(1024, Math.min(Math.floor(effectiveMax * 0.8), effectiveMax - reserve));
       return {
-        maxContextTokens: configuredCtx,
-        baseModelContextTokens:
-          daemonStatus.activeAlias === activeModelAlias ? daemonStatus.activeBaseModelCtxSize ?? null : null,
+        maxContextTokens: effectiveMax,
+        baseModelContextTokens: baseCtx,
         configuredContextTokens: configuredCtx,
+        parallelSlots,
         source: 'configured' as const,
         autoCompactThresholdTokens: threshold,
-        autoCompactRatio: Number((threshold / configuredCtx).toFixed(3)),
+        autoCompactRatio: Number((threshold / effectiveMax).toFixed(3)),
         autoCompactEnabled,
       };
     }
-    const detectedBase =
-      daemonStatus.activeAlias === activeModelAlias
-        ? daemonStatus.activeBaseModelCtxSize || daemonStatus.activeRuntimeCtxSize || null
-        : null;
-    const maxCtx = detectedBase && detectedBase >= 256 ? detectedBase : 32768;
+    const rawPerSlot =
+      runtimeCtx ??
+      (baseCtx
+        ? parallelSlots > 1
+          ? Math.max(1024, Math.floor(baseCtx / parallelSlots))
+          : baseCtx
+        : null);
+    const detectedBase = baseCtx || runtimeCtx || null;
+    const maxCtx = rawPerSlot && rawPerSlot >= 256 ? rawPerSlot : 32768;
     const threshold = Math.max(1024, Math.floor(maxCtx / 3));
     return {
       maxContextTokens: maxCtx,
       baseModelContextTokens: detectedBase,
       configuredContextTokens: null,
-      source: detectedBase ? ('base_model' as const) : ('fallback' as const),
+      parallelSlots,
+      source: rawPerSlot ? ('base_model' as const) : ('fallback' as const),
       autoCompactThresholdTokens: threshold,
       autoCompactRatio: Number((threshold / maxCtx).toFixed(3)),
       autoCompactEnabled,
@@ -1431,7 +1574,7 @@ export function WorkspaceView({
 
             {/* Full-Height Flush-Right Scrollable Workspace Container (Conversation + Sticky Composer) */}
             <div className="relative z-10 flex-1 overflow-y-auto w-full flex flex-col">
-              {/* Airy OpenCode Conversation Stream */}
+              {/* Airy Llamero Conversation Stream */}
               <div className="flex-1 px-5 sm:px-8 py-6">
                 {!activeSession || activeSession.messages.length === 0 ? (
                   <div className="h-full min-h-[45vh] flex flex-col items-center justify-center text-center max-w-md mx-auto space-y-2.5">
@@ -1564,6 +1707,63 @@ export function WorkspaceView({
                                     )}
                                   </span>
                                   <span className="flex items-center gap-2 tabular-nums shrink-0">
+                                    {msg.role === 'user' &&
+                                      !isActiveBusy &&
+                                      !msg.compactedIntoId &&
+                                      (() => {
+                                        const cp = checkpointByMessageId.get(msg.id);
+                                        if (!cp) return null;
+                                        const isRewinding = rewindingCheckpointId === cp.id;
+                                        if (confirmRewindMsgId === msg.id) {
+                                          return (
+                                            <span className="inline-flex items-center gap-1 rounded border border-border-default bg-canvas px-1.5 py-0.5 text-[10px]">
+                                              {cp.treeSha && (
+                                                <button
+                                                  type="button"
+                                                  disabled={isRewinding}
+                                                  onClick={() => void handleRewindCheckpoint(cp.id, true)}
+                                                  className="rounded px-1.5 py-0.5 font-medium text-accent hover:bg-accent/15 disabled:opacity-50"
+                                                  title="Revert conversation AND restore workspace files to before this prompt"
+                                                >
+                                                  {isRewinding ? 'Rewinding…' : 'Chat + Files'}
+                                                </button>
+                                              )}
+                                              <button
+                                                type="button"
+                                                disabled={isRewinding}
+                                                onClick={() => void handleRewindCheckpoint(cp.id, false)}
+                                                className="rounded px-1.5 py-0.5 text-ink-secondary hover:bg-surface-hover hover:text-ink-primary disabled:opacity-50"
+                                                title="Revert conversation only and keep current files on disk"
+                                              >
+                                                Chat Only
+                                              </button>
+                                              <button
+                                                type="button"
+                                                disabled={isRewinding}
+                                                onClick={() => setConfirmRewindMsgId(null)}
+                                                className="rounded px-1 py-0.5 text-ink-muted hover:text-ink-primary"
+                                              >
+                                                Cancel
+                                              </button>
+                                            </span>
+                                          );
+                                        }
+                                        return (
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmRewindMsgId(msg.id)}
+                                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-ink-muted hover:bg-surface-hover hover:text-accent transition-colors"
+                                            title={
+                                              cp.treeSha
+                                                ? 'Rewind conversation and workspace files to before this prompt'
+                                                : 'Rewind conversation to before this prompt'
+                                            }
+                                          >
+                                            <RotateCcw className="h-3 w-3" />
+                                            <span>Rewind</span>
+                                          </button>
+                                        );
+                                      })()}
                                     {msg.usage && msg.usage.totalTokens > 0 && (
                                       <span
                                         title={
@@ -1763,7 +1963,7 @@ export function WorkspaceView({
                 )}
               </div>
 
-              {/* Sticky Sleek OpenCode Composer (stays pinned inside full-height scroll view) */}
+              {/* Sticky Sleek Llamero Composer (stays pinned inside full-height scroll view) */}
               <div className="sticky bottom-0 z-20 px-5 sm:px-8 pb-5 pt-2 bg-canvas/95 backdrop-blur-xs">
                 <div className="max-w-3xl mx-auto relative space-y-2">
                 {atMatches.length > 0 && (
@@ -2220,12 +2420,52 @@ export function WorkspaceView({
       {/* Right-Hand Workbench (Only other pane visible in Workspace) */}
       {subView === 'session' && workbenchOpen && (
         <div
-          className={`hidden lg:block shrink-0 h-full transition-all ${
-            workbenchTab === 'browser' || workbenchTab === 'swarm'
-              ? 'w-[420px] xl:w-[480px]'
-              : 'w-[390px] xl:w-[430px]'
+          style={{ width: `${effectiveWorkbenchWidth}px` }}
+          className={`hidden lg:flex relative shrink-0 h-full ${
+            resizingWorkbench ? '' : 'transition-[width] duration-150'
           }`}
         >
+          {/* Left-edge drag-to-resize handle */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize right workbench panel"
+            aria-valuenow={effectiveWorkbenchWidth}
+            tabIndex={0}
+            title="Drag to resize · Double-click to reset width"
+            onPointerDown={startWorkbenchResize}
+            onDoubleClick={resetWorkbenchWidth}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                const next = clampWorkbenchWidth(effectiveWorkbenchWidth + 32);
+                setCustomWorkbenchWidth(next);
+                try {
+                  window.localStorage.setItem('llamero-workbench-width', String(next));
+                } catch {}
+              } else if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                const next = clampWorkbenchWidth(effectiveWorkbenchWidth - 32);
+                setCustomWorkbenchWidth(next);
+                try {
+                  window.localStorage.setItem('llamero-workbench-width', String(next));
+                } catch {}
+              } else if (e.key === 'Home') {
+                e.preventDefault();
+                resetWorkbenchWidth();
+              }
+            }}
+            className="group absolute -left-1 top-0 bottom-0 z-30 w-2.5 cursor-col-resize flex items-center justify-center focus:outline-none"
+          >
+            <div
+              className={`h-full w-[2px] transition-colors ${
+                resizingWorkbench
+                  ? 'bg-accent'
+                  : 'bg-transparent group-hover:bg-accent/75 group-focus-visible:bg-accent'
+              }`}
+            />
+          </div>
+          <div className={`w-full h-full min-w-0 ${resizingWorkbench ? 'pointer-events-none select-none' : ''}`}>
           <ArtifactsWorkbench
             session={activeSession}
             daemonConfig={daemonConfig}
@@ -2258,6 +2498,7 @@ export function WorkspaceView({
             onRevertFile={handleRevertFile}
             onToast={onToast}
           />
+          </div>
         </div>
       )}
 

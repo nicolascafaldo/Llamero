@@ -2,7 +2,7 @@
 
 Three modes. A task that touches security/safety, firmware/devices, or
 git/Cloud Run/CAD belongs to one of them, and the agent must **ask the user
-which mode applies before acting** (see `.opencode/skills/mode-router/SKILL.md`,
+which mode applies before acting** (see `extensions/plugins/mode-router/SKILL.md`,
 summarised in `AGENTS.md`). Tasks outside those spaces are General work and
 need no mode question.
 

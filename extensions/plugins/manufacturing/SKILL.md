@@ -5,7 +5,7 @@ description: "Manufacturing operations workflows: production reporting, quoting,
 
 # manufacturing
 
-> Staged port from `SAMPLE/domain-skills/claude-for-manufacturing`, genericised (vendor names replaced). Verify paths/commands against OpenCode before relying on details; supporting source material is under `references/` where present.
+> Staged port from `SAMPLE/domain-skills/claude-for-manufacturing`, genericised (vendor names replaced). Verify paths/commands against Llamero before relying on details; supporting source material is under `references/` where present.
 
 Manufacturing workflows: plant data consolidation, production reports, quoting (RFQ→quote), quality (NCR/CAPA), breakdown diagnosis, supplier management, and onboarding. Shared references and deterministic computes live in `extensions/mcps/manufacturing-computes/`; CAD support note: source CAD skills are Fusion-based — Onshape goes through the vendor MCP under Utilities mode (see `docs/extensions/DECISIONS.md`).
 

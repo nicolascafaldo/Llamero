@@ -5,7 +5,7 @@ description: "Frontend design guidance for UI/UX implementation: layout, visual 
 
 # frontend-design
 
-> Staged port from `SAMPLE/domain-skills/frontend-design`, genericised (vendor names replaced). Verify paths/commands against OpenCode before relying on details; supporting source material is under `references/` where present.
+> Staged port from `SAMPLE/domain-skills/frontend-design`, genericised (vendor names replaced). Verify paths/commands against Llamero before relying on details; supporting source material is under `references/` where present.
 
 # Frontend Design
 

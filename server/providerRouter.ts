@@ -203,7 +203,12 @@ async function proxyAnthropicAsOpenAI(
     const data = (await upstreamRes.json().catch(() => ({}))) as {
       id?: string;
       content?: Array<{ type: string; text?: string }>;
-      usage?: { input_tokens?: number; output_tokens?: number };
+      usage?: {
+        input_tokens?: number;
+        output_tokens?: number;
+        cache_read_input_tokens?: number;
+        cache_creation_input_tokens?: number;
+      };
       error?: { message?: string };
     };
 
@@ -221,10 +226,15 @@ async function proxyAnthropicAsOpenAI(
       .map((c) => c.text)
       .join('');
 
+    const totalPromptTokens =
+      (data.usage?.input_tokens ?? 0) +
+      (data.usage?.cache_read_input_tokens ?? 0) +
+      (data.usage?.cache_creation_input_tokens ?? 0);
+    const totalCompletionTokens = data.usage?.output_tokens ?? 0;
     const usage = {
-      prompt_tokens: data.usage?.input_tokens ?? 0,
-      completion_tokens: data.usage?.output_tokens ?? 0,
-      total_tokens: (data.usage?.input_tokens ?? 0) + (data.usage?.output_tokens ?? 0),
+      prompt_tokens: totalPromptTokens,
+      completion_tokens: totalCompletionTokens,
+      total_tokens: totalPromptTokens + totalCompletionTokens,
     };
 
     if (body.stream) {

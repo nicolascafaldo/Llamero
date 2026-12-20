@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -64,18 +65,49 @@ import {
 } from './server/browserService.ts';
 import { NetworkManager } from './server/networkManager.ts';
 import { SwarmManager } from './server/swarmManager.ts';
+import { StoreService } from './server/storeService.ts';
 import { warmHostEnvironment } from './server/hostEnvironment.ts';
 import type { AgentMode, ArtifactType, HarnessConfig } from './shared/harnessTypes.ts';
 import type { ModelProviderId } from './shared/oauthTypes.ts';
 import type { SwarmLaunchRequest } from './shared/swarmTypes.ts';
+import type { StoreInstallRequest, StoreRegistryConfig } from './shared/storeTypes.ts';
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10) || 3000;
 const HOST = process.env.LLAMAD_HOST || '0.0.0.0';
 const IS_PROD = process.env.NODE_ENV === 'production';
+const DESKTOP_MODE = process.env.LLAMERO_DESKTOP_MODE === '1';
+const DESKTOP_TOKEN = process.env.LLAMERO_DESKTOP_TOKEN || '';
+const DEFAULT_WEB_PORT = Number.parseInt(process.env.LLAMERO_WEB_PORT || '3000', 10) || 3000;
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+
+  // In Desktop Mode, the primary ephemeral port is strictly private to the Electron shell.
+  // Any request arriving on that private port must present the per-launch X-Llamero-Desktop-Token.
+  // The user-facing web server (default :3000) is NOT started until manually toggled on in Settings.
+  if (DESKTOP_MODE && DESKTOP_TOKEN) {
+    app.use((req, res, next) => {
+      if (req.socket.localPort === PORT) {
+        const provided = String(req.headers['x-llamero-desktop-token'] || '');
+        if (!provided || !timingSafeStringEqual(provided, DESKTOP_TOKEN)) {
+          res.status(403).json({
+            error: 'Llamero web server is not started. Enable it in Settings -> Network & Tunnels.',
+          });
+          return;
+        }
+      }
+      next();
+    });
+  }
+
   app.use(express.json({ limit: '32mb' }));
 
   const initialConfig = loadConfigFromDisk();
@@ -105,6 +137,11 @@ async function startServer() {
   const orchestrator = new AgentOrchestrator(lifecycle, mcpManager, PORT, oauthManager);
   const swarmManager = new SwarmManager(orchestrator, lifecycle);
   orchestrator.setSwarmDelegate(swarmManager);
+  const storeService = new StoreService(() => {
+    const diskHarness = loadHarnessConfig();
+    orchestrator.updateConfig({ agents: diskHarness.agents });
+    orchestrator.rescanExtensions();
+  });
   const backendBuilder = new BackendBuilder(
     initialConfig.llamaServerBin,
     initialHarnessCfg.computeBackend
@@ -140,7 +177,13 @@ async function startServer() {
   orchestrator.on('session-update', (session) => broadcastSse('session-update', session));
   orchestrator.on('session-delta', (payload) => broadcastSse('session-delta', payload));
   orchestrator.on('session-deleted', (payload) => broadcastSse('session-deleted', payload));
-  orchestrator.on('harness-config', (cfg) => broadcastSse('harness-config', cfg));
+  orchestrator.on('harness-config', (cfg) => {
+    broadcastSse('harness-config', cfg);
+    broadcastSse(
+      'swarm-update',
+      swarmManager.getSnapshot(cfg.activeWorkspace, lifecycle.getStatus().activeAlias)
+    );
+  });
   orchestrator.on('approvals-update', (list) => broadcastSse('approvals-update', list));
   orchestrator.on('questions-update', (list) => broadcastSse('questions-update', list));
   swarmManager.on('swarm-update', (snapshot) => broadcastSse('swarm-update', snapshot));
@@ -1492,6 +1535,43 @@ async function startServer() {
     }
   });
 
+  app.post('/api/sessions/:id/rewind', async (req, res) => {
+    try {
+      const checkpointId = typeof req.body?.checkpointId === 'string' ? req.body.checkpointId.trim() : '';
+      const restoreFiles = req.body?.restoreFiles !== false;
+      if (!checkpointId) {
+        res.status(400).json({ error: 'checkpointId is required.' });
+        return;
+      }
+      const result = await orchestrator.rewindSessionToCheckpoint(
+        req.params.id,
+        checkpointId,
+        restoreFiles
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Rewind failed.' });
+    }
+  });
+
+  app.get('/api/hooks', (_req, res) => {
+    res.json({ hooks: orchestrator.getConfig().hooks || [] });
+  });
+
+  app.put('/api/hooks', (req, res) => {
+    try {
+      const rawHooks = Array.isArray(req.body?.hooks) ? req.body.hooks : null;
+      if (!rawHooks) {
+        res.status(400).json({ error: 'hooks array is required.' });
+        return;
+      }
+      const updated = orchestrator.updateConfig({ hooks: rawHooks });
+      res.json({ hooks: updated.hooks || [] });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update hooks.' });
+    }
+  });
+
   app.post('/api/sessions/:id/init-agents', (req, res) => {
     try {
       const result = orchestrator.initAgentsMd(req.params.id);
@@ -1943,8 +2023,9 @@ async function startServer() {
       return;
     }
     try {
-      const agent = typeof req.body?.agent === 'string' && req.body.agent.trim() ? req.body.agent.trim() : 'worker';
-      const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+      const rawAgent = typeof req.body?.agent === 'string' ? req.body.agent.trim() : '';
+      const agent = rawAgent.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'worker';
+      const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 64_000) : '';
       if (!prompt) {
         res.status(400).json({ error: 'Worker prompt is required.' });
         return;
@@ -1964,7 +2045,10 @@ async function startServer() {
 
       const upstream = await fetch(`http://127.0.0.1:${PORT}/v1/chat/completions`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(DESKTOP_TOKEN ? { 'X-Llamero-Desktop-Token': DESKTOP_TOKEN } : {}),
+        },
         body: JSON.stringify({
           model: requestedModel,
           stream: false,
@@ -1990,6 +2074,225 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Worker turn failed.' });
     }
+  });
+
+  // =========================================================================
+  // 4b-ter. Community Marketplace API (llamero-store: /api/store/*)
+  // =========================================================================
+
+  app.get('/api/store/catalog', async (req, res) => {
+    try {
+      const force = req.query.refresh === 'true';
+      const catalog = await storeService.getCatalog(force);
+      res.json(catalog);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load store catalog.' });
+    }
+  });
+
+  app.post('/api/store/refresh', async (_req, res) => {
+    try {
+      const catalog = await storeService.getCatalog(true);
+      res.json(catalog);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to refresh store catalog.' });
+    }
+  });
+
+  app.post('/api/store/inspect', async (req, res) => {
+    try {
+      const packageId = typeof req.body?.packageId === 'string' ? req.body.packageId : '';
+      const registryId = typeof req.body?.registryId === 'string' ? req.body.registryId : undefined;
+      if (!packageId.trim()) {
+        res.status(400).json({ error: 'packageId is required.' });
+        return;
+      }
+      const inspection = await storeService.inspectPackage(packageId, registryId);
+      res.json(inspection);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to inspect package.' });
+    }
+  });
+
+  app.post('/api/store/install', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Partial<StoreInstallRequest>;
+      if (typeof body.packageId !== 'string' || !body.packageId.trim()) {
+        res.status(400).json({ error: 'packageId is required.' });
+        return;
+      }
+      const result = await storeService.installPackage({
+        packageId: body.packageId,
+        registryId: typeof body.registryId === 'string' ? body.registryId : undefined,
+        stagingId: typeof body.stagingId === 'string' ? body.stagingId : undefined,
+        enableMcpImmediately: Boolean(body.enableMcpImmediately),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to install package.' });
+    }
+  });
+
+  app.post('/api/store/update/:id', async (req, res) => {
+    try {
+      const result = await storeService.installPackage({
+        packageId: req.params.id,
+        registryId: typeof req.body?.registryId === 'string' ? req.body.registryId : undefined,
+        enableMcpImmediately: Boolean(req.body?.enableMcpImmediately),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update package.' });
+    }
+  });
+
+  app.delete('/api/store/installed/:id', async (req, res) => {
+    try {
+      const catalog = await storeService.uninstallPackage(req.params.id);
+      res.json({ deleted: true, catalog });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to uninstall package.' });
+    }
+  });
+
+  app.get('/api/store/registries', (_req, res) => {
+    res.json({ registries: storeService.listRegistries() });
+  });
+
+  app.put('/api/store/registries', async (req, res) => {
+    try {
+      const list = Array.isArray(req.body?.registries)
+        ? (req.body.registries as StoreRegistryConfig[])
+        : [];
+      const saved = storeService.saveRegistries(list);
+      const catalog = await storeService.getCatalog(true);
+      res.json({ registries: saved, catalog });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save registries.' });
+    }
+  });
+
+  // =========================================================================
+  // 4b-quater. Manual Local Web Server Control (/api/web-server/*)
+  // =========================================================================
+
+  let webHttpServer: http.Server | null = null;
+  let webServerHost: '127.0.0.1' | '0.0.0.0' = DESKTOP_MODE ? '127.0.0.1' : (HOST === '127.0.0.1' ? '127.0.0.1' : '0.0.0.0');
+  let webServerPort: number = DESKTOP_MODE ? DEFAULT_WEB_PORT : PORT;
+  let webServerStartedAt: number | null = DESKTOP_MODE ? null : Date.now();
+  let webServerLastError: string | null = null;
+
+  const getWebServerStatus = () => {
+    const running = DESKTOP_MODE ? Boolean(webHttpServer && webHttpServer.listening) : true;
+    return {
+      desktopMode: DESKTOP_MODE,
+      running,
+      host: webServerHost,
+      port: webServerPort,
+      url: running ? `http://${webServerHost === '0.0.0.0' ? '127.0.0.1' : webServerHost}:${webServerPort}` : null,
+      startedAt: webServerStartedAt,
+      lastError: webServerLastError,
+    };
+  };
+
+  const stopManualWebServer = (): Promise<void> =>
+    new Promise((resolve) => {
+      if (!webHttpServer) {
+        webServerStartedAt = null;
+        resolve();
+        return;
+      }
+      const srv = webHttpServer;
+      webHttpServer = null;
+      webServerStartedAt = null;
+      try {
+        srv.closeAllConnections?.();
+      } catch {
+        // ignore
+      }
+      srv.close(() => resolve());
+    });
+
+  app.get('/api/web-server/status', (_req, res) => {
+    res.json(getWebServerStatus());
+  });
+
+  app.post('/api/web-server/start', async (req, res) => {
+    if (!DESKTOP_MODE) {
+      res.json(getWebServerStatus());
+      return;
+    }
+    try {
+      const requestedHost: '127.0.0.1' | '0.0.0.0' =
+        req.body?.host === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1';
+      const rawPort = Number(req.body?.port ?? webServerPort);
+      const requestedPort =
+        Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
+          ? rawPort
+          : DEFAULT_WEB_PORT;
+
+      if (requestedPort === PORT) {
+        res.status(400).json({ error: 'Requested web server port conflicts with internal desktop port. Choose another port.' });
+        return;
+      }
+
+      if (webHttpServer && webHttpServer.listening) {
+        if (webServerHost === requestedHost && webServerPort === requestedPort) {
+          res.json(getWebServerStatus());
+          return;
+        }
+        await stopManualWebServer();
+      }
+
+      const srv = http.createServer(app);
+      srv.requestTimeout = 0;
+      srv.timeout = 0;
+      srv.keepAliveTimeout = 65_000;
+
+      await new Promise<void>((resolve, reject) => {
+        const onErr = (err: NodeJS.ErrnoException) => {
+          srv.off('listening', onListen);
+          reject(err);
+        };
+        const onListen = () => {
+          srv.off('error', onErr);
+          resolve();
+        };
+        srv.once('error', onErr);
+        srv.once('listening', onListen);
+        srv.listen(requestedPort, requestedHost);
+      });
+
+      webHttpServer = srv;
+      webServerHost = requestedHost;
+      webServerPort = requestedPort;
+      webServerStartedAt = Date.now();
+      webServerLastError = null;
+      const status = getWebServerStatus();
+      lifecycle.addLog('info', 'server', `Manual web server started on http://${requestedHost}:${requestedPort}`);
+      broadcastSse('web-server-update', status);
+      res.json(status);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to start web server.';
+      webServerLastError = msg;
+      res.status(400).json({ error: msg, status: getWebServerStatus() });
+    }
+  });
+
+  app.post('/api/web-server/stop', async (_req, res) => {
+    if (!DESKTOP_MODE) {
+      res.status(400).json({
+        error: 'Llamero was launched in standalone web-server mode. Stop the process directly from your terminal.',
+        status: getWebServerStatus(),
+      });
+      return;
+    }
+    await stopManualWebServer();
+    webServerLastError = null;
+    const status = getWebServerStatus();
+    lifecycle.addLog('info', 'server', 'Manual web server stopped (desktop-only mode).');
+    broadcastSse('web-server-update', status);
+    res.json(status);
   });
 
   // =========================================================================
@@ -2048,7 +2351,11 @@ async function startServer() {
     process.exit(1);
   });
   httpServer.listen(PORT, HOST, () => {
-    console.log(`Llamero listening on http://${HOST}:${PORT}`);
+    if (DESKTOP_MODE) {
+      console.log(`Llamero private desktop bridge ready on 127.0.0.1:${PORT} (web server OFF until started in Settings)`);
+    } else {
+      console.log(`Llamero listening on http://${HOST}:${PORT}`);
+    }
   });
 
   const handleExit = async () => {
@@ -2061,6 +2368,7 @@ async function startServer() {
         }
       }
     }
+    await stopManualWebServer();
     networkManager.shutdown();
     mcpManager.shutdownAll();
     await lifecycle.shutdown();

@@ -5,7 +5,7 @@ description: "Create interactive single-file HTML playgrounds/explorers with vis
 
 # html-playground
 
-> Staged port from `SAMPLE/domain-skills/playground`, genericised (vendor names replaced). Verify paths/commands against OpenCode before relying on details; supporting source material is under `references/` where present.
+> Staged port from `SAMPLE/domain-skills/playground`, genericised (vendor names replaced). Verify paths/commands against Llamero before relying on details; supporting source material is under `references/` where present.
 
 # Playground Builder
 

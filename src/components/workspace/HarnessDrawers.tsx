@@ -329,7 +329,7 @@ export function HarnessDrawers({
               Harness Configuration
             </h2>
             <p className="text-xs text-ink-muted mt-0.5">
-              Local MCP tools, OpenCode permission rules, Antigravity policies, sub-agents, and themes.
+              Local MCP tools, Llamero permission rules, execution policies, sub-agents, and themes.
             </p>
           </div>
           <button
@@ -586,7 +586,7 @@ export function HarnessDrawers({
           {/* 2. POLICIES & PERMISSION RULES TAB */}
           {openTab === 'policies' && (
             <>
-              {/* Antigravity Plan Review Policy */}
+              {/* Llamero Plan Review Policy */}
               <section className="space-y-2.5">
                 <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
                   <KineticSlashes size="xs" />
@@ -617,7 +617,7 @@ export function HarnessDrawers({
                 </div>
               </section>
 
-              {/* Antigravity Terminal Execution Policy */}
+              {/* Llamero Terminal Execution Policy */}
               <section className="space-y-2.5">
                 <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
                   <KineticSlashes size="xs" />
@@ -649,12 +649,12 @@ export function HarnessDrawers({
                 </div>
               </section>
 
-              {/* OpenCode Granular Permission Rules (Last-Rule-Wins) */}
+              {/* Llamero Granular Permission Rules (Last-Rule-Wins) */}
               <section className="space-y-3">
                 <div>
                   <h3 className="kinetic-heading text-sm text-ink flex items-center gap-2">
                     <KineticSlashes size="xs" />
-                    OpenCode Permission Rules
+                    Llamero Permission Rules
                   </h3>
                   <p className="text-xs text-ink-muted mt-0.5">
                     Evaluated top-to-bottom (last matching rule wins). Secret files like <code className="font-mono">*.env*</code> are denied by default.
@@ -1036,7 +1036,7 @@ export function HarnessDrawers({
                   Color Themes (100% Local Offline Palettes)
                 </h3>
                 <p className="text-xs text-ink-muted mt-0.5">
-                  Switch instantly across curated OpenCode and Antigravity themes with bundled local fonts.
+                  Switch instantly across curated Llamero themes with bundled local fonts.
                 </p>
               </div>
 

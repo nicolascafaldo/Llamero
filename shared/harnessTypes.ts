@@ -108,6 +108,27 @@ export const BUILTIN_TOOL_CATALOG: BuiltinToolCatalogItem[] = [
     permissionAction: 'read',
   },
   {
+    name: 'repo-map',
+    category: 'Workspace Read & Search',
+    description: 'Generate a compact symbol map (classes, functions, interfaces, types, exports) across the workspace or a subdirectory.',
+    modes: ['plan', 'build'],
+    permissionAction: 'read',
+  },
+  {
+    name: 'find-symbol',
+    category: 'Workspace Read & Search',
+    description: 'Locate definitions and references of a symbol with exact file:line citations.',
+    modes: ['plan', 'build'],
+    permissionAction: 'read',
+  },
+  {
+    name: 'get-diagnostics',
+    category: 'Workspace Read & Search',
+    description: 'Run fast language diagnostics (tsc, python py_compile/ruff, cargo check, go vet) and return structured file:line errors.',
+    modes: ['plan', 'build'],
+    permissionAction: 'read',
+  },
+  {
     name: 'find-files',
     category: 'Workspace Read & Search',
     description: 'Recursively find files anywhere in the workspace by glob pattern or filename substring.',
@@ -266,6 +287,27 @@ export interface HarnessConfig {
   extensionsPaths?: ExtensionsPaths;
   /** Custom executable tools discovered inside extensions/tools/ */
   customTools?: CustomToolDefinition[];
+  /** Declarative lifecycle hooks loaded from llamero.jsonc */
+  hooks?: LifecycleHookConfig[];
+}
+
+export type LifecycleHookEvent =
+  | 'PreToolUse'
+  | 'PostToolUse'
+  | 'SessionStart'
+  | 'TurnComplete';
+
+export interface LifecycleHookConfig {
+  id: string;
+  event: LifecycleHookEvent;
+  /** Optional tool name glob matcher for PreToolUse / PostToolUse (e.g. 'write_file', 'run_command', '*') */
+  matcher?: string;
+  /** Shell command executed when the event fires */
+  command: string;
+  enabled: boolean;
+  /** Max execution timeout in ms (default 15000, max 60000) */
+  timeoutMs?: number;
+  description?: string;
 }
 
 export interface WorkspaceEntry {
@@ -402,7 +444,7 @@ export interface AgentMessage {
   usage?: TokenUsage;
   timestamp: number;
   compacted?: boolean;
-  /** Detailed metadata for OpenCode-style compaction checkpoint messages */
+  /** Detailed metadata for Llamero compaction checkpoint messages */
   compaction?: CompactionMetadata;
   /** ID of the compaction checkpoint message that archived this earlier message out of the active LLM window */
   compactedIntoId?: string;
@@ -417,6 +459,19 @@ export type SessionStatus =
   | 'awaiting_question'
   | 'awaiting_plan_review'
   | 'error';
+
+export interface SessionCheckpoint {
+  id: string;
+  /** User message ID that started this turn */
+  messageId: string;
+  /** Short preview of the user prompt for this turn */
+  label: string;
+  /** Shadow git tree SHA capturing exact tracked+untracked workspace state before the turn (null if non-git workspace) */
+  treeSha: string | null;
+  workspacePath: string;
+  changedFilesCount: number;
+  timestamp: number;
+}
 
 export interface AgentSession {
   id: string;
@@ -444,6 +499,8 @@ export interface AgentSession {
     worktreePath?: string | null;
   } | null;
   touchedFiles: string[];
+  /** Automatic pre-turn workspace checkpoints for instant rewind */
+  checkpoints?: SessionCheckpoint[];
   /** Transient live stage description while running (e.g. loading model, prefill, thinking, tool call) */
   activity?: string | null;
   error?: string | null;

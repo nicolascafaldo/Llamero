@@ -5,7 +5,7 @@ description: "Comprehensive PR review toolkit: specialised reviewers for comment
 
 # pr-review
 
-> Staged port from `SAMPLE/review-tools/pr-review-toolkit`, genericised (vendor names replaced). Verify paths/commands against OpenCode before relying on details; supporting source material is under `references/` where present.
+> Staged port from `SAMPLE/review-tools/pr-review-toolkit`, genericised (vendor names replaced). Verify paths/commands against Llamero before relying on details; supporting source material is under `references/` where present.
 
 # Comprehensive PR Review
 

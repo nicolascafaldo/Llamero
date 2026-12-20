@@ -16,7 +16,14 @@ export interface HostEnvironmentSummary {
   arch: string;
   homeDir: string;
   shell: string;
+  displayServer: string;
   packageManagers: string[];
+  osPackageManagers: string[];
+  appPackageManagers: string[];
+  languageManagers: string[];
+  containerRuntimes: string[];
+  standaloneAppDirs: string[];
+  packageManagerGuide: string[];
   runtimes: string[];
 }
 
@@ -242,37 +249,23 @@ function detectOsPrettyName(): string {
 export function getHostEnvironmentSummary(): HostEnvironmentSummary {
   if (cachedHostSummary) return cachedHostSummary;
   const env = getEnrichedEnv();
+  const home = os.homedir();
 
-  const pmCandidates = [
-    'dnf',
-    'rpm',
-    'apt',
-    'dpkg',
-    'pacman',
-    'zypper',
-    'nix',
-    'brew',
-    'flatpak',
-    'snap',
-    'npm',
-    'pnpm',
-    'yarn',
-    'pip3',
-    'uv',
-    'cargo',
-  ];
+  const osPmCandidates = ['dnf', 'rpm', 'apt', 'dpkg', 'pacman', 'zypper', 'nix', 'brew'];
+  const appPmCandidates = ['flatpak', 'snap'];
+  const langPmCandidates = ['npm', 'pnpm', 'yarn', 'bun', 'pip3', 'uv', 'cargo'];
+  const containerCandidates = ['docker', 'podman'];
   const runtimeCandidates = [
     'node',
     'python3',
     'git',
     'go',
     'rustc',
+    'java',
     'gcc',
     'clang',
     'cmake',
     'make',
-    'docker',
-    'podman',
     'rg',
     'fd',
     'jq',
@@ -281,14 +274,98 @@ export function getHostEnvironmentSummary(): HostEnvironmentSummary {
     'llama-server',
   ];
 
+  const osPackageManagers = osPmCandidates.filter((b) => Boolean(findBinaryInPath(b, env)));
+  const appPackageManagers = appPmCandidates.filter((b) => Boolean(findBinaryInPath(b, env)));
+  const languageManagers = langPmCandidates.filter((b) => Boolean(findBinaryInPath(b, env)));
+  const containerRuntimes = containerCandidates.filter((b) => Boolean(findBinaryInPath(b, env)));
+  const runtimes = runtimeCandidates.filter((b) => Boolean(findBinaryInPath(b, env)));
+
+  const standaloneCandidates = [
+    '/opt',
+    '/usr/local/bin',
+    path.join(home, '.local', 'bin'),
+    path.join(home, 'bin'),
+    path.join(home, 'Applications'),
+    path.join(home, 'AppImages'),
+    path.join(home, 'Android', 'Sdk'),
+  ];
+  const standaloneAppDirs = standaloneCandidates.filter((dir) => {
+    try {
+      return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+
+  const displayServer =
+    process.platform === 'darwin'
+      ? 'macos-gui'
+      : process.env.WAYLAND_DISPLAY
+        ? 'wayland'
+        : process.env.DISPLAY
+          ? 'x11'
+          : 'headless';
+
+  const packageManagerGuide: string[] = [];
+  if (osPackageManagers.includes('dnf')) {
+    packageManagerGuide.push(
+      'OS packages (Fedora/RHEL): use `dnf` to install/search/remove system packages; `rpm` only queries (`rpm -qa`) or installs local `.rpm` files (never confuse `rpm` with `npm`).'
+    );
+  } else if (osPackageManagers.includes('apt')) {
+    packageManagerGuide.push(
+      'OS packages (Debian/Ubuntu): use `apt` to install/search/remove system packages; `dpkg` only queries (`dpkg -l`) or installs local `.deb` files.'
+    );
+  } else if (osPackageManagers.includes('pacman')) {
+    packageManagerGuide.push(
+      'OS packages (Arch): use `pacman` for system packages (check `pacman -Qs <name>`).'
+    );
+  } else if (osPackageManagers.includes('brew')) {
+    packageManagerGuide.push('OS packages: use `brew` for Homebrew formulae and casks.');
+  }
+  if (appPackageManagers.includes('flatpak') || appPackageManagers.includes('snap')) {
+    const parts: string[] = [];
+    if (appPackageManagers.includes('flatpak')) {
+      parts.push('`flatpak` (`flatpak list --app`, launch via `flatpak run <app-id>`)');
+    }
+    if (appPackageManagers.includes('snap')) {
+      parts.push('`snap` (`snap list`, launch via `snap run <app>`)');
+    }
+    packageManagerGuide.push(
+      `Sandboxed desktop apps: ${parts.join(' and ')} — many GUI apps are installed here instead of OS packages.`
+    );
+  }
+  if (languageManagers.length > 0) {
+    const langParts: string[] = [];
+    const js = languageManagers.filter((m) => ['npm', 'pnpm', 'yarn', 'bun'].includes(m));
+    const py = languageManagers.filter((m) => ['pip3', 'uv'].includes(m));
+    if (js.length > 0) langParts.push(`Node/JS: ${js.join('/')}`);
+    if (py.length > 0) langParts.push(`Python: ${py.join('/')} (prefer workspace .venv if present)`);
+    if (languageManagers.includes('cargo')) langParts.push('Rust: cargo');
+    packageManagerGuide.push(
+      `Language package managers (project/runtime deps only, NOT OS packages): ${langParts.join(' | ')}.`
+    );
+  }
+  if (standaloneAppDirs.length > 0) {
+    packageManagerGuide.push(
+      `Standalone/manual installs & AppImages may live in: ${standaloneAppDirs.join(', ')} or desktop launchers under ~/.local/share/applications and /usr/share/applications.`
+    );
+  }
+
   cachedHostSummary = {
     platform: process.platform,
     osName: detectOsPrettyName(),
     arch: process.arch,
-    homeDir: os.homedir(),
+    homeDir: home,
     shell: process.env.SHELL || '/bin/bash',
-    packageManagers: pmCandidates.filter((b) => Boolean(findBinaryInPath(b, env))),
-    runtimes: runtimeCandidates.filter((b) => Boolean(findBinaryInPath(b, env))),
+    displayServer,
+    packageManagers: [...osPackageManagers, ...appPackageManagers, ...languageManagers],
+    osPackageManagers,
+    appPackageManagers,
+    languageManagers,
+    containerRuntimes,
+    standaloneAppDirs,
+    packageManagerGuide,
+    runtimes,
   };
   return cachedHostSummary;
 }
@@ -619,6 +696,85 @@ print('\\n'.join(found))
             .map((l) => l.trim());
           if (matchedLibs.length > 0) {
             details.push(`Shared library (ldconfig): ${matchedLibs.join('; ')}`);
+          }
+        }
+      }
+    }
+
+    // 6. Standalone installs (/opt, ~/Applications, ~/AppImages, AppImages) & .desktop launchers
+    if (kind === 'any' || kind === 'app' || kind === 'cli') {
+      const home = os.homedir();
+      const standaloneScanDirs = [
+        '/opt',
+        path.join(home, 'Applications'),
+        path.join(home, 'AppImages'),
+        path.join(home, '.local', 'opt'),
+      ];
+      for (const baseDir of standaloneScanDirs) {
+        try {
+          if (!fs.existsSync(baseDir)) continue;
+          const entries = fs.readdirSync(baseDir);
+          for (const entryName of entries) {
+            if (entryName.toLowerCase().includes(lower)) {
+              const full = path.join(baseDir, entryName);
+              locations.push(full);
+              details.push(`Standalone install: ${full}`);
+              if (locations.length >= 8) break;
+            }
+          }
+        } catch {
+          // ignore permission errors
+        }
+      }
+
+      const desktopDirs = [
+        path.join(home, '.local', 'share', 'applications'),
+        '/usr/local/share/applications',
+        '/usr/share/applications',
+        '/var/lib/flatpak/exports/share/applications',
+        path.join(home, '.local', 'share', 'flatpak', 'exports', 'share', 'applications'),
+      ];
+      let desktopHits = 0;
+      for (const dDir of desktopDirs) {
+        if (desktopHits >= 3) break;
+        try {
+          if (!fs.existsSync(dDir)) continue;
+          for (const file of fs.readdirSync(dDir)) {
+            if (!file.endsWith('.desktop')) continue;
+            if (!file.toLowerCase().includes(lower)) continue;
+            const full = path.join(dDir, file);
+            try {
+              const raw = fs.readFileSync(full, 'utf8');
+              const nameMatch = raw.match(/^Name=(.+)$/m);
+              const execMatch = raw.match(/^Exec=(.+)$/m);
+              locations.push(full);
+              details.push(
+                `Desktop launcher (${file}): ${nameMatch ? nameMatch[1].trim() : file}${
+                  execMatch ? ` -> Exec=${execMatch[1].trim().slice(0, 100)}` : ''
+                }`
+              );
+              desktopHits += 1;
+              if (desktopHits >= 3) break;
+            } catch {
+              // ignore unreadable desktop file
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    // 7. Global npm package check (when checking Node/JS packages)
+    if (kind === 'any' || kind === 'node' || kind === 'package') {
+      const npmBin = findBinaryInPath('npm', env);
+      if (npmBin) {
+        const rootRes = safeExecFile(npmBin, ['root', '-g'], env, 1500);
+        if (rootRes.ok && rootRes.stdout) {
+          const globalPkgDir = path.join(rootRes.stdout, query);
+          if (fs.existsSync(globalPkgDir)) {
+            locations.push(globalPkgDir);
+            details.push(`Global npm package: ${globalPkgDir}`);
           }
         }
       }

@@ -484,7 +484,12 @@ export class SwarmManager extends EventEmitter implements SwarmToolDelegate {
   }
 
   public getSnapshot(workspacePath: string, activeModelAlias?: string | null): SwarmStateSnapshot {
-    const resolvedWs = resolveWorkspaceRoot(workspacePath);
+    let resolvedWs: string;
+    try {
+      resolvedWs = resolveWorkspaceRoot(workspacePath);
+    } catch {
+      resolvedWs = process.cwd();
+    }
     const git = detectWorkspaceGitSupport(resolvedWs);
     const swarmMd = readWorkspaceSwarmMd(resolvedWs);
     const runs = this.listRuns();
@@ -1086,6 +1091,16 @@ export class SwarmManager extends EventEmitter implements SwarmToolDelegate {
         SWARMS_STORE_DIR
       );
       if (fs.existsSync(manifestFile)) fs.unlinkSync(manifestFile);
+    } catch {
+      // ignore
+    }
+
+    try {
+      const swarmRunsRoot = path.join(run.workspacePath, '.swarm', 'runs');
+      const safeBoardDir = assertPathInside(run.boardDir, swarmRunsRoot);
+      if (fs.existsSync(safeBoardDir)) {
+        fs.rmSync(safeBoardDir, { recursive: true, force: true });
+      }
     } catch {
       // ignore
     }

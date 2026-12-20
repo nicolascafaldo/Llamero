@@ -5,7 +5,7 @@ description: "Work hard mathematics problems end-to-end (staged solo method, or 
 
 # math-proof
 
-> Staged port from `SAMPLE/domain-skills/math-proof`, genericised (vendor names replaced). Verify paths/commands against OpenCode before relying on details; supporting source material is under `references/` where present.
+> Staged port from `SAMPLE/domain-skills/math-proof`, genericised (vendor names replaced). Verify paths/commands against Llamero before relying on details; supporting source material is under `references/` where present.
 
 # math-proof: solo
 

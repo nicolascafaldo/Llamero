@@ -5,7 +5,7 @@ description: "Generate a tabbed project status artifact (overview/success criter
 
 # project-status
 
-> Staged port from `SAMPLE/reporting/project-artifact`, genericised (vendor names replaced). Verify paths/commands against OpenCode before relying on details; supporting source material is under `references/` where present.
+> Staged port from `SAMPLE/reporting/project-artifact`, genericised (vendor names replaced). Verify paths/commands against Llamero before relying on details; supporting source material is under `references/` where present.
 >
 > **Caveat:** the source's artifact-hosting publish step has no OpenCode equivalent. Render the same HTML locally (self-contained file, like the html-playground/reporting tools) and treat every artifact-URL sentence below as source-format background, not instructions.
 

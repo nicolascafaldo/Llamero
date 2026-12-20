@@ -68,7 +68,7 @@ export function ArchitecturePage({ onNavigate, onOpenStudio }: ArchitecturePageP
 
             <rect x="16" y="142" width="230" height="84" fill="var(--bg-elevated)" stroke="var(--border-subtle)" strokeWidth="1" />
             <text x="32" y="170" fill="var(--text-primary)" fontSize="13" fontWeight="600" fontFamily="var(--font-sans)">OpenAI &amp; IDE Clients</text>
-            <text x="32" y="192" fill="var(--text-muted)" fontSize="11" fontFamily="var(--font-mono)">curl · SDKs · OpenCode</text>
+            <text x="32" y="192" fill="var(--text-muted)" fontSize="11" fontFamily="var(--font-mono)">curl · SDKs · Llamero CLI</text>
             <text x="32" y="210" fill="var(--accent-secondary)" fontSize="10" fontFamily="var(--font-mono)">POST /v1/chat/completions</text>
 
             <rect x="16" y="260" width="230" height="84" fill="var(--bg-elevated)" stroke="var(--border-subtle)" strokeWidth="1" />

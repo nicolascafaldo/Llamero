@@ -68,7 +68,9 @@ interface ToolingViewProps {
   onToast?: (text: string, kind?: 'info' | 'error') => void;
 }
 
-type ToolingTab = 'mcp' | 'tools' | 'plugins' | 'personas';
+import { StorePanel } from './StorePanel';
+
+type ToolingTab = 'mcp' | 'tools' | 'plugins' | 'personas' | 'store';
 type McpAddMode = 'form' | 'json';
 
 const SAMPLE_MCP_JSON = `{
@@ -835,6 +837,7 @@ export function ToolingView({
 
   // --- Top-bar Delete Mode helpers ---
   const visibleDeletableKeys = useMemo(() => {
+    if (activeTab === 'store') return [];
     if (activeTab === 'mcp') return filteredMcpList.map((srv) => srv.id);
     if (activeTab === 'tools') {
       return unifiedTools
@@ -848,13 +851,15 @@ export function ToolingView({
   }, [activeTab, filteredMcpList, unifiedTools, filteredPersonas, filteredSlashPlugins]);
 
   const totalDeletableInTab =
-    activeTab === 'mcp'
-      ? mcpList.length
-      : activeTab === 'tools'
-        ? customTools.length
-        : activeTab === 'personas'
-          ? personas.filter((p) => !p.builtIn).length
-          : slashPlugins.length;
+    activeTab === 'store'
+      ? 0
+      : activeTab === 'mcp'
+        ? mcpList.length
+        : activeTab === 'tools'
+          ? customTools.length
+          : activeTab === 'personas'
+            ? personas.filter((p) => !p.builtIn).length
+            : slashPlugins.length;
 
   const selectedInTabCount = useMemo(
     () => visibleDeletableKeys.filter((k) => selectedDeleteKeys.has(k)).length,
@@ -975,6 +980,7 @@ export function ToolingView({
     { id: 'tools', label: 'Tools', count: `${activeToolsCount}/${totalToolsCount}` },
     { id: 'plugins', label: 'Skills + Plugins', count: String(harnessConfig.slashCommands.length) },
     { id: 'personas', label: 'Personas', count: String(personas.length) },
+    { id: 'store', label: 'Store', count: 'community' },
   ];
 
   const desktopCanOpen = Boolean(window.llamadDesktop?.openPath);
@@ -2324,6 +2330,13 @@ export function ToolingView({
             </div>
           )}
         </div>
+      )}
+
+      {activeTab === 'store' && (
+        <StorePanel
+          onToast={(msg, tone) => onToast?.(msg, tone)}
+          onCatalogMutated={onRescanExtensions}
+        />
       )}
 
     </div>

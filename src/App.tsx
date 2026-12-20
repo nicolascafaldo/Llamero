@@ -1162,7 +1162,7 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
     .filter((p) => p.connected)
     .flatMap((p) => p.models);
 
-  // 2. WORKSPACE (Full-Viewport Clean OpenCode UI)
+  // 2. WORKSPACE (Full-Viewport Clean Llamero UI)
   if (section === 'workspace') {
     return (
       <div className="h-screen w-full overflow-hidden bg-canvas text-ink">

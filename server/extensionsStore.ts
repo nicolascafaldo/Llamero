@@ -10,8 +10,11 @@ import {
   type CustomSlashCommand,
   type CustomToolDefinition,
   type ExtensionsPaths,
+  type LifecycleHookConfig,
+  type LifecycleHookEvent,
   type McpServerConfig,
 } from '../shared/harnessTypes.ts';
+import type { StoreRegistryConfig } from '../shared/storeTypes.ts';
 import { getEnrichedEnv } from './hostEnvironment.ts';
 
 const BUILTIN_TOOL_NAMES = new Set(BUILTIN_TOOL_CATALOG.map((t) => t.name));
@@ -86,6 +89,8 @@ export interface LlameroJsoncData {
   mcp: Record<string, McpServerConfig>;
   plugins: CustomSlashCommand[];
   disabledTools?: string[];
+  registries?: StoreRegistryConfig[];
+  hooks?: LifecycleHookConfig[];
 }
 
 export function writeLlameroJsonc(
@@ -94,8 +99,18 @@ export function writeLlameroJsonc(
     mcp: Record<string, McpServerConfig>;
     plugins: CustomSlashCommand[];
     disabledTools: string[];
+    registries?: StoreRegistryConfig[];
+    hooks?: LifecycleHookConfig[];
   }
 ): void {
+  const existingJsonc =
+    data.registries === undefined || data.hooks === undefined
+      ? readLlameroJsonc(configFile)
+      : null;
+  const existingRegistries =
+    data.registries !== undefined ? data.registries : existingJsonc?.registries;
+  const existingHooks =
+    data.hooks !== undefined ? data.hooks : existingJsonc?.hooks;
   const mcpBlock: Record<string, Record<string, unknown>> = {};
   const sortedMcpEntries = Object.entries(data.mcp).sort(([a], [b]) => compareAlphaNum(a, b));
   for (const [rawId, srv] of sortedMcpEntries) {
@@ -138,15 +153,19 @@ export function writeLlameroJsonc(
 
   const sortedDisabled = [...new Set(data.disabledTools)].sort(compareAlphaNum);
 
-  const body = JSON.stringify(
-    {
-      mcp: mcpBlock,
-      plugins: pluginsBlock,
-      disabledTools: sortedDisabled,
-    },
-    null,
-    2
-  );
+  const payload: Record<string, unknown> = {
+    mcp: mcpBlock,
+    plugins: pluginsBlock,
+    disabledTools: sortedDisabled,
+  };
+  if (existingRegistries && existingRegistries.length > 0) {
+    payload.registries = existingRegistries;
+  }
+  if (existingHooks && existingHooks.length > 0) {
+    payload.hooks = existingHooks;
+  }
+
+  const body = JSON.stringify(payload, null, 2);
 
   const header = [
     '// Llamero main configuration (JSONC — comments allowed)',
@@ -180,7 +199,7 @@ function parseMcpTimeout(raw: unknown): McpServerConfig['timeout'] {
 }
 
 function unwrapMcpMap(source: Record<string, unknown>): Record<string, unknown> {
-  // Support OpenCode nested `"mcp": { "servers": { ... } }` as well as flat `"mcp": { "id": { ... } }`
+  // Support Llamero nested `"mcp": { "servers": { ... } }` as well as flat `"mcp": { "id": { ... } }`
   if (
     source.servers &&
     typeof source.servers === 'object' &&
@@ -244,7 +263,7 @@ function parseMcpServerEntries(
         ...(timeout !== undefined ? { timeout } : {}),
       });
     } else {
-      // Support both command: "npx" + args: [...] AND OpenCode-style command: ["python3", "/path/server.py"]
+      // Support both command: "npx" + args: [...] AND array-style command: ["python3", "/path/server.py"]
       let cmdStr = '';
       let argList: string[] = [];
       if (Array.isArray(obj.command)) {
@@ -359,7 +378,60 @@ export function readLlameroJsonc(configFile: string): LlameroJsoncData {
           .sort(compareAlphaNum)
       : undefined;
 
-    return { mcp, plugins, disabledTools };
+    const registries: StoreRegistryConfig[] | undefined = Array.isArray(root.registries)
+      ? root.registries
+          .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object' && !Array.isArray(r)))
+          .map((r, idx) => {
+            const url = typeof r.url === 'string' ? r.url.trim() : '';
+            const id = sanitizeId(typeof r.id === 'string' ? r.id : `registry-${idx + 1}`, `registry-${idx + 1}`);
+            const name = typeof r.name === 'string' && r.name.trim() ? r.name.trim() : id;
+            const enabled = r.enabled !== false;
+            const official = r.official === true;
+            return { id, name, url, enabled, ...(official ? { official: true } : {}) };
+          })
+          .filter((r) => Boolean(r.url))
+      : undefined;
+
+    const validHookEvents = new Set<LifecycleHookEvent>([
+      'PreToolUse',
+      'PostToolUse',
+      'SessionStart',
+      'TurnComplete',
+    ]);
+    const hooks: LifecycleHookConfig[] | undefined = Array.isArray(root.hooks)
+      ? root.hooks
+          .filter((h): h is Record<string, unknown> => Boolean(h && typeof h === 'object' && !Array.isArray(h)))
+          .map((h, idx) => {
+            const event = validHookEvents.has(h.event as LifecycleHookEvent)
+              ? (h.event as LifecycleHookEvent)
+              : null;
+            const command = typeof h.command === 'string' ? h.command.trim() : '';
+            if (!event || !command) return null;
+            const id = sanitizeId(typeof h.id === 'string' ? h.id : `hook-${idx + 1}`, `hook-${idx + 1}`);
+            return {
+              id,
+              event,
+              ...(typeof h.matcher === 'string' && h.matcher.trim() ? { matcher: h.matcher.trim() } : {}),
+              command,
+              enabled: h.enabled !== false,
+              ...(typeof h.timeoutMs === 'number' && Number.isFinite(h.timeoutMs)
+                ? { timeoutMs: Math.max(500, Math.min(60_000, Math.round(h.timeoutMs))) }
+                : {}),
+              ...(typeof h.description === 'string' && h.description.trim()
+                ? { description: h.description.trim() }
+                : {}),
+            } as LifecycleHookConfig;
+          })
+          .filter((h): h is LifecycleHookConfig => h !== null)
+      : undefined;
+
+    return {
+      mcp,
+      plugins,
+      disabledTools,
+      ...(registries ? { registries } : {}),
+      ...(hooks ? { hooks } : {}),
+    };
   } catch {
     return { mcp: {}, plugins: [] };
   }

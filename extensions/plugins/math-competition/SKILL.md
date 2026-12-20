@@ -5,7 +5,7 @@ description: "Solve competition mathematics with adversarial, fresh-context veri
 
 # math-competition
 
-> Staged port from `SAMPLE/domain-skills/math-olympiad`, genericised (vendor names replaced). Verify paths/commands against OpenCode before relying on details; supporting source material is under `references/` where present.
+> Staged port from `SAMPLE/domain-skills/math-olympiad`, genericised (vendor names replaced). Verify paths/commands against Llamero before relying on details; supporting source material is under `references/` where present.
 
 # Math Olympiad Solver
 

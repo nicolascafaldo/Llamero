@@ -5,7 +5,7 @@ description: "Design and build MCP servers: deployment models (remote HTTP, loca
 
 # mcp-development
 
-> Staged port from `SAMPLE/mcp-and-plugin-development/mcp-server-dev`, genericised (vendor names replaced). Verify paths/commands against OpenCode before relying on details; supporting source material is under `references/` where present.
+> Staged port from `SAMPLE/mcp-and-plugin-development/mcp-server-dev`, genericised (vendor names replaced). Verify paths/commands against Llamero before relying on details; supporting source material is under `references/` where present.
 
 # Build an MCP Server
 
@@ -191,9 +191,9 @@ Tools are one of three server primitives. Most servers start with tools and neve
 
 Once the server runs:
 
-1. **Test against real OpenCode** by adding the server under `mcp.servers` in `opencode.jsonc` (local stdio command, or a tunnelled URL for local servers — see `standalone-tools/private-mcp-tunnel/`).
+1. **Test against real OpenCode** by adding the server under `mcp.servers` in `llamero.jsonc` (local stdio command, or a tunnelled URL for local servers — see `standalone-tools/private-mcp-tunnel/`).
 2. **Run a pre-publish checklist** — read/write tool split, annotations, name limits, prompt-injection rules, least-privilege permissions in OpenCode config.
-3. **Publish** the server (npm package for local stdio, or a hosted Streamable HTTP endpoint for remote), and document the `opencode.jsonc` snippet users merge.
+3. **Publish** the server (npm package for local stdio, or a hosted Streamable HTTP endpoint for remote), and document the `llamero.jsonc` snippet users merge.
 4. **Ship a skill alongside** that teaches agents when/how to use the server — most useful MCPs ship both.
 
 ---

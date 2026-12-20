@@ -6,7 +6,7 @@ description: "Work with Onshape CAD via the vendor Onshape Labs MCP server \u201
 # CAD — Onshape
 
 Server: `mcp-servers/onshape/` (vendor Labs FeatureScript MCP, remote).
-Merge its `server.json` snippet into `opencode.jsonc` to enable. One-time
+Merge its `server.json` snippet into `llamero.jsonc` to enable. One-time
 Onshape-side setup (Labs opt-in + App Store Subscribe) is done by the user
 in the browser — never attempt it programmatically.
 

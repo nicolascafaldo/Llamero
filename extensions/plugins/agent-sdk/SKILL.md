@@ -5,7 +5,7 @@ description: "Scaffold and verify applications built on the local agent SDK and 
 
 # agent-sdk
 
-> Staged port from `SAMPLE/code-development/agent-sdk-dev`, genericised (vendor names replaced). Verify paths/commands against OpenCode before relying on details; supporting source material is under `references/` where present.
+> Staged port from `SAMPLE/code-development/agent-sdk-dev`, genericised (vendor names replaced). Verify paths/commands against Llamero before relying on details; supporting source material is under `references/` where present.
 
 You are tasked with helping the user create a new the agent Agent SDK application. Follow these steps carefully:
 

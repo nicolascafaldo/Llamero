@@ -2,7 +2,7 @@
 /**
  * Headless Llamero worker bridge for extensions/mcps/swarm/swarm-runtime/runtime.js.
  *
- * Replaces `opencode run` when SWARM_WORKER_CMD points here so standalone
+ * Replaces external worker CLIs when SWARM_WORKER_CMD points here so standalone
  * swarm-runtime daemons execute turns directly through Llamero's local API
  * and capture a persistent `ses_...` session identifier.
  */
@@ -54,8 +54,9 @@ try {
     // Post worker reply back to the standalone swarm-runtime board via bundled swarm.js CLI
     const thisDir = path.dirname(fileURLToPath(import.meta.url));
     const swarmCli = path.join(thisDir, 'swarm.js');
+    const safePostText = (content.startsWith('--') ? ` ${content}` : content).slice(0, 4000);
     try {
-      execFileSync(process.execPath, [swarmCli, 'post', content.slice(0, 4000)], {
+      execFileSync(process.execPath, [swarmCli, 'post', safePostText], {
         env: { ...process.env, SWARM_AGENT: agent },
         stdio: ['ignore', 'ignore', 'pipe'],
         timeout: 10_000,

@@ -5,7 +5,7 @@ description: "Help a team adopt agent workflows: hackathons, office hours, shari
 
 # team-adoption
 
-> Staged port from `SAMPLE/domain-skills/champion-kit`, genericised (vendor names replaced). Verify paths/commands against OpenCode before relying on details; supporting source material is under `references/` where present.
+> Staged port from `SAMPLE/domain-skills/champion-kit`, genericised (vendor names replaced). Verify paths/commands against Llamero before relying on details; supporting source material is under `references/` where present.
 
 Run hackathons/office hours, surface patterns worth sharing, help teammates adopt agent workflows, and write maturity reports. Sub-guides are staged under `references/` — load the relevant one for the task:
 

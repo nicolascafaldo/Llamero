@@ -5,7 +5,7 @@ description: "Build workspace plugins: structure, agents, commands, hooks, setti
 
 # opencode-plugin-development
 
-> Staged port from `SAMPLE/mcp-and-plugin-development/plugin-dev`, genericised (vendor names replaced). Verify paths/commands against OpenCode before relying on details; supporting source material is under `references/` where present.
+> Staged port from `SAMPLE/mcp-and-plugin-development/plugin-dev`, genericised (vendor names replaced). Verify paths/commands against Llamero before relying on details; supporting source material is under `references/` where present.
 
 # Plugin Structure for OpenCode
 
