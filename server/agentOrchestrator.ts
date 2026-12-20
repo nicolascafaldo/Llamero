@@ -66,6 +66,12 @@ import {
   restoreWorkspaceCheckpoint,
 } from './checkpointService.ts';
 import {
+  deleteSessionKvCache,
+  getSessionKvCacheStatus,
+  restoreSessionKvCache,
+  saveSessionKvCache,
+} from './kvCacheService.ts';
+import {
   findSymbolInWorkspace,
   generateRepoMap,
   runQuickFileSyntaxCheck,
@@ -327,6 +333,18 @@ function httpPostLocalStream(
     const bodyStr = JSON.stringify(payload);
     let settled = false;
 
+    const headerTimer = setTimeout(() => {
+      if (!settled) {
+        const timeoutErr = new Error(
+          `Timed out waiting for response headers from local proxy (${urlPath}) after 360s.`
+        );
+        req.destroy(timeoutErr);
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        reject(timeoutErr);
+      }
+    }, 360_000);
+
     const req = http.request(
       {
         hostname: '127.0.0.1',
@@ -343,6 +361,7 @@ function httpPostLocalStream(
         },
       },
       (res) => {
+        clearTimeout(headerTimer);
         const cleanupAbort = () => {
           signal?.removeEventListener('abort', onAbort);
         };
@@ -362,10 +381,18 @@ function httpPostLocalStream(
           stream: res,
           readText: () =>
             new Promise<string>((resText, rejText) => {
+              let doneText = false;
               const chunks: Buffer[] = [];
+              const finishText = (err?: Error) => {
+                if (doneText) return;
+                doneText = true;
+                if (err) rejText(err);
+                else resText(Buffer.concat(chunks).toString('utf8'));
+              };
               res.on('data', (c: Buffer) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-              res.once('end', () => resText(Buffer.concat(chunks).toString('utf8')));
-              res.once('error', rejText);
+              res.once('end', () => finishText());
+              res.once('close', () => finishText());
+              res.once('error', (err) => finishText(err));
             }),
         });
       }
@@ -378,6 +405,7 @@ function httpPostLocalStream(
     });
 
     const onAbort = () => {
+      clearTimeout(headerTimer);
       const abortErr = new Error('Aborted');
       abortErr.name = 'AbortError';
       req.destroy(abortErr);
@@ -389,6 +417,7 @@ function httpPostLocalStream(
     signal?.addEventListener('abort', onAbort, { once: true });
 
     req.on('error', (err) => {
+      clearTimeout(headerTimer);
       signal?.removeEventListener('abort', onAbort);
       if (!settled) {
         settled = true;
@@ -705,6 +734,7 @@ export class AgentOrchestrator extends EventEmitter {
   private config: HarnessConfig;
   private sessions = new Map<string, AgentSession>();
   private sessionAllowedPermissions = new Map<string, Set<string>>();
+  private restoredKvBySession = new Map<string, string>();
   private pendingApprovals = new Map<string, ApprovalResolver>();
   private pendingQuestions = new Map<string, QuestionResolver>();
   private abortControllers = new Map<string, AbortController>();
@@ -1144,7 +1174,9 @@ export class AgentOrchestrator extends EventEmitter {
 
   public updateSessionMeta(
     sessionId: string,
-    patch: Partial<Pick<AgentSession, 'title' | 'agentId' | 'personaId' | 'mode' | 'modelAlias'>>
+    patch: Partial<
+      Pick<AgentSession, 'title' | 'agentId' | 'personaId' | 'mode' | 'modelAlias' | 'verification'>
+    >
   ): AgentSession {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error('Session not found.');
@@ -1198,6 +1230,29 @@ export class AgentOrchestrator extends EventEmitter {
       session.error = null;
     }
 
+    if (patch.verification !== undefined) {
+      if (patch.verification === null) {
+        session.verification = null;
+      } else {
+        const prev = session.verification;
+        session.verification = {
+          enabled: Boolean(patch.verification.enabled),
+          command: String(patch.verification.command || '').trim().slice(0, 400),
+          maxAttempts: Math.max(
+            1,
+            Math.min(8, Number(patch.verification.maxAttempts ?? prev?.maxAttempts ?? 3) || 3)
+          ),
+          autoRewindOnExhausted: Boolean(
+            patch.verification.autoRewindOnExhausted ?? prev?.autoRewindOnExhausted ?? false
+          ),
+          lastStatus: prev?.lastStatus || 'idle',
+          lastRunAt: prev?.lastRunAt ?? null,
+          lastOutput: prev?.lastOutput,
+          attemptsUsed: prev?.attemptsUsed ?? 0,
+        };
+      }
+    }
+
     this.refreshSessionBudget(session);
     session.updatedAt = Date.now();
     saveSessionToDisk(session);
@@ -1215,10 +1270,96 @@ export class AgentOrchestrator extends EventEmitter {
     return session;
   }
 
+  public async runSessionVerification(
+    sessionId: string,
+    commandOverride?: string,
+    signal?: AbortSignal
+  ): Promise<{
+    passed: boolean;
+    exitCode: number;
+    output: string;
+    durationMs: number;
+    session: AgentSession;
+  }> {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error('Session not found.');
+    const cmd = (commandOverride ?? session.verification?.command ?? '').trim();
+    if (!cmd) throw new Error('No verification command configured for this session.');
+
+    session.verification = {
+      enabled: session.verification?.enabled ?? true,
+      command: cmd,
+      maxAttempts: session.verification?.maxAttempts ?? 3,
+      autoRewindOnExhausted: session.verification?.autoRewindOnExhausted ?? false,
+      lastStatus: 'running',
+      lastRunAt: Date.now(),
+      lastOutput: session.verification?.lastOutput,
+      attemptsUsed: session.verification?.attemptsUsed ?? 0,
+    };
+    this.emit('session-update', session);
+
+    const started = Date.now();
+    const res = await new Promise<{ exitCode: number; output: string }>((resolve) => {
+      const child = spawn('/bin/bash', ['-lc', cmd], {
+        cwd: session.workspacePath,
+        env: getEnrichedEnv({ LLAMERO_VERIFY_SESSION: session.id }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let settled = false;
+      const finish = (exitCode: number, text: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve({ exitCode, output: text.trim().slice(-6000) });
+      };
+      const onAbort = () => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        finish(130, `${out}\n[verification aborted]`);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        finish(124, `${out}\n[verification timed out after 60s]`);
+      }, 60_000);
+      child.stdout?.on('data', (chunk) => {
+        if (out.length < 24_000) out += chunk.toString();
+      });
+      child.stderr?.on('data', (chunk) => {
+        if (out.length < 24_000) out += chunk.toString();
+      });
+      child.on('error', (err) => finish(1, err.message));
+      child.on('close', (code) => finish(code ?? 0, out));
+    });
+
+    const durationMs = Date.now() - started;
+    const passed = res.exitCode === 0;
+    session.verification = {
+      ...session.verification,
+      lastStatus: passed ? 'passed' : 'failed',
+      lastRunAt: Date.now(),
+      lastOutput: res.output.slice(-3000),
+    };
+    session.updatedAt = Date.now();
+    saveSessionToDisk(session);
+    this.emit('session-update', session);
+    return { passed, exitCode: res.exitCode, output: res.output, durationMs, session };
+  }
+
   public deleteSession(sessionId: string): void {
     this.stopSession(sessionId);
     this.sessions.delete(sessionId);
     this.sessionAllowedPermissions.delete(sessionId);
+    deleteSessionKvCache(sessionId);
     deleteSessionFromDisk(sessionId);
     this.emit('session-deleted', { id: sessionId });
   }
@@ -2945,6 +3086,10 @@ export class AgentOrchestrator extends EventEmitter {
       // Unlimited tool/skill/MCP calling loop — human Stop/Interrupt controls termination
       let overflowRetried = false;
       let nativeToolsDisabled = false;
+      let turnEditedFiles = false;
+      let verifyAttempts = 0;
+      let lastToolSignature = '';
+      let consecutiveSameToolCount = 0;
       while (!controller.signal.aborted) {
         let holdsGpuSlot = false;
         let rawToolCalls: Array<{ id: string; name: string; argsText: string }> = [];
@@ -2978,6 +3123,35 @@ export class AgentOrchestrator extends EventEmitter {
           const curStatus = this.lifecycle.getStatus();
           const needsModelLoad =
             !isRemoteModel && (curStatus.state !== 'running' || curStatus.activeAlias !== modelAlias);
+          if (
+            !isRemoteModel &&
+            !needsModelLoad &&
+            this.lifecycle.getEffectiveMode() === 'live'
+          ) {
+            const kvKey = `${modelAlias}:${curStatus.readyAt ?? 0}`;
+            if (this.restoredKvBySession.get(session.id) !== kvKey) {
+              const kvStatus = getSessionKvCacheStatus(session.id, modelAlias);
+              if (kvStatus.available && kvStatus.matchesModel) {
+                session.activity = `Restoring warm KV cache (${(kvStatus.meta?.nSavedTokens || 0).toLocaleString()} tok)...`;
+                this.emit('session-update', session);
+                const restored = await restoreSessionKvCache(
+                  this.lifecycle.getConfig().upstreamPort,
+                  session.id,
+                  modelAlias,
+                  0,
+                  controller.signal
+                );
+                if (restored.ok && restored.restored) {
+                  this.lifecycle.addLog(
+                    'info',
+                    'kv-cache',
+                    `Restored KV cache for session ${session.id} (${restored.nRestoredTokens ?? 0} tok in ${restored.timingMs ?? 0}ms)`
+                  );
+                }
+              }
+              this.restoredKvBySession.set(session.id, kvKey);
+            }
+          }
           session.activity = needsModelLoad
             ? `Loading ${modelAlias} into llama-server...`
             : `Processing prompt (~${estPromptTokens.toLocaleString()} tok)...`;
@@ -3299,18 +3473,49 @@ export class AgentOrchestrator extends EventEmitter {
                 return false;
               };
 
-              for await (const chunk of res.stream) {
-                buf += decoder.decode(chunk as Buffer, { stream: true });
-                const lines = buf.split('\n');
-                buf = lines.pop() || '';
-                let shouldStop = false;
-                for (const line of lines) {
-                  if (processSseLine(line)) {
-                    shouldStop = true;
-                    break;
+              let sawFirstChunk = false;
+              let streamStalled = false;
+              let stallTimer: NodeJS.Timeout | null = null;
+              const resetStallTimer = () => {
+                if (stallTimer) clearTimeout(stallTimer);
+                const limitMs = sawFirstChunk ? 120_000 : 300_000;
+                stallTimer = setTimeout(() => {
+                  streamStalled = true;
+                  try {
+                    res.stream.destroy(
+                      new Error(
+                        `Model "${modelAlias}" stream stalled with no tokens for ${Math.round(limitMs / 1000)}s — releasing GPU slot.`
+                      )
+                    );
+                  } catch {
+                    // ignore
                   }
+                }, limitMs);
+              };
+              resetStallTimer();
+              try {
+                for await (const chunk of res.stream) {
+                  sawFirstChunk = true;
+                  resetStallTimer();
+                  buf += decoder.decode(chunk as Buffer, { stream: true });
+                  const lines = buf.split('\n');
+                  buf = lines.pop() || '';
+                  let shouldStop = false;
+                  for (const line of lines) {
+                    if (processSseLine(line)) {
+                      shouldStop = true;
+                      break;
+                    }
+                  }
+                  if (shouldStop || overflowErrorText || toolCompatFallbackReason) break;
                 }
-                if (shouldStop || overflowErrorText || toolCompatFallbackReason) break;
+              } finally {
+                if (stallTimer) clearTimeout(stallTimer);
+              }
+              if (streamStalled) {
+                throw new Error(
+                  `Model "${modelAlias}" stream stalled — aborted turn and released GPU slot.`
+                );
               }
               buf += decoder.decode();
               if (!overflowErrorText && !toolCompatFallbackReason && buf.trim()) {
@@ -3453,6 +3658,73 @@ export class AgentOrchestrator extends EventEmitter {
         session.tokenEstimate = session.usage.contextTokens;
 
         if (rawToolCalls.length === 0) {
+          // Bounded "Fix-Until-Green" Verification Loop (Build mode only, after file edits)
+          if (
+            session.mode === 'build' &&
+            session.verification?.enabled &&
+            session.verification.command.trim() &&
+            turnEditedFiles &&
+            !controller.signal.aborted
+          ) {
+            const maxAttempts = Math.max(1, Math.min(8, session.verification.maxAttempts || 3));
+            session.activity = `Running verification: ${session.verification.command}`;
+            this.emit('session-update', session);
+            const vRes = await this.runSessionVerification(
+              session.id,
+              session.verification.command,
+              controller.signal
+            );
+            if (vRes.passed) {
+              session.verification = {
+                ...session.verification,
+                attemptsUsed: verifyAttempts,
+              };
+              if (assistantMsg) {
+                assistantMsg.content = `${assistantMsg.content}\n\n---\n**Verification passed** (\`${session.verification.command}\`, ${vRes.durationMs}ms)`.trim();
+              }
+            } else {
+              verifyAttempts += 1;
+              session.verification = {
+                ...session.verification,
+                attemptsUsed: verifyAttempts,
+              };
+              if (verifyAttempts <= maxAttempts && !controller.signal.aborted) {
+                const failFeedback = [
+                  `[Fix-Until-Green Verification Failed — Attempt ${verifyAttempts}/${maxAttempts}]`,
+                  `Command: \`${session.verification.command}\``,
+                  `Exit code: ${vRes.exitCode}`,
+                  '',
+                  vRes.output || '(no output)',
+                  '',
+                  'Please inspect the failure above, fix the root cause, and ensure verification passes.',
+                ].join('\n');
+                if (assistantMsg) {
+                  conversation.push({
+                    role: 'assistant',
+                    content: assistantMsg.content || '(completed edits)',
+                  });
+                }
+                conversation.push({ role: 'user', content: failFeedback });
+                saveSessionToDisk(session);
+                this.emit('session-update', session);
+                continue;
+              }
+
+              // Attempts exhausted
+              if (session.verification.autoRewindOnExhausted) {
+                const latestCp = [...(session.checkpoints || [])].reverse().find((c) => Boolean(c.treeSha));
+                if (latestCp?.treeSha) {
+                  const rew = restoreWorkspaceCheckpoint(session.workspacePath, latestCp.treeSha);
+                  if (rew.restored && assistantMsg) {
+                    assistantMsg.content = `${assistantMsg.content}\n\n---\n**Verification failed after ${maxAttempts} attempt(s)** (\`${session.verification.command}\`). Workspace files were automatically rewound to the pre-turn checkpoint.`.trim();
+                  }
+                }
+              } else if (assistantMsg) {
+                assistantMsg.content = `${assistantMsg.content}\n\n---\n**Verification failed after ${maxAttempts} attempt(s)** (\`${session.verification.command}\`, exit ${vRes.exitCode}).`.trim();
+              }
+            }
+          }
+
           session.status = 'idle';
           session.activity = null;
           session.updatedAt = Date.now();
@@ -3471,6 +3743,32 @@ export class AgentOrchestrator extends EventEmitter {
               signal: controller.signal,
             });
           }
+
+          break;
+        }
+
+        // Identical tool-call loop guard (prevents local models from spinning forever on the same call)
+        const batchSignature = rawToolCalls
+          .map((tc) => `${normalizeUniversalName(tc.name, tc.name)}:${(tc.argsText || '').trim()}`)
+          .join('|');
+        if (batchSignature && batchSignature === lastToolSignature) {
+          consecutiveSameToolCount += 1;
+        } else {
+          lastToolSignature = batchSignature;
+          consecutiveSameToolCount = 1;
+        }
+        if (consecutiveSameToolCount >= 6) {
+          this.lifecycle.addLog(
+            'warn',
+            'agent',
+            `Loop guard stopped session ${session.id}: model repeated identical tool call ${consecutiveSameToolCount} times (${batchSignature.slice(0, 120)}).`
+          );
+          assistantMsg.content = `${assistantMsg.content}\n\n---\n**Stopped repeated tool loop**: the model called the exact same tool with identical arguments ${consecutiveSameToolCount} times in a row.`.trim();
+          session.status = 'idle';
+          session.activity = null;
+          session.updatedAt = Date.now();
+          saveSessionToDisk(session);
+          this.emit('session-update', session);
           break;
         }
 
@@ -3505,19 +3803,29 @@ export class AgentOrchestrator extends EventEmitter {
             parsedArgs = {};
           }
           const rec = await this.executeToolWithPolicy(session, assistantMsg, tc.id, tc.name, parsedArgs, controller.signal);
+          const normalizedCallName = normalizeUniversalName(tc.name, tc.name);
+          if (
+            rec.status === 'completed' &&
+            (normalizedCallName === 'write-file' || normalizedCallName === 'patch-file')
+          ) {
+            turnEditedFiles = true;
+          }
+          const loopNudge =
+            consecutiveSameToolCount >= 4
+              ? `\n\n[Loop Guard Warning] You have called "${tc.name}" with identical arguments ${consecutiveSameToolCount} times in a row. Do NOT repeat the exact same call again — either change your approach/arguments or summarize your findings and finish.`
+              : '';
           if (nativeToolsDisabled) {
             conversation.push({
               role: 'user',
-              content: `[Tool Result: ${tc.name}]\n${rec.output || '(no output)'}`,
+              content: `[Tool Result: ${tc.name}]\n${rec.output || '(no output)'}${loopNudge}`,
             });
           } else {
             conversation.push({
               role: 'tool',
               tool_call_id: tc.id,
-              content: rec.output || '',
+              content: `${rec.output || ''}${loopNudge}`,
             });
           }
-          const normalizedCallName = normalizeUniversalName(tc.name, tc.name);
           if (
             normalizedCallName === 'save-implementation-plan' &&
             (session.mode === 'plan' || this.config.planReviewPolicy === 'request_review')
@@ -3643,6 +3951,18 @@ export class AgentOrchestrator extends EventEmitter {
           sessionId: session.id,
           turnStatus: controller.signal.aborted ? 'aborted' : session.status,
         }).catch(() => {});
+      }
+      if (
+        !controller.signal.aborted &&
+        session.status === 'idle' &&
+        !parseProviderModelAlias(session.modelAlias) &&
+        this.lifecycle.getEffectiveMode() === 'live' &&
+        this.lifecycle.getStatus().state === 'running' &&
+        this.lifecycle.getStatus().activeAlias === session.modelAlias &&
+        (session.usage?.contextTokens || 0) >= 2048
+      ) {
+        const upPort = this.lifecycle.getConfig().upstreamPort;
+        void saveSessionKvCache(upPort, session.id, session.modelAlias).catch(() => {});
       }
     }
   }

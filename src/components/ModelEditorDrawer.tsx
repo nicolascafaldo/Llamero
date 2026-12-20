@@ -4,6 +4,7 @@ import type {
   DaemonConfig,
   FlashAttnMode,
   KvCacheType,
+  LlamaServerArgs,
   LocalGgufFile,
   ModelCapability,
   ModelEntry,
@@ -372,6 +373,29 @@ export function ModelEditorDrawer({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [autoTuning, setAutoTuning] = useState(false);
+  const [autoTuneResult, setAutoTuneResult] = useState<{
+    detectedGpuName: string | null;
+    totalVramGb: number;
+    freeVramGb: number;
+    totalRamGb: number;
+    estimatedModelGb: number;
+    estimatedKvGb: number;
+    estimatedTotalGb: number;
+    fitStatus: 'full-gpu' | 'partial-gpu' | 'cpu-only';
+    llamaArgsPatch: Partial<LlamaServerArgs>;
+    draftCandidates: Array<{
+      alias: string;
+      ggufPath: string;
+      sizeGb: number;
+      familyMatch: boolean;
+      estimatedSpeedup: string;
+      reason: string;
+      recommendedDraftMax: number;
+      recommendedDraftNgl: number;
+    }>;
+    reasoning: string[];
+  } | null>(null);
 
   // Flag search combobox state
   const [flagSearch, setFlagSearch] = useState('');
@@ -915,7 +939,124 @@ export function ModelEditorDrawer({
                   >
                     Apply Swarm Preset (-np 4)
                   </button>
+                  <button
+                    type="button"
+                    disabled={autoTuning}
+                    onClick={async () => {
+                      setAutoTuning(true);
+                      setError(null);
+                      try {
+                        const res = await fetch('/api/models/auto-tune', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            alias: draft.alias,
+                            ggufPath: draft.ggufPath,
+                            hfRepo: draft.hfRepo,
+                            hfQuant: draft.hfQuant,
+                            parallel: draft.llamaArgs.parallel,
+                          }),
+                        });
+                        const data = await res.json();
+                        if (!res.ok) throw new Error(data.error || 'Auto-tune failed');
+                        setAutoTuneResult(data);
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : 'Auto-tune failed');
+                      } finally {
+                        setAutoTuning(false);
+                      }
+                    }}
+                    className="px-2.5 py-1 text-[11px] font-mono rounded-sm border border-border-strong bg-elevated text-ink hover:border-accent hover:text-accent transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    {autoTuning ? 'Probing GPU/VRAM…' : 'Auto-Tune for Hardware'}
+                  </button>
                 </div>
+
+                {autoTuneResult && (
+                  <div className="rounded-sm border border-accent/45 bg-canvas/80 p-3.5 space-y-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-mono">
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            autoTuneResult.fitStatus === 'full-gpu'
+                              ? 'bg-status-ok/15 text-status-ok'
+                              : autoTuneResult.fitStatus === 'partial-gpu'
+                                ? 'bg-status-warn/15 text-status-warn'
+                                : 'bg-elevated text-ink-muted'
+                          }`}
+                        >
+                          {autoTuneResult.fitStatus.toUpperCase()}
+                        </span>
+                        <span className="text-ink">
+                          {autoTuneResult.detectedGpuName
+                            ? `${autoTuneResult.detectedGpuName} (${autoTuneResult.totalVramGb} GB VRAM)`
+                            : `CPU (${autoTuneResult.totalRamGb} GB RAM)`}
+                        </span>
+                        <span className="text-ink-muted">
+                          · est {autoTuneResult.estimatedTotalGb} GB total ({autoTuneResult.estimatedModelGb} GB weights + {autoTuneResult.estimatedKvGb} GB KV)
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDraft((prev) => ({
+                            ...prev,
+                            llamaArgs: {
+                              ...prev.llamaArgs,
+                              ...autoTuneResult.llamaArgsPatch,
+                            },
+                          }));
+                        }}
+                        className="px-2.5 py-1 rounded-sm bg-accent text-accent-ink text-[11px] font-semibold hover:bg-accent-hover cursor-pointer"
+                      >
+                        Apply Recommended
+                      </button>
+                    </div>
+                    <ul className="space-y-1 text-[11px] text-ink-muted list-disc pl-4">
+                      {autoTuneResult.reasoning.map((line, i) => (
+                        <li key={i}>{line}</li>
+                      ))}
+                    </ul>
+                    {autoTuneResult.draftCandidates.length > 0 && (
+                      <div className="pt-2 border-t border-border-subtle space-y-1.5">
+                        <div className="text-[11px] font-semibold text-ink">
+                          Speculative Decoding Draft Models (<code className="font-mono">--model-draft</code>)
+                        </div>
+                        <div className="space-y-1.5">
+                          {autoTuneResult.draftCandidates.slice(0, 3).map((cand) => (
+                            <div
+                              key={cand.alias}
+                              className="flex items-center justify-between gap-2 rounded-sm border border-border-subtle bg-surface px-2.5 py-1.5 text-[11px]"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-mono font-semibold text-ink">{cand.alias}</span>
+                                <span className="ml-2 font-mono text-status-ok">{cand.estimatedSpeedup}</span>
+                                <span className="ml-2 text-ink-muted">{cand.reason}</span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDraft((prev) => ({
+                                    ...prev,
+                                    llamaArgs: {
+                                      ...prev.llamaArgs,
+                                      draftModelPath: cand.ggufPath,
+                                      draftMax: cand.recommendedDraftMax,
+                                      draftNgl: cand.recommendedDraftNgl,
+                                    },
+                                  }));
+                                }}
+                                className="shrink-0 rounded-sm border border-accent/60 bg-accent-soft/30 px-2 py-0.5 font-mono text-[10px] text-accent hover:bg-accent hover:text-accent-ink cursor-pointer"
+                              >
+                                Pair Draft
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-3.5">
                   <div>

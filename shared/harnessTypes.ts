@@ -473,6 +473,20 @@ export interface SessionCheckpoint {
   timestamp: number;
 }
 
+export interface VerificationConfig {
+  enabled: boolean;
+  /** Shell command to verify workspace health (e.g. "npm test", "cargo test", "pytest") */
+  command: string;
+  /** Max bounded auto-fix retries when verification fails (1..8) */
+  maxAttempts: number;
+  /** Automatically rewind workspace files to the pre-turn checkpoint if all attempts fail */
+  autoRewindOnExhausted: boolean;
+  lastStatus?: 'idle' | 'running' | 'passed' | 'failed';
+  lastRunAt?: number | null;
+  lastOutput?: string;
+  attemptsUsed?: number;
+}
+
 export interface AgentSession {
   id: string;
   title: string;
@@ -501,6 +515,8 @@ export interface AgentSession {
   touchedFiles: string[];
   /** Automatic pre-turn workspace checkpoints for instant rewind */
   checkpoints?: SessionCheckpoint[];
+  /** Optional bounded Fix-Until-Green verification loop configuration */
+  verification?: VerificationConfig | null;
   /** Transient live stage description while running (e.g. loading model, prefill, thinking, tool call) */
   activity?: string | null;
   error?: string | null;

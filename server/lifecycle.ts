@@ -681,6 +681,10 @@ export class LlamaLifecycleManager extends EventEmitter {
           this.activeAlias = null;
           this.activeRuntimeCtxSize = null;
           this.activeBaseModelCtxSize = null;
+          this.inFlightRequests = 0;
+          if (code !== 0 || signal) {
+            this.lastError = `Active model "${model.alias}" crashed (${childStatus.exitInfo}).`;
+          }
           this.state = 'idle';
           this.emitStatus();
         }

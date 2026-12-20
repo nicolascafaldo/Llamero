@@ -491,6 +491,17 @@ export function WorkspaceView({
   const [confirmRewindMsgId, setConfirmRewindMsgId] = useState<string | null>(null);
   const [showCompactedHistory, setShowCompactedHistory] = useState(false);
   const [usagePopoverOpen, setUsagePopoverOpen] = useState(false);
+  const [verifyPopoverOpen, setVerifyPopoverOpen] = useState(false);
+  const [verifyCmdDraft, setVerifyCmdDraft] = useState('');
+  const [verifyMaxAttempts, setVerifyMaxAttempts] = useState(3);
+  const [verifyAutoRewind, setVerifyAutoRewind] = useState(false);
+  const [verifyRunning, setVerifyRunning] = useState(false);
+  const [kvBusy, setKvBusy] = useState(false);
+  const [kvInfo, setKvInfo] = useState<{
+    available: boolean;
+    matchesModel: boolean;
+    meta: { nSavedTokens: number; sizeBytes: number; modelAlias: string; savedAt: number } | null;
+  } | null>(null);
   const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
   const [slashNavigated, setSlashNavigated] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -676,6 +687,112 @@ export function WorkspaceView({
     },
     [activeSession, onToast, refreshWorkspace]
   );
+
+  useEffect(() => {
+    const v = activeSession?.verification;
+    setVerifyCmdDraft(v?.command || '');
+    setVerifyMaxAttempts(v?.maxAttempts || 3);
+    setVerifyAutoRewind(Boolean(v?.autoRewindOnExhausted));
+  }, [activeSession?.id, activeSession?.verification?.command, activeSession?.verification?.maxAttempts, activeSession?.verification?.autoRewindOnExhausted]);
+
+  const refreshKvCacheStatus = useCallback(async () => {
+    if (!activeSession) {
+      setKvInfo(null);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/sessions/${activeSession.id}/kv-cache`);
+      if (res.ok) setKvInfo(await res.json());
+    } catch {
+      // ignore
+    }
+  }, [activeSession]);
+
+  useEffect(() => {
+    if (usagePopoverOpen) {
+      void refreshKvCacheStatus();
+    }
+  }, [usagePopoverOpen, refreshKvCacheStatus]);
+
+  const handleKvAction = useCallback(
+    async (action: 'save' | 'restore' | 'delete') => {
+      if (!activeSession) return;
+      setKvBusy(true);
+      try {
+        const res = await fetch(
+          action === 'delete'
+            ? `/api/sessions/${activeSession.id}/kv-cache`
+            : `/api/sessions/${activeSession.id}/kv-cache/${action}`,
+          { method: action === 'delete' ? 'DELETE' : 'POST' }
+        );
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `KV cache ${action} failed`);
+        await refreshKvCacheStatus();
+        onToast(
+          action === 'save'
+            ? `Saved warm KV cache (${(data.meta?.nSavedTokens || 0).toLocaleString()} tok)`
+            : action === 'restore'
+              ? `Restored KV cache (${(data.nRestoredTokens || 0).toLocaleString()} tok in ${data.timingMs || 0}ms)`
+              : 'Cleared saved KV cache'
+        );
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : `KV cache ${action} failed`, 'error');
+      } finally {
+        setKvBusy(false);
+      }
+    },
+    [activeSession, onToast, refreshKvCacheStatus]
+  );
+
+  const handleSaveVerification = useCallback(
+    async (enabled: boolean) => {
+      if (!activeSession) return;
+      try {
+        const res = await fetch(`/api/sessions/${activeSession.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            verification: {
+              enabled,
+              command: verifyCmdDraft.trim(),
+              maxAttempts: verifyMaxAttempts,
+              autoRewindOnExhausted: verifyAutoRewind,
+            },
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not update verification loop');
+        onToast(enabled ? 'Fix-Until-Green verification loop enabled' : 'Verification loop disabled');
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : 'Could not update verification loop', 'error');
+      }
+    },
+    [activeSession, verifyCmdDraft, verifyMaxAttempts, verifyAutoRewind, onToast]
+  );
+
+  const handleRunVerifyNow = useCallback(async () => {
+    if (!activeSession || !verifyCmdDraft.trim()) return;
+    setVerifyRunning(true);
+    try {
+      const res = await fetch(`/api/sessions/${activeSession.id}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: verifyCmdDraft.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Verification failed');
+      onToast(
+        data.passed
+          ? `Verification passed (${data.durationMs}ms)`
+          : `Verification failed (exit ${data.exitCode})`,
+        data.passed ? 'info' : 'error'
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Verification failed', 'error');
+    } finally {
+      setVerifyRunning(false);
+    }
+  }, [activeSession, verifyCmdDraft, onToast]);
 
   const prevStatusRef = useRef<string | undefined>(undefined);
   useEffect(() => {
@@ -2325,6 +2442,45 @@ export function WorkspaceView({
                                 )}
                               </div>
 
+                              <div className="rounded-sm border border-border-subtle bg-canvas/70 px-2.5 py-2 space-y-1.5">
+                                <div className="flex items-center justify-between text-[10px] font-mono">
+                                  <span className="text-ink-secondary font-semibold">KV-Cache Slot</span>
+                                  <span className={kvInfo?.available && kvInfo.matchesModel ? 'text-status-ok' : 'text-ink-muted'}>
+                                    {kvInfo?.available && kvInfo.meta
+                                      ? `${kvInfo.meta.nSavedTokens.toLocaleString()} tok · ${(kvInfo.meta.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
+                                      : 'Not saved'}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={kvBusy}
+                                    onClick={() => void handleKvAction('save')}
+                                    className="flex-1 rounded-sm border border-border-strong bg-surface px-2 py-1 font-mono text-[10px] text-ink hover:border-accent hover:text-accent disabled:opacity-45 cursor-pointer"
+                                  >
+                                    Save Slot
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={kvBusy || !kvInfo?.available || !kvInfo.matchesModel}
+                                    onClick={() => void handleKvAction('restore')}
+                                    className="flex-1 rounded-sm border border-border-strong bg-surface px-2 py-1 font-mono text-[10px] text-ink hover:border-accent hover:text-accent disabled:opacity-45 cursor-pointer"
+                                  >
+                                    Restore
+                                  </button>
+                                  {kvInfo?.available && (
+                                    <button
+                                      type="button"
+                                      disabled={kvBusy}
+                                      onClick={() => void handleKvAction('delete')}
+                                      className="rounded-sm border border-border-strong bg-surface px-2 py-1 font-mono text-[10px] text-ink-muted hover:border-status-err hover:text-status-err disabled:opacity-45 cursor-pointer"
+                                    >
+                                      Clear
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
                               <div className="flex items-center justify-between pt-0.5 gap-2">
                                 <button
                                   type="button"
@@ -2356,6 +2512,131 @@ export function WorkspaceView({
                                     {compactingManual || activeSession.status === 'compacting'
                                       ? 'Compacting...'
                                       : 'Compact'}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {activeSession && (
+                        <div className="relative">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVerifyPopoverOpen((v) => !v);
+                              setUsagePopoverOpen(false);
+                            }}
+                            title="Fix-Until-Green verification loop (runs command after Build edits and auto-fixes failures)"
+                            className={`inline-flex items-center gap-1 rounded-sm border px-2 py-1 font-mono text-[10px] transition-colors cursor-pointer ${
+                              activeSession.verification?.enabled
+                                ? activeSession.verification.lastStatus === 'passed'
+                                  ? 'border-status-ok/50 bg-status-ok/10 text-status-ok'
+                                  : activeSession.verification.lastStatus === 'failed'
+                                    ? 'border-status-err/50 bg-status-err/10 text-status-err'
+                                    : 'border-accent/50 bg-accent-soft/30 text-accent'
+                                : 'border-border-subtle bg-canvas text-ink-muted hover:border-accent hover:text-ink'
+                            }`}
+                          >
+                            <span>
+                              {activeSession.verification?.lastStatus === 'running' || verifyRunning
+                                ? 'Verify…'
+                                : activeSession.verification?.enabled
+                                  ? activeSession.verification.lastStatus === 'passed'
+                                    ? 'Verify ✓'
+                                    : activeSession.verification.lastStatus === 'failed'
+                                      ? 'Verify ✕'
+                                      : 'Verify ON'
+                                  : 'Verify'}
+                            </span>
+                          </button>
+
+                          {verifyPopoverOpen && (
+                            <div className="absolute bottom-full right-0 mb-2 w-80 rounded-sm border border-border-strong bg-surface shadow-xl p-3.5 space-y-3 z-30 text-xs">
+                              <div className="flex items-center justify-between">
+                                <span className="kinetic-heading text-xs text-ink flex items-center gap-1.5">
+                                  <span>Fix-Until-Green Loop</span>
+                                  <KineticSlashes size="xs" />
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setVerifyPopoverOpen(false)}
+                                  className="text-[11px] text-ink-muted hover:text-ink cursor-pointer"
+                                >
+                                  Close
+                                </button>
+                              </div>
+                              <p className="text-[11px] text-ink-muted leading-relaxed">
+                                Runs automatically after file edits in Build mode and feeds failures back to the agent up to the retry limit.
+                              </p>
+                              <div className="space-y-2">
+                                <div>
+                                  <label className="block text-[10px] font-mono text-ink-muted mb-1">
+                                    Verification command
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={verifyCmdDraft}
+                                    onChange={(e) => setVerifyCmdDraft(e.target.value)}
+                                    placeholder="e.g. npm test, npm run lint, pytest, cargo test"
+                                    className="w-full rounded-sm border border-border-strong bg-canvas px-2 py-1.5 font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
+                                  />
+                                </div>
+                                <div className="flex items-center justify-between gap-3">
+                                  <label className="text-[11px] text-ink-secondary">Max auto-fix retries</label>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={8}
+                                    value={verifyMaxAttempts}
+                                    onChange={(e) =>
+                                      setVerifyMaxAttempts(Math.max(1, Math.min(8, Number(e.target.value) || 3)))
+                                    }
+                                    className="w-16 rounded-sm border border-border-strong bg-canvas px-2 py-1 font-mono text-[11px] text-ink text-right focus:border-accent focus:outline-none"
+                                  />
+                                </div>
+                                <label className="flex items-center gap-2 text-[11px] text-ink-secondary cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={verifyAutoRewind}
+                                    onChange={(e) => setVerifyAutoRewind(e.target.checked)}
+                                    className="accent-accent"
+                                  />
+                                  <span>Auto-rewind files if retries are exhausted</span>
+                                </label>
+                              </div>
+                              {activeSession.verification?.lastOutput && (
+                                <pre className="max-h-24 overflow-y-auto rounded-sm border border-border-subtle bg-canvas p-2 font-mono text-[10px] text-ink-muted whitespace-pre-wrap">
+                                  {activeSession.verification.lastOutput.slice(-600)}
+                                </pre>
+                              )}
+                              <div className="flex items-center justify-between gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  disabled={verifyRunning || !verifyCmdDraft.trim()}
+                                  onClick={() => void handleRunVerifyNow()}
+                                  className="rounded-sm border border-border-strong bg-canvas px-2.5 py-1 font-mono text-[11px] text-ink hover:border-accent hover:text-accent disabled:opacity-45 cursor-pointer"
+                                >
+                                  {verifyRunning ? 'Running…' : 'Run Now'}
+                                </button>
+                                <div className="flex items-center gap-1.5">
+                                  {activeSession.verification?.enabled && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleSaveVerification(false)}
+                                      className="rounded-sm border border-border-subtle px-2.5 py-1 text-[11px] text-ink-muted hover:text-status-err cursor-pointer"
+                                    >
+                                      Disable
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={!verifyCmdDraft.trim()}
+                                    onClick={() => void handleSaveVerification(true)}
+                                    className="rounded-sm bg-accent px-2.5 py-1 text-[11px] font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-45 cursor-pointer"
+                                  >
+                                    {activeSession.verification?.enabled ? 'Save' : 'Enable Loop'}
                                   </button>
                                 </div>
                               </div>

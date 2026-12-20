@@ -79,7 +79,7 @@ export async function proxyRemoteProviderChat(
       method: 'POST',
       headers,
       body: JSON.stringify(upstreamBody),
-      signal: abortCtrl.signal,
+      signal: AbortSignal.any([abortCtrl.signal, AbortSignal.timeout(120_000)]),
     });
 
     const contentType = upstreamRes.headers.get('content-type') || 'application/json';
@@ -102,15 +102,26 @@ export async function proxyRemoteProviderChat(
     }
 
     const reader = upstreamRes.body.getReader();
+    let chunkTimer: NodeJS.Timeout | null = null;
+    const resetChunkTimer = () => {
+      if (chunkTimer) clearTimeout(chunkTimer);
+      chunkTimer = setTimeout(() => {
+        abortCtrl.abort();
+        void reader.cancel().catch(() => {});
+      }, 90_000);
+    };
+    resetChunkTimer();
     try {
       while (!abortCtrl.signal.aborted && !res.writableEnded) {
         const { done, value } = await reader.read();
         if (done) break;
+        resetChunkTimer();
         if (!res.writableEnded) {
           res.write(Buffer.from(value));
         }
       }
     } finally {
+      if (chunkTimer) clearTimeout(chunkTimer);
       await reader.cancel().catch(() => {});
       if (!res.writableEnded) {
         res.end();
@@ -197,7 +208,7 @@ async function proxyAnthropicAsOpenAI(
         ...(systemParts.length > 0 ? { system: systemParts.join('\n\n') } : {}),
         messages: anthropicMessages,
       }),
-      signal: abortCtrl.signal,
+      signal: AbortSignal.any([abortCtrl.signal, AbortSignal.timeout(120_000)]),
     });
 
     const data = (await upstreamRes.json().catch(() => ({}))) as {

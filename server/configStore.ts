@@ -18,6 +18,7 @@ import {
   hasExplicitFlag,
   tokenizeCliArgs,
 } from '../shared/cliArgs.ts';
+import { getKvCacheDir } from './kvCacheService.ts';
 import {
   KV_CACHE_TYPES,
   LAZY_MODES,
@@ -534,6 +535,13 @@ export function buildLlamaServerCommand(
   }
   if (a.draftNgl !== null && !hasExplicitFlag(passthrough, ['-ngld', '--gpu-layers-draft', '--n-gpu-layers-draft'])) {
     llamaArgs.push('-ngld', String(a.draftNgl));
+  }
+  if (!hasExplicitFlag(passthrough, ['--slot-save-path'])) {
+    try {
+      llamaArgs.push('--slot-save-path', getKvCacheDir());
+    } catch {
+      // ignore if directory cannot be created
+    }
   }
 
   // Serialize all additional structured catalog flags (sampling, prompting, hardware, server, logging, etc.)

@@ -18,6 +18,21 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DESKTOP_TOKEN = crypto.randomBytes(32).toString('hex');
 
+function logDesktopError(kind, err) {
+  const msg = err instanceof Error ? err.stack || err.message : String(err);
+  console.error(`[llamero:desktop:${kind}] ${msg}`);
+  try {
+    const logDir = path.join(ROOT_DIR, '.llamad');
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.appendFileSync(path.join(logDir, 'desktop-crash.log'), `[${new Date().toISOString()}] [${kind}] ${msg}\n`);
+  } catch {
+    // ignore
+  }
+}
+
+process.on('unhandledRejection', (reason) => logDesktopError('unhandledRejection', reason));
+process.on('uncaughtException', (err) => logDesktopError('uncaughtException', err));
+
 // Enforce a single desktop instance so double-clicking or relaunching never
 // spawns duplicate Electron windows or multiple backend servers.
 const gotSingleInstanceLock = app.requestSingleInstanceLock();

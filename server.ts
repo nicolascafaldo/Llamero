@@ -67,7 +67,14 @@ import { NetworkManager } from './server/networkManager.ts';
 import { SwarmManager } from './server/swarmManager.ts';
 import { StoreService } from './server/storeService.ts';
 import { warmHostEnvironment } from './server/hostEnvironment.ts';
-import type { AgentMode, ArtifactType, HarnessConfig } from './shared/harnessTypes.ts';
+import { computeAutoTuneRecommendation } from './server/autoTunerService.ts';
+import {
+  deleteSessionKvCache,
+  getSessionKvCacheStatus,
+  restoreSessionKvCache,
+  saveSessionKvCache,
+} from './server/kvCacheService.ts';
+import type { AgentMode, ArtifactType, HarnessConfig, VerificationConfig } from './shared/harnessTypes.ts';
 import type { ModelProviderId } from './shared/oauthTypes.ts';
 import type { SwarmLaunchRequest } from './shared/swarmTypes.ts';
 import type { StoreInstallRequest, StoreRegistryConfig } from './shared/storeTypes.ts';
@@ -78,6 +85,26 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 const DESKTOP_MODE = process.env.LLAMERO_DESKTOP_MODE === '1';
 const DESKTOP_TOKEN = process.env.LLAMERO_DESKTOP_TOKEN || '';
 const DEFAULT_WEB_PORT = Number.parseInt(process.env.LLAMERO_WEB_PORT || '3000', 10) || 3000;
+
+function logServerCrash(kind: string, err: unknown): void {
+  const detail = err instanceof Error ? err.stack || err.message : String(err);
+  console.error(`[llamero:${kind}] ${detail}`);
+  try {
+    const dir = path.resolve(process.cwd(), '.llamad');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'server-crash.log'), `[${new Date().toISOString()}] [${kind}] ${detail}\n`);
+  } catch {
+    // ignore log write failures
+  }
+}
+
+process.on('unhandledRejection', (reason) => {
+  logServerCrash('unhandledRejection', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  logServerCrash('uncaughtException', err);
+});
 
 function timingSafeStringEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
@@ -472,6 +499,12 @@ async function startServer() {
             if (!res.headersSent) {
               res.status(502).json({ error: { message: 'Upstream llama-server stream failed.' } });
             } else if (!res.writableEnded) {
+              res.end();
+            }
+          });
+          upstreamRes.on('close', () => {
+            finishTracking();
+            if (!res.writableEnded && !res.destroyed) {
               res.end();
             }
           });
@@ -1487,10 +1520,116 @@ async function startServer() {
           ? { personaId: body.personaId }
           : {}),
         ...(typeof body.modelAlias === 'string' ? { modelAlias: body.modelAlias } : {}),
+        ...(body.verification !== undefined
+          ? { verification: body.verification as VerificationConfig | null }
+          : {}),
       });
       res.json({ session });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update session.' });
+    }
+  });
+
+  app.post('/api/sessions/:id/verify', async (req, res) => {
+    try {
+      const command = typeof req.body?.command === 'string' ? req.body.command.trim() : undefined;
+      const result = await orchestrator.runSessionVerification(req.params.id, command);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Verification failed.' });
+    }
+  });
+
+  app.get('/api/sessions/:id/kv-cache', (req, res) => {
+    const session = orchestrator.getSession(req.params.id);
+    const status = getSessionKvCacheStatus(req.params.id, session?.modelAlias);
+    res.json(status);
+  });
+
+  app.post('/api/sessions/:id/kv-cache/save', async (req, res) => {
+    try {
+      const session = orchestrator.getSession(req.params.id);
+      if (!session) {
+        res.status(404).json({ error: 'Session not found.' });
+        return;
+      }
+      if (lifecycle.getEffectiveMode() !== 'live' || lifecycle.getStatus().state !== 'running') {
+        res.status(400).json({ error: 'Local llama-server is not running.' });
+        return;
+      }
+      const result = await saveSessionKvCache(
+        lifecycle.getConfig().upstreamPort,
+        session.id,
+        session.modelAlias
+      );
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'KV cache save failed.' });
+    }
+  });
+
+  app.post('/api/sessions/:id/kv-cache/restore', async (req, res) => {
+    try {
+      const session = orchestrator.getSession(req.params.id);
+      if (!session) {
+        res.status(404).json({ error: 'Session not found.' });
+        return;
+      }
+      if (lifecycle.getEffectiveMode() !== 'live' || lifecycle.getStatus().state !== 'running') {
+        res.status(400).json({ error: 'Local llama-server is not running.' });
+        return;
+      }
+      const result = await restoreSessionKvCache(
+        lifecycle.getConfig().upstreamPort,
+        session.id,
+        session.modelAlias
+      );
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'KV cache restore failed.' });
+    }
+  });
+
+  app.delete('/api/sessions/:id/kv-cache', (req, res) => {
+    const removed = deleteSessionKvCache(req.params.id);
+    res.json({ ok: true, removed });
+  });
+
+  app.post('/api/models/auto-tune', (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const daemonCfg = lifecycle.getConfig();
+      const alias = typeof body.alias === 'string' ? body.alias.trim() : '';
+      const existing = alias ? daemonCfg.models[alias] : undefined;
+      const recommendation = computeAutoTuneRecommendation(
+        {
+          alias: alias || existing?.alias || 'model',
+          ggufPath:
+            typeof body.ggufPath === 'string' ? body.ggufPath : existing?.ggufPath || '',
+          hfRepo:
+            typeof body.hfRepo === 'string' ? body.hfRepo : existing?.hfRepo || '',
+          hfQuant:
+            typeof body.hfQuant === 'string' ? body.hfQuant : existing?.hfQuant || '',
+          parallel:
+            typeof body.parallel === 'number' && body.parallel > 0
+              ? body.parallel
+              : existing?.llamaArgs.parallel || 1,
+        },
+        daemonCfg,
+        latestTelemetry,
+        lifecycle.getStatus().hostInfo
+      );
+      res.json(recommendation);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Auto-tune failed.' });
     }
   });
 
