@@ -476,7 +476,7 @@ The exact next action to execute and any open checklist items or unresolved erro
  * Plain `chars / 3.8` underestimates code, JSON tool schemas, diffs, and line-numbered files by 30–45%
  * because punctuation, operators, digits, newlines, and multi-byte UTF-8 each emit dense BPE tokens.
  */
-function estimateTextTokens(text: string): number {
+export function estimateTextTokens(text: string): number {
   if (!text) return 0;
   const len = text.length;
   // Fast sampling on very large strings (> 32 KB) so estimation stays < 0.2ms
@@ -606,7 +606,7 @@ function extractExplicitParallelFromExtraArgs(extraArgs?: string[]): number | nu
   return null;
 }
 
-function isContextOverflowError(errText: string): boolean {
+export function isContextOverflowError(errText: string): boolean {
   return /exceeds the available context size|context_length_exceeded|maximum context length|context window|context size exceeded|prompt is too (?:long|large)|input(?:\s+length)?\s+(?:exceeds|is too long)|too many tokens|tokens?\s+exceed|failed to find free space in the kv cache|not enough space in (?:the )?kv cache|kv cache is full|no kv slot|n_ctx/i.test(
     errText
   );
@@ -616,7 +616,7 @@ function isContextOverflowError(errText: string): boolean {
  * Extracts the server's true per-slot context size when llama-server or an OpenAI-compatible
  * endpoint rejects a prompt with e.g. "exceeds the available context size (8192 tokens)".
  */
-function extractContextLimitFromError(errText: string): number | null {
+export function extractContextLimitFromError(errText: string): number | null {
   const patterns = [
     /available context size\s*\(?\s*(\d{3,8})\s*(?:tokens?)?\s*\)?/i,
     /context (?:window|length|size)(?: is| of)?\s*\(?\s*(\d{3,8})\s*(?:tokens?)?\s*\)?/i,
@@ -639,7 +639,7 @@ function extractContextLimitFromError(errText: string): number | null {
  * Caps a single tool result proportionally to the active model's per-slot context window
  * so no single MCP, custom tool, skill, or file dump can overflow `n_ctx` before compaction runs.
  */
-function capToolOutputForContext(
+export function capToolOutputForContext(
   output: string | undefined,
   toolLabel: string,
   maxContextTokens: number
@@ -3132,12 +3132,34 @@ export class AgentOrchestrator extends EventEmitter {
         this.config.agents.find((a) => a.id === session.agentId) ||
         this.config.agents[0];
       const persona = this.resolvePersonaProfile(session.personaId);
+      if (
+        !isRemoteModel &&
+        runtimeStatus.effectiveMode === 'live' &&
+        (runtimeStatus.state !== 'running' || runtimeStatus.activeAlias !== modelAlias)
+      ) {
+        let bootSlot = false;
+        try {
+          bootSlot = await this.acquireGpuSlot(session, modelAlias, controller.signal);
+          session.activity = `Loading ${modelAlias} into llama-server...`;
+          this.emit('session-update', session);
+          await this.lifecycle.ensureModelReady(modelAlias, 'agent_turn');
+        } finally {
+          if (bootSlot) this.releaseGpuSlot();
+        }
+      }
+      const preBudget = this.refreshSessionBudget(session);
+      let inlineCharBudget = Math.min(48_000, Math.max(3_500, Math.floor(preBudget.maxContextTokens * 0.75)));
       const agentsMd = readAgentsMd(session.workspacePath);
       const attachmentBlocks: string[] = [];
+      const agentsMdCap = Math.min(4000, Math.floor(inlineCharBudget * 0.3));
+      inlineCharBudget -= agentsMd.exists ? Math.min(agentsMd.content.length, agentsMdCap) : 0;
       for (const rel of attachments.slice(0, 6)) {
         try {
           const file = readWorkspaceFile(session.workspacePath, rel);
-          attachmentBlocks.push(`### Attached File: ${file.relativePath}\n\`\`\`\n${file.content.slice(0, 8000)}\n\`\`\``);
+          const take = Math.min(8000, Math.max(0, inlineCharBudget));
+          if (take < 300) break;
+          inlineCharBudget -= Math.min(take, file.content.length);
+          attachmentBlocks.push(`### Attached File: ${file.relativePath}\n\`\`\`\n${file.content.slice(0, take)}\n\`\`\``);
         } catch {
           // skip unreadable attachment
         }
@@ -3153,8 +3175,8 @@ export class AgentOrchestrator extends EventEmitter {
         : '';
 
       const agentsMdSnippet = agentsMd.exists
-        ? agentsMd.content.length > 4000
-          ? `${agentsMd.content.slice(0, 4000)}\n...[truncated — call read_file("AGENTS.md") for full contents]`
+        ? agentsMd.content.length > agentsMdCap
+          ? `${agentsMd.content.slice(0, agentsMdCap)}\n...[truncated — call read_file("AGENTS.md") for full contents]`
           : agentsMd.content
         : '';
 
@@ -3181,7 +3203,7 @@ export class AgentOrchestrator extends EventEmitter {
           .filter(Boolean)
           .join('\n');
 
-      let tools = this.buildToolsForSession(session);
+      let tools = this.buildToolsForSession(session, preBudget.maxContextTokens);
       let systemPrompt = composeSystemPrompt(tools);
 
       let budget = this.refreshSessionBudget(session);
@@ -3213,6 +3235,7 @@ export class AgentOrchestrator extends EventEmitter {
 
       // Unlimited tool/skill/MCP calling loop — human Stop/Interrupt controls termination
       let overflowRetries = 0;
+      let stepsSinceLastCompact = 2;
       let nativeToolsDisabled = false;
       let turnEditedFiles = false;
       let verifyAttempts = 0;
@@ -3226,6 +3249,7 @@ export class AgentOrchestrator extends EventEmitter {
         let overflowErrorText: string | null = null;
         let toolCompatFallbackReason: string | null = null;
         let capturedReasoning = '';
+        let finishReason: string | null = null;
         let assistantMsg: AgentMessage | null = null;
         let lastActivityEmitAt = 0;
 
@@ -3254,6 +3278,7 @@ export class AgentOrchestrator extends EventEmitter {
           if (
             !isRemoteModel &&
             !needsModelLoad &&
+            this.getModelParallelSlots(modelAlias) === 1 &&
             this.lifecycle.getEffectiveMode() === 'live'
           ) {
             const kvKey = `${modelAlias}:${curStatus.readyAt ?? 0}`;
@@ -3390,6 +3415,8 @@ export class AgentOrchestrator extends EventEmitter {
                 } else if (typeof payload.timings?.predicted_n === 'number') {
                   exactOutputTokens = payload.timings.predicted_n;
                 }
+                const fr0 = (payload.choices?.[0] as { finish_reason?: string | null } | undefined)?.finish_reason;
+                if (typeof fr0 === 'string') finishReason = fr0;
                 const msg = payload.choices?.[0]?.message;
                 const rText =
                   typeof msg?.reasoning_content === 'string'
@@ -3519,6 +3546,8 @@ export class AgentOrchestrator extends EventEmitter {
                 }
 
                 const choice = parsed.choices?.[0];
+                const frS = (choice as { finish_reason?: string | null } | undefined)?.finish_reason;
+                if (typeof frS === 'string') finishReason = frS;
                 const delta = choice?.delta;
                 const rChunk =
                   typeof delta?.reasoning_content === 'string'
@@ -3677,6 +3706,31 @@ export class AgentOrchestrator extends EventEmitter {
                 delta: assistantMsg.content,
                 activity: null,
               });
+            }
+
+            // finish_reason=length: generation hit n_ctx mid-<think> or mid tool-call JSON -> compact and retry
+            if (
+              !overflowErrorText &&
+              !toolCompatFallbackReason &&
+              !controller.signal.aborted &&
+              finishReason === 'length' &&
+              overflowRetries < 2
+            ) {
+              const brokenArgs = rawToolCalls.some((tc) => {
+                try {
+                  JSON.parse(tc.argsText || '{}');
+                  return false;
+                } catch {
+                  return true;
+                }
+              });
+              if (
+                brokenArgs ||
+                (rawToolCalls.length === 0 && !assistantMsg.content.trim() && capturedReasoning.trim().length > 0)
+              ) {
+                overflowErrorText = 'Generation hit context window limit (finish_reason=length)';
+                rawToolCalls = [];
+              }
             }
 
             // If a local llama-server returned HTTP 200 with 0 tokens while native tools were attached,
@@ -3928,10 +3982,29 @@ export class AgentOrchestrator extends EventEmitter {
         for (const tc of rawToolCalls) {
           if (controller.signal.aborted) break;
           let parsedArgs: Record<string, unknown> = {};
+          let badJson: string | null = null;
           try {
             parsedArgs = JSON.parse(tc.argsText || '{}') as Record<string, unknown>;
-          } catch {
-            parsedArgs = {};
+          } catch (jerr) {
+            badJson = jerr instanceof Error ? jerr.message : 'parse error';
+          }
+          if (badJson) {
+            const badRec: ToolCallRecord = {
+              id: tc.id,
+              name: tc.name,
+              displayName: tc.name,
+              args: {},
+              status: 'error',
+              output: `Invalid JSON tool arguments (${badJson}). Re-issue this tool call with valid JSON; for large edits use patch_file in smaller chunks.`,
+            } as ToolCallRecord;
+            assistantMsg.toolCalls = assistantMsg.toolCalls || [];
+            assistantMsg.toolCalls.push(badRec);
+            conversation.push(
+              nativeToolsDisabled
+                ? { role: 'user', content: `[Tool Result: ${tc.name}]\n${badRec.output}` }
+                : { role: 'tool', tool_call_id: tc.id, content: badRec.output || '' }
+            );
+            continue;
           }
           const rec = await this.executeToolWithPolicy(session, assistantMsg, tc.id, tc.name, parsedArgs, controller.signal);
           const normalizedCallName = normalizeUniversalName(tc.name, tc.name);
@@ -3982,11 +4055,22 @@ export class AgentOrchestrator extends EventEmitter {
 
         const nextPayloadTokens =
           estimatePayloadTokens(conversation) + (nativeToolsDisabled ? 0 : toolSchemaTokens);
+        stepsSinceLastCompact += 1;
+        const exactBase = (exactInputTokens ?? 0) + (exactOutputTokens ?? 0);
+        const addedToolTokens = rawToolCalls.reduce((sum, tc) => {
+          const r = assistantMsg?.toolCalls?.find((x) => x.id === tc.id);
+          return sum + estimateTextTokens(r?.output || '');
+        }, 0);
         const updatedCtx = Math.max(
-          session.usage.contextTokens,
+          exactBase > 0 ? exactBase + addedToolTokens : 0,
           estimateTokens(session.messages),
           nextPayloadTokens
         );
+        const lastRec = assistantMsg.toolCalls?.[assistantMsg.toolCalls.length - 1];
+        const carryChars = Math.min(2800, Math.floor(budget.maxContextTokens * 0.25));
+        const latestToolCarryover = lastRec?.output
+          ? `[${lastRec.name}] ${lastRec.output.slice(0, carryChars)}`
+          : undefined;
         session.tokenEstimate = updatedCtx;
         session.usage.contextTokens = updatedCtx;
         session.updatedAt = Date.now();
@@ -4003,9 +4087,11 @@ export class AgentOrchestrator extends EventEmitter {
         if (
           budget.autoCompactEnabled &&
           updatedCtx >= budget.autoCompactThresholdTokens &&
+          (stepsSinceLastCompact >= 2 || updatedCtx >= Math.floor(budget.maxContextTokens * 0.9)) &&
           this.hasCompactableHistory(session) &&
           !controller.signal.aborted
         ) {
+          stepsSinceLastCompact = 0;
           const { activeMessages } = getActiveWindowSlice(session.messages);
           const { prunedCount } = this.pruneOldToolOutputs(activeMessages, budget);
           if (prunedCount > 0) {
@@ -4027,6 +4113,7 @@ export class AgentOrchestrator extends EventEmitter {
           budget = this.refreshSessionBudget(session);
           conversation = this.buildConversationForLlm(session, systemPrompt, {
             midTurnContinuation: true,
+            recentToolCarryover: latestToolCarryover,
           });
         }
 
@@ -4090,6 +4177,7 @@ export class AgentOrchestrator extends EventEmitter {
         this.lifecycle.getEffectiveMode() === 'live' &&
         this.lifecycle.getStatus().state === 'running' &&
         this.lifecycle.getStatus().activeAlias === session.modelAlias &&
+        this.getModelParallelSlots(session.modelAlias) === 1 &&
         (session.usage?.contextTokens || 0) >= 2048
       ) {
         const upPort = this.lifecycle.getConfig().upstreamPort;
@@ -4885,7 +4973,7 @@ export class AgentOrchestrator extends EventEmitter {
         });
         rec.output =
           hits.length > 0
-            ? `${hits.map((h) => `${h.file}:${h.line}: ${h.text}`).join('\n')}${hits.length >= 80 ? '\n[Showing first 80 matches. Narrow with path or glob.]' : ''}`
+            ? `${hits.map((h) => `${h.file}:${h.line}: ${h.text.length > 320 ? h.text.slice(0, 320) + "…" : h.text}`).join('\n')}${hits.length >= 80 ? '\n[Showing first 80 matches. Narrow with path or glob.]' : ''}`
             : `No matches found for "${q}" under "${subPath}"${glob ? ` (glob: ${glob})` : ''}.`;
       } else if (key === 'check-installed') {
         const rawNames = Array.isArray(args.names)
