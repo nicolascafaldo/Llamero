@@ -19,7 +19,21 @@
 
 ---
 
-## Supported Package Kinds
+## Security & Install Pipeline
+
+```mermaid
+flowchart LR
+    Feed["Registry Index (HTTPS / file:// / Built-in Fallback)"] --> Fetch["Download Archive to Staging Temp Dir"]
+    Fetch --> Integrity["Verify SHA-256 Digest"]
+    Integrity --> SafeExtract["Zip-Slip, Absolute Path & Symlink Check"]
+    SafeExtract --> Audit["Static Security Audit (Shell / Network / FS / Credentials)"]
+    Audit --> Modal["User Pre-Install Review Modal"]
+    Modal -->|"Cancel"| Cleanup["Delete Staging Temp Dir"]
+    Modal -->|"Confirm & Install"| Commit["Atomic Move to Target Dir + Hot-Reload"]
+    Commit --> Note["MCP Servers Default to enabled: false"]
+```
+
+## Supported Package Kinds & Install Tree
 
 | Kind | Install Location | Registration |
 | --- | --- | --- |
@@ -27,6 +41,18 @@
 | `mcp` | `extensions/mcps/<id>/` | Registered under `mcp.<id>` in `llamero.jsonc` |
 | `tool` | `extensions/tools/<id>.{mjs,py,sh}` | Auto-loaded as executable custom tool (`chmod 0755`) |
 | `persona` | `.llamad/personas/<id>.json` | Merged into `harness.agents` personas list |
+
+```text
+Llamero/
+├── llamero.jsonc                 # Store registries, MCP server entries & disabled tools
+├── extensions/
+│   ├── plugins/<id>/SKILL.md     # Installed slash-command plugins & skills
+│   ├── mcps/<id>/                # Installed MCP servers (disabled by default until enabled)
+│   └── tools/<id>.{mjs,py,sh}    # Installed executable custom tools (chmod 0755)
+└── .llamad/
+    ├── personas/<id>.json        # Installed community personas
+    └── store/installed.json      # Local install ledger (version, SHA-256, source registry)
+```
 
 ---
 
