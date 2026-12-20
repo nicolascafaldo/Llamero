@@ -42,10 +42,12 @@ function execHookCommand(
   timeoutMs: number
 ): Promise<{ exitCode: number; output: string }> {
   return new Promise((resolve) => {
+    const isPosix = process.platform !== 'win32';
     const child = spawn('/bin/bash', ['-lc', command], {
       cwd,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: isPosix,
     });
     let out = '';
     let settled = false;
@@ -57,10 +59,18 @@ function execHookCommand(
     };
 
     const timer = setTimeout(() => {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore
+      if (isPosix && child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        }
+      } else {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
       }
       finish(124, `${out}\n[hook timed out after ${timeoutMs}ms]`);
     }, timeoutMs);

@@ -320,7 +320,8 @@ function httpPostLocalStream(
   port: number,
   urlPath: string,
   payload: unknown,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  isMakingProgress?: () => boolean
 ): Promise<LocalHttpStreamResponse> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -332,18 +333,28 @@ function httpPostLocalStream(
 
     const bodyStr = JSON.stringify(payload);
     let settled = false;
-
-    const headerTimer = setTimeout(() => {
-      if (!settled) {
+    const headerStartedAt = Date.now();
+    const MAX_HEADER_WAIT_MS = 900_000; // 15m absolute ceiling
+    let headerTimer: NodeJS.Timeout | null = null;
+    const armHeaderTimer = (waitMs: number) => {
+      if (headerTimer) clearTimeout(headerTimer);
+      headerTimer = setTimeout(() => {
+        if (settled) return;
+        if (isMakingProgress?.() && Date.now() - headerStartedAt < MAX_HEADER_WAIT_MS) {
+          armHeaderTimer(120_000);
+          return;
+        }
+        const elapsedSec = Math.round((Date.now() - headerStartedAt) / 1000);
         const timeoutErr = new Error(
-          `Timed out waiting for response headers from local proxy (${urlPath}) after 360s.`
+          `Timed out waiting for response headers from local proxy (${urlPath}) after ${elapsedSec}s.`
         );
         req.destroy(timeoutErr);
         settled = true;
         signal?.removeEventListener('abort', onAbort);
         reject(timeoutErr);
-      }
-    }, 360_000);
+      }, waitMs);
+    };
+    armHeaderTimer(360_000);
 
     const req = http.request(
       {
@@ -361,7 +372,7 @@ function httpPostLocalStream(
         },
       },
       (res) => {
-        clearTimeout(headerTimer);
+        if (headerTimer) clearTimeout(headerTimer);
         const cleanupAbort = () => {
           signal?.removeEventListener('abort', onAbort);
         };
@@ -405,7 +416,7 @@ function httpPostLocalStream(
     });
 
     const onAbort = () => {
-      clearTimeout(headerTimer);
+      if (headerTimer) clearTimeout(headerTimer);
       const abortErr = new Error('Aborted');
       abortErr.name = 'AbortError';
       req.destroy(abortErr);
@@ -417,7 +428,7 @@ function httpPostLocalStream(
     signal?.addEventListener('abort', onAbort, { once: true });
 
     req.on('error', (err) => {
-      clearTimeout(headerTimer);
+      if (headerTimer) clearTimeout(headerTimer);
       signal?.removeEventListener('abort', onAbort);
       if (!settled) {
         settled = true;
@@ -1415,13 +1426,30 @@ export class AgentOrchestrator extends EventEmitter {
 
     const started = Date.now();
     const res = await new Promise<{ exitCode: number; output: string }>((resolve) => {
+      const isPosix = process.platform !== 'win32';
       const child = spawn('/bin/bash', ['-lc', cmd], {
         cwd: session.workspacePath,
         env: getEnrichedEnv({ LLAMERO_VERIFY_SESSION: session.id }),
         stdio: ['ignore', 'pipe', 'pipe'],
+        detached: isPosix,
       });
       let out = '';
       let settled = false;
+      const killGroup = () => {
+        if (isPosix && child.pid) {
+          try {
+            process.kill(-child.pid, 'SIGKILL');
+            return;
+          } catch {
+            // fall back
+          }
+        }
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      };
       const finish = (exitCode: number, text: string) => {
         if (settled) return;
         settled = true;
@@ -1430,20 +1458,12 @@ export class AgentOrchestrator extends EventEmitter {
         resolve({ exitCode, output: text.trim().slice(-6000) });
       };
       const onAbort = () => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
+        killGroup();
         finish(130, `${out}\n[verification aborted]`);
       };
       signal?.addEventListener('abort', onAbort, { once: true });
       const timer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
+        killGroup();
         finish(124, `${out}\n[verification timed out after 60s]`);
       }, 60_000);
       child.stdout?.on('data', (chunk) => {
@@ -2020,9 +2040,22 @@ export class AgentOrchestrator extends EventEmitter {
       }
 
       const compactionTimeoutCtrl = new AbortController();
-      const compactionTimer = setTimeout(() => {
-        compactionTimeoutCtrl.abort(new Error('Compaction LLM request timed out after 90s'));
-      }, 90_000);
+      const compactionStartedAt = Date.now();
+      let compactionTimer: NodeJS.Timeout | null = null;
+      const armCompactionTimer = (waitMs: number) => {
+        if (compactionTimer) clearTimeout(compactionTimer);
+        compactionTimer = setTimeout(() => {
+          const live = !isRemoteModel ? this.lifecycle.getLiveGenerationProgress(modelAlias) : null;
+          if (live && Date.now() - live.updatedAt < 45_000 && Date.now() - compactionStartedAt < 240_000) {
+            armCompactionTimer(60_000);
+            return;
+          }
+          compactionTimeoutCtrl.abort(
+            new Error(`Compaction LLM request timed out after ${Math.round((Date.now() - compactionStartedAt) / 1000)}s`)
+          );
+        }, waitMs);
+      };
+      armCompactionTimer(90_000);
       const onParentAbort = () => compactionTimeoutCtrl.abort(options?.signal?.reason);
       options?.signal?.addEventListener('abort', onParentAbort, { once: true });
 
@@ -2144,7 +2177,7 @@ export class AgentOrchestrator extends EventEmitter {
           }`
         );
       } finally {
-        clearTimeout(compactionTimer);
+        if (compactionTimer) clearTimeout(compactionTimer);
         options?.signal?.removeEventListener('abort', onParentAbort);
         if (holdingSlot) {
           this.releaseGpuSlot();
@@ -3251,6 +3284,8 @@ export class AgentOrchestrator extends EventEmitter {
       let verifyAttempts = 0;
       let lastToolSignature = '';
       let consecutiveSameToolCount = 0;
+      const recentToolSignatures: string[] = [];
+      let consecutiveErrorSteps = 0;
       while (!controller.signal.aborted) {
         let holdsGpuSlot = false;
         let rawToolCalls: Array<{ id: string; name: string; argsText: string }> = [];
@@ -3356,7 +3391,13 @@ export class AgentOrchestrator extends EventEmitter {
             this.localPort,
             '/v1/chat/completions',
             requestPayload,
-            controller.signal
+            controller.signal,
+            !isRemoteModel
+              ? () => {
+                  const live = this.lifecycle.getLiveGenerationProgress(modelAlias);
+                  return Boolean(live && Date.now() - live.updatedAt < 45_000);
+                }
+              : undefined
           );
 
           if (!res.ok) {
@@ -3693,8 +3734,24 @@ export class AgentOrchestrator extends EventEmitter {
                   }
                 }
               };
+              const onLifecycleStatus = (st: { state: string; activeAlias: string | null; lastError: string | null }) => {
+                if (controller.signal.aborted) return;
+                if (st.state !== 'running' || (st.activeAlias && st.activeAlias !== modelAlias)) {
+                  try {
+                    res.stream.destroy(
+                      new Error(
+                        st.lastError ||
+                          `Model "${modelAlias}" stopped or unloaded mid-stream (state=${st.state}).`
+                      )
+                    );
+                  } catch {
+                    // ignore
+                  }
+                }
+              };
               if (!isRemoteModel) {
                 this.lifecycle.on('generation-progress', onGenProgress);
+                this.lifecycle.on('status', onLifecycleStatus);
               }
 
               resetStallTimer();
@@ -3718,6 +3775,7 @@ export class AgentOrchestrator extends EventEmitter {
                 if (stallTimer) clearTimeout(stallTimer);
                 if (!isRemoteModel) {
                   this.lifecycle.off('generation-progress', onGenProgress);
+                  this.lifecycle.off('status', onLifecycleStatus);
                 }
               }
               if (streamStalled) {
@@ -3994,13 +4052,34 @@ export class AgentOrchestrator extends EventEmitter {
           lastToolSignature = batchSignature;
           consecutiveSameToolCount = 1;
         }
-        if (consecutiveSameToolCount >= 6) {
+        if (batchSignature) {
+          recentToolSignatures.push(batchSignature);
+          if (recentToolSignatures.length > 8) recentToolSignatures.shift();
+        }
+        const isPingPongLoop =
+          recentToolSignatures.length >= 6 &&
+          (() => {
+            const n = recentToolSignatures.length;
+            const a = recentToolSignatures[n - 6];
+            const b = recentToolSignatures[n - 5];
+            return (
+              a !== b &&
+              recentToolSignatures[n - 4] === a &&
+              recentToolSignatures[n - 3] === b &&
+              recentToolSignatures[n - 2] === a &&
+              recentToolSignatures[n - 1] === b
+            );
+          })();
+        if (consecutiveSameToolCount >= 6 || isPingPongLoop) {
+          const reasonLabel = isPingPongLoop
+            ? 'model alternated between the same two identical tool calls 3 times in a row'
+            : `model called the exact same tool with identical arguments ${consecutiveSameToolCount} times in a row`;
           this.lifecycle.addLog(
             'warn',
             'agent',
-            `Loop guard stopped session ${session.id}: model repeated identical tool call ${consecutiveSameToolCount} times (${batchSignature.slice(0, 120)}).`
+            `Loop guard stopped session ${session.id}: ${reasonLabel} (${batchSignature.slice(0, 120)}).`
           );
-          assistantMsg.content = `${assistantMsg.content}\n\n---\n**Stopped repeated tool loop**: the model called the exact same tool with identical arguments ${consecutiveSameToolCount} times in a row.`.trim();
+          assistantMsg.content = `${assistantMsg.content}\n\n---\n**Stopped repeated tool loop**: ${reasonLabel}.`.trim();
           session.status = 'idle';
           session.activity = null;
           session.updatedAt = Date.now();
@@ -4088,6 +4167,27 @@ export class AgentOrchestrator extends EventEmitter {
           ) {
             pausedForPlanReview = true;
           }
+        }
+
+        const batchToolCalls = assistantMsg.toolCalls || [];
+        if (batchToolCalls.length > 0 && batchToolCalls.every((r) => r.status === 'error')) {
+          consecutiveErrorSteps += 1;
+        } else {
+          consecutiveErrorSteps = 0;
+        }
+        if (consecutiveErrorSteps >= 8) {
+          this.lifecycle.addLog(
+            'warn',
+            'agent',
+            `Error-streak guard stopped session ${session.id}: ${consecutiveErrorSteps} consecutive tool batches failed.`
+          );
+          assistantMsg.content = `${assistantMsg.content}\n\n---\n**Stopped repeated tool errors**: ${consecutiveErrorSteps} consecutive tool calls failed without progress.`.trim();
+          session.status = 'idle';
+          session.activity = null;
+          session.updatedAt = Date.now();
+          saveSessionToDisk(session);
+          this.emit('session-update', session);
+          break;
         }
 
         // Refresh tools & system prompt manifest in case manage_mcp or lazy MCP execution connected new MCP tools mid-turn
@@ -4903,9 +5003,24 @@ export class AgentOrchestrator extends EventEmitter {
         this.emit('session-update', session);
 
         const decisionResult = await new Promise<{ decision: 'once' | 'session' | 'deny'; note?: string }>((resolve) => {
+          if (signal?.aborted) {
+            resolve({ decision: 'deny', note: 'Cancelled by user.' });
+            return;
+          }
+          let done = false;
+          const finish = (decision: 'once' | 'session' | 'deny', note?: string) => {
+            if (done) return;
+            done = true;
+            signal?.removeEventListener('abort', onAbort);
+            this.pendingApprovals.delete(approvalId);
+            this.emit('approvals-update', this.listPendingApprovals());
+            resolve({ decision, note });
+          };
+          const onAbort = () => finish('deny', 'Cancelled by user.');
+          signal?.addEventListener('abort', onAbort, { once: true });
           this.pendingApprovals.set(approvalId, {
             approval,
-            resolve: (decision, note) => resolve({ decision, note }),
+            resolve: (decision, note) => finish(decision, note),
           });
           this.emit('approvals-update', this.listPendingApprovals());
         });
@@ -5232,9 +5347,24 @@ export class AgentOrchestrator extends EventEmitter {
           payload?: QuestionAnswerPayload;
           interrupted?: boolean;
         }>((resolve) => {
+          if (signal?.aborted) {
+            resolve({ interrupted: true });
+            return;
+          }
+          let done = false;
+          const finish = (val: { payload?: QuestionAnswerPayload; interrupted?: boolean }) => {
+            if (done) return;
+            done = true;
+            signal?.removeEventListener('abort', onAbort);
+            this.pendingQuestions.delete(questionId);
+            this.emit('questions-update', this.listPendingQuestions());
+            resolve(val);
+          };
+          const onAbort = () => finish({ interrupted: true });
+          signal?.addEventListener('abort', onAbort, { once: true });
           this.pendingQuestions.set(questionId, {
             question: pending,
-            resolve,
+            resolve: finish,
           });
           this.emit('questions-update', this.listPendingQuestions());
         });
