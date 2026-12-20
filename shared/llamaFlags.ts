@@ -1291,6 +1291,16 @@ export const LLAMA_CPP_FLAG_CATALOG: LlamaFlagSpec[] = [
     options: ['on', 'off'],
   },
   {
+    key: 'slotSavePath',
+    flag: '--slot-save-path',
+    aliases: ['--slot-save-path'],
+    category: 'server',
+    label: 'Slot KV Cache Save Dir (--slot-save-path)',
+    description: 'Directory to save and restore persistent per-slot KV cache snapshots.',
+    valueType: 'string',
+    placeholder: '.llamad/kv-cache',
+  },
+  {
     key: 'sleepIdleSeconds',
     flag: '--sleep-idle-seconds',
     aliases: ['--sleep-idle-seconds'],

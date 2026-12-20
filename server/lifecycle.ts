@@ -94,6 +94,7 @@ export class LlamaLifecycleManager extends EventEmitter {
   private lastError: string | null = null;
   private activeRuntimeCtxSize: number | null = null;
   private activeBaseModelCtxSize: number | null = null;
+  private detectedRuntimeCtxByAlias = new Map<string, number>();
   private detectedBaseCtxByAlias = new Map<string, number>();
   private logs: DaemonLogEntry[] = [];
   private logSeq = 0;
@@ -122,6 +123,17 @@ export class LlamaLifecycleManager extends EventEmitter {
 
   public updateConfig(next: DaemonConfig): void {
     const binChanged = next.llamaServerBin !== this.config.llamaServerBin;
+    for (const [alias, prevModel] of Object.entries(this.config.models)) {
+      const nextModel = next.models[alias];
+      if (
+        !nextModel ||
+        JSON.stringify(prevModel.llamaArgs) !== JSON.stringify(nextModel.llamaArgs) ||
+        prevModel.ggufPath !== nextModel.ggufPath ||
+        prevModel.hfRepo !== nextModel.hfRepo
+      ) {
+        this.detectedRuntimeCtxByAlias.delete(alias);
+      }
+    }
     this.config = next;
     if (binChanged) {
       this.hostInfo = detectHostEnvironment(next.llamaServerBin);
@@ -210,7 +222,10 @@ export class LlamaLifecycleManager extends EventEmitter {
     runtimeCtxSize: number | null;
     baseModelCtxSize: number | null;
   } {
-    const runtimeCtxSize = this.activeAlias === alias ? this.activeRuntimeCtxSize : null;
+    const runtimeCtxSize =
+      (this.activeAlias === alias ? this.activeRuntimeCtxSize : null) ??
+      this.detectedRuntimeCtxByAlias.get(alias) ??
+      null;
     let baseModelCtxSize =
       (this.activeAlias === alias ? this.activeBaseModelCtxSize : null) ??
       this.detectedBaseCtxByAlias.get(alias) ??
@@ -232,25 +247,78 @@ export class LlamaLifecycleManager extends EventEmitter {
     return { runtimeCtxSize, baseModelCtxSize };
   }
 
+  public recordObservedRuntimeContext(alias: string, perSlotCtxTokens: number): void {
+    const clean = Math.round(perSlotCtxTokens);
+    if (!alias || !Number.isFinite(clean) || clean < 256) return;
+    const prev = this.detectedRuntimeCtxByAlias.get(alias);
+    this.detectedRuntimeCtxByAlias.set(alias, clean);
+    if (this.activeAlias === alias) {
+      this.activeRuntimeCtxSize = clean;
+    }
+    if (prev !== clean) {
+      this.addLog(
+        'info',
+        'context',
+        `Updated observed per-slot context for "${alias}" to n_ctx=${clean.toLocaleString()} tokens.`
+      );
+      this.emitStatus();
+    }
+  }
+
   private async probeActiveServerContext(alias: string): Promise<void> {
     const baseUrl = `http://127.0.0.1:${this.config.upstreamPort}`;
     let runtimeCtx: number | null = null;
     let baseCtx: number | null = null;
+    let totalSlotsFromServer: number | null = null;
 
+    // 1. Probe GET /slots first — gives the exact per-slot n_ctx allocated in VRAM
+    try {
+      const slotsRes = await fetch(`${baseUrl}/slots`, { signal: AbortSignal.timeout(1500) });
+      if (slotsRes.ok) {
+        const slots = (await slotsRes.json()) as Array<{ n_ctx?: number }>;
+        if (Array.isArray(slots) && slots.length > 0) {
+          totalSlotsFromServer = slots.length;
+          const slotCtx = slots[0]?.n_ctx;
+          if (typeof slotCtx === 'number' && Number.isFinite(slotCtx) && slotCtx >= 256) {
+            runtimeCtx = Math.round(slotCtx);
+          }
+        }
+      }
+    } catch {
+      // /slots may be disabled if --no-slots was passed
+    }
+
+    // 2. Probe GET /props for default_generation_settings.n_ctx (per-slot) and model_meta.n_ctx_train
     try {
       const propsRes = await fetch(`${baseUrl}/props`, { signal: AbortSignal.timeout(1500) });
       if (propsRes.ok) {
         const props = (await propsRes.json()) as {
           n_ctx?: number;
+          total_slots?: number;
           default_generation_settings?: { n_ctx?: number; params?: { n_ctx?: number } };
           model_meta?: { n_ctx_train?: number };
         };
-        const candidateRuntime =
-          props.default_generation_settings?.n_ctx ??
-          props.default_generation_settings?.params?.n_ctx ??
-          props.n_ctx;
-        if (typeof candidateRuntime === 'number' && Number.isFinite(candidateRuntime) && candidateRuntime >= 256) {
-          runtimeCtx = Math.round(candidateRuntime);
+        if (typeof props.total_slots === 'number' && props.total_slots > 0) {
+          totalSlotsFromServer = props.total_slots;
+        }
+        if (runtimeCtx === null) {
+          const perSlotCandidate =
+            props.default_generation_settings?.n_ctx ??
+            props.default_generation_settings?.params?.n_ctx;
+          if (
+            typeof perSlotCandidate === 'number' &&
+            Number.isFinite(perSlotCandidate) &&
+            perSlotCandidate >= 256
+          ) {
+            runtimeCtx = Math.round(perSlotCandidate);
+          } else if (
+            typeof props.n_ctx === 'number' &&
+            Number.isFinite(props.n_ctx) &&
+            props.n_ctx >= 256
+          ) {
+            const divisor = Math.max(1, totalSlotsFromServer || 1);
+            runtimeCtx = Math.max(256, Math.floor(props.n_ctx / divisor));
+          }
         }
         const candidateTrain = props.model_meta?.n_ctx_train;
         if (typeof candidateTrain === 'number' && Number.isFinite(candidateTrain) && candidateTrain >= 256) {
@@ -261,6 +329,7 @@ export class LlamaLifecycleManager extends EventEmitter {
       // /props is optional depending on llama-server build
     }
 
+    // 3. Probe GET /v1/models
     try {
       const modelsRes = await fetch(`${baseUrl}/v1/models`, { signal: AbortSignal.timeout(1500) });
       if (modelsRes.ok) {
@@ -276,14 +345,15 @@ export class LlamaLifecycleManager extends EventEmitter {
           baseCtx = Math.round(trainVal);
         }
         if (runtimeCtx === null && typeof first?.meta?.n_ctx === 'number' && first.meta.n_ctx >= 256) {
-          runtimeCtx = Math.round(first.meta.n_ctx);
+          const divisor = Math.max(1, totalSlotsFromServer || 1);
+          runtimeCtx = Math.max(256, Math.floor(first.meta.n_ctx / divisor));
         }
       }
     } catch {
       // ignore
     }
 
-    // Also try passive GGUF header read if server didn't expose n_ctx_train
+    // 4. Passive GGUF header read if server didn't expose n_ctx_train
     if (baseCtx === null) {
       const model = this.config.models[alias];
       if (model && model.source === 'local' && model.ggufPath) {
@@ -298,6 +368,9 @@ export class LlamaLifecycleManager extends EventEmitter {
 
     this.activeRuntimeCtxSize = runtimeCtx;
     this.activeBaseModelCtxSize = baseCtx ?? runtimeCtx;
+    if (runtimeCtx !== null) {
+      this.detectedRuntimeCtxByAlias.set(alias, runtimeCtx);
+    }
     if (this.activeBaseModelCtxSize !== null) {
       this.detectedBaseCtxByAlias.set(alias, this.activeBaseModelCtxSize);
     }
@@ -305,7 +378,9 @@ export class LlamaLifecycleManager extends EventEmitter {
       this.addLog(
         'info',
         'context',
-        `Detected context for "${alias}": active n_ctx=${runtimeCtx ?? 'n/a'}, base n_ctx_train=${baseCtx ?? 'n/a'}.`
+        `Detected context for "${alias}": per-slot n_ctx=${runtimeCtx ?? 'n/a'}${
+          totalSlotsFromServer ? ` (${totalSlotsFromServer} slot${totalSlotsFromServer === 1 ? '' : 's'})` : ''
+        }, base n_ctx_train=${baseCtx ?? 'n/a'}.`
       );
     }
   }

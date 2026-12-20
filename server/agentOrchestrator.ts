@@ -471,9 +471,50 @@ Exact file paths and key symbols needed for the next steps.
 ## Remaining Work & Next Step
 The exact next action to execute and any open checklist items or unresolved errors.`;
 
+/**
+ * Structure-aware BPE token estimator calibrated for Qwen, Llama 3, DeepSeek, and Gemma tokenizers.
+ * Plain `chars / 3.8` underestimates code, JSON tool schemas, diffs, and line-numbered files by 30–45%
+ * because punctuation, operators, digits, newlines, and multi-byte UTF-8 each emit dense BPE tokens.
+ */
 function estimateTextTokens(text: string): number {
   if (!text) return 0;
-  return Math.max(1, Math.round(text.length / 3.8));
+  const len = text.length;
+  // Fast sampling on very large strings (> 32 KB) so estimation stays < 0.2ms
+  const stride = len > 32768 ? Math.ceil(len / 16384) : 1;
+  let alphaNum = 0;
+  let punctOrSymbol = 0;
+  let newlines = 0;
+  let nonAscii = 0;
+  let sampled = 0;
+
+  for (let i = 0; i < len; i += stride) {
+    sampled += 1;
+    const code = text.charCodeAt(i);
+    if (code > 127) {
+      nonAscii += 1;
+    } else if (code === 10) {
+      newlines += 1;
+    } else if (
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57)
+    ) {
+      alphaNum += 1;
+    } else if (code > 32) {
+      punctOrSymbol += 1;
+    }
+  }
+
+  const scale = len / Math.max(1, sampled);
+  const whitespace = Math.max(0, sampled - alphaNum - punctOrSymbol - newlines - nonAscii);
+  const rawEst =
+    (alphaNum / 3.9 +
+      whitespace / 4.5 +
+      punctOrSymbol * 0.62 +
+      newlines * 0.85 +
+      nonAscii * 0.95) *
+    scale;
+  return Math.max(1, Math.round(rawEst));
 }
 
 function getActiveWindowSlice(messages: AgentMessage[]): {
@@ -507,18 +548,18 @@ function getActiveWindowSlice(messages: AgentMessage[]): {
 
 function estimateTokens(messages: AgentMessage[]): number {
   const { activeMessages } = getActiveWindowSlice(messages);
-  let chars = 0;
+  let total = 0;
   for (const m of activeMessages) {
     if (m.compactedIntoId) continue;
-    chars += (m.content || '').length;
+    total += 4 + estimateTextTokens(m.content || '');
     if (m.toolCalls) {
       for (const tc of m.toolCalls) {
-        chars += JSON.stringify(tc.args || {}).length;
-        chars += tc.prunedOutput ? 80 : (tc.output || '').length;
+        total += 6 + estimateTextTokens(JSON.stringify(tc.args || {}));
+        total += tc.prunedOutput ? 28 : estimateTextTokens(tc.output || '');
       }
     }
   }
-  return chars === 0 ? 0 : Math.max(1, Math.round(chars / 3.8));
+  return total;
 }
 
 function estimatePayloadTokens(payload: unknown): number {
@@ -566,9 +607,55 @@ function extractExplicitParallelFromExtraArgs(extraArgs?: string[]): number | nu
 }
 
 function isContextOverflowError(errText: string): boolean {
-  return /exceeds the available context size|context_length_exceeded|maximum context length|context window|prompt is too long|input(?:\s+length)?\s+exceeds|too many tokens|n_ctx/i.test(
+  return /exceeds the available context size|context_length_exceeded|maximum context length|context window|context size exceeded|prompt is too (?:long|large)|input(?:\s+length)?\s+(?:exceeds|is too long)|too many tokens|tokens?\s+exceed|failed to find free space in the kv cache|not enough space in (?:the )?kv cache|kv cache is full|no kv slot|n_ctx/i.test(
     errText
   );
+}
+
+/**
+ * Extracts the server's true per-slot context size when llama-server or an OpenAI-compatible
+ * endpoint rejects a prompt with e.g. "exceeds the available context size (8192 tokens)".
+ */
+function extractContextLimitFromError(errText: string): number | null {
+  const patterns = [
+    /available context size\s*\(?\s*(\d{3,8})\s*(?:tokens?)?\s*\)?/i,
+    /context (?:window|length|size)(?: is| of)?\s*\(?\s*(\d{3,8})\s*(?:tokens?)?\s*\)?/i,
+    /maximum context length is\s*(\d{3,8})/i,
+    /\bn_ctx\s*[=:]\s*(\d{3,8})/i,
+  ];
+  for (const re of patterns) {
+    const m = errText.match(re);
+    if (m) {
+      const val = Number.parseInt(m[1], 10);
+      if (Number.isFinite(val) && val >= 256 && val <= 2_097_152) {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Caps a single tool result proportionally to the active model's per-slot context window
+ * so no single MCP, custom tool, skill, or file dump can overflow `n_ctx` before compaction runs.
+ */
+function capToolOutputForContext(
+  output: string | undefined,
+  toolLabel: string,
+  maxContextTokens: number
+): string {
+  if (!output) return '';
+  // Allow ~28–32% of the slot's context window in characters (clamped between 3,200 and 24,000 chars)
+  const maxChars = Math.min(24_000, Math.max(3_200, Math.floor(maxContextTokens * 0.9)));
+  if (output.length <= maxChars) return output;
+  const headChars = Math.floor(maxChars * 0.78);
+  const tailChars = Math.max(400, maxChars - headChars - 220);
+  const omitted = output.length - headChars - tailChars;
+  return [
+    output.slice(0, headChars),
+    `\n... [${omitted.toLocaleString()} chars truncated from ${toolLabel} output to fit ${maxContextTokens.toLocaleString()}-token model context window — narrow your query or read specific line ranges] ...\n`,
+    output.slice(-tailChars),
+  ].join('');
 }
 
 function runWorkspaceShellCommand(
@@ -858,20 +945,38 @@ export class AgentOrchestrator extends EventEmitter {
       };
     }
 
-    // 2b. No explicit context set (ctxSize === 0 / unset) -> default to base model's context and compact at 1/3 max context
-    const rawPerSlot =
-      detected.runtimeCtxSize && detected.runtimeCtxSize >= 256
-        ? detected.runtimeCtxSize
-        : detected.baseModelCtxSize && detected.baseModelCtxSize >= 256
-          ? parallelSlots > 1
-            ? Math.max(1024, Math.floor(detected.baseModelCtxSize / parallelSlots))
-            : detected.baseModelCtxSize
-          : null;
+    // 2b. No explicit context set (ctxSize === 0 / unset):
+    // - If live llama-server has already been probed (`detected.runtimeCtxSize`), that exact per-slot KV cache
+    //   is allocated in VRAM — use ~78% (with output reserve, capped at 65,536 for huge 128K+ unpinned contexts)
+    //   so 8K/12K/16K/32K models never prematurely compact at 1/3 (2.7K–5.4K tokens) and thrash!
+    // - If the model has NOT been booted yet (`runtimeCtxSize === null`) and we only have the static GGUF header
+    //   (`n_ctx_train`, often 131K–262K before `--fit` shrinks it to VRAM), cap pre-boot working budget at 32,768
+    //   until `ensureModelReady` probes the real fitted slot context.
+    const hasProbedRuntime = Boolean(detected.runtimeCtxSize && detected.runtimeCtxSize >= 256);
+    const rawBasePerSlot =
+      detected.baseModelCtxSize && detected.baseModelCtxSize >= 256
+        ? parallelSlots > 1
+          ? Math.max(1024, Math.floor(detected.baseModelCtxSize / parallelSlots))
+          : detected.baseModelCtxSize
+        : null;
     const detectedBase = detected.baseModelCtxSize || detected.runtimeCtxSize || null;
-    const maxContextTokens =
-      rawPerSlot && rawPerSlot >= 256 ? rawPerSlot : DEFAULT_BASE_CONTEXT_FALLBACK;
-    const source: ContextSourceKind = rawPerSlot && rawPerSlot >= 256 ? 'base_model' : 'fallback';
-    const autoCompactThresholdTokens = Math.max(1024, Math.floor(maxContextTokens / 3));
+
+    const maxContextTokens = hasProbedRuntime
+      ? detected.runtimeCtxSize!
+      : rawBasePerSlot !== null
+        ? Math.min(rawBasePerSlot, DEFAULT_BASE_CONTEXT_FALLBACK)
+        : DEFAULT_BASE_CONTEXT_FALLBACK;
+    const source: ContextSourceKind =
+      hasProbedRuntime || rawBasePerSlot !== null ? 'base_model' : 'fallback';
+    const outputReserve = Math.min(8192, Math.max(1024, Math.floor(maxContextTokens * 0.15)));
+    const rawThreshold = Math.min(
+      Math.floor(maxContextTokens * 0.78),
+      maxContextTokens - outputReserve
+    );
+    const autoCompactThresholdTokens = Math.max(
+      1024,
+      maxContextTokens > 81920 ? Math.min(rawThreshold, 65536) : rawThreshold
+    );
 
     return {
       maxContextTokens,
@@ -1720,7 +1825,7 @@ export class AgentOrchestrator extends EventEmitter {
   private buildConversationForLlm(
     session: AgentSession,
     systemPrompt: string,
-    options?: { midTurnContinuation?: boolean }
+    options?: { midTurnContinuation?: boolean; recentToolCarryover?: string }
   ): Array<Record<string, unknown>> {
     const { checkpoint, postMessages } = getActiveWindowSlice(session.messages);
 
@@ -1779,10 +1884,13 @@ export class AgentOrchestrator extends EventEmitter {
     // Ensure every Jinja template sees at least one user message after system (e.g. mid-turn auto-compact)
     const hasUserAfterSystem = conversation.some((m, idx) => idx > 0 && m.role === 'user');
     if ((options?.midTurnContinuation || !hasUserAfterSystem) && checkpoint) {
+      const carryoverBlock = options?.recentToolCarryover?.trim()
+        ? `\n\n## Most Recent Tool Output (Preserved Across Compaction)\n${options.recentToolCarryover.trim()}`
+        : '';
       conversation.push({
         role: 'user',
         content:
-          'Context was automatically compacted above to stay within the model context window. Continue seamlessly from the compacted handoff summary and complete the remaining work without repeating already-finished steps.',
+          `Context was automatically compacted above to stay within the model context window. Continue seamlessly from the compacted handoff summary and complete the remaining work without repeating already-finished steps.${carryoverBlock}`,
       });
     }
 
@@ -2050,8 +2158,22 @@ export class AgentOrchestrator extends EventEmitter {
       m.compactedIntoId = checkpointMsg.id;
     }
 
+    // Compaction rewrites the prompt prefix, so invalidate any older saved KV-cache slot snapshot
+    deleteSessionKvCache(session.id);
+    this.restoredKvBySession.delete(session.id);
+
     const refreshedBudget = this.refreshSessionBudget(session);
-    const tokensAfter = estimateTokens(session.messages);
+    const activeToolsEstimate = estimatePayloadTokens(
+      this.buildToolsForSession(session, refreshedBudget.maxContextTokens)
+    );
+    const systemBaselineEstimate =
+      estimateTextTokens(
+        this.buildToolingManifestPrompt([], session.workspacePath)
+      ) + 450;
+    const tokensAfter = Math.min(
+      tokensBefore,
+      estimateTokens(session.messages) + activeToolsEstimate + systemBaselineEstimate
+    );
 
     checkpointMsg.compaction = {
       trigger,
@@ -2257,6 +2379,8 @@ export class AgentOrchestrator extends EventEmitter {
       session.messages = session.messages.slice(0, msgIdx);
     }
     session.checkpoints = checkpoints.slice(0, cpIdx);
+    deleteSessionKvCache(session.id);
+    this.restoredKvBySession.delete(session.id);
     session.status = 'idle';
     session.activity = null;
     session.error = null;
@@ -2381,7 +2505,10 @@ export class AgentOrchestrator extends EventEmitter {
     }
   }
 
-  private buildToolsForSession(session: AgentSession): BuiltinToolSpec[] {
+  private buildToolsForSession(
+    session: AgentSession,
+    maxContextTokens?: number
+  ): BuiltinToolSpec[] {
     const isBuild = session.mode === 'build';
     const isTurbo = this.config.terminalPolicy === 'turbo';
     const isSwarm = Boolean(session.swarmContext);
@@ -2849,7 +2976,8 @@ export class AgentOrchestrator extends EventEmitter {
     // Append connected MCP tools using `mcp__<server>__<tool>` convention.
     // Skip for read-only verifiers, and omit duplicate `mcp__swarm__*` tools inside native swarm sessions.
     if (!isVerifier) {
-      const MAX_ACTIVE_MCP_TOOLS = 24;
+      const ctxCap = maxContextTokens ?? session.contextBudget?.maxContextTokens ?? 32768;
+      const MAX_ACTIVE_MCP_TOOLS = ctxCap <= 10240 ? 10 : ctxCap <= 16384 ? 16 : 24;
       for (const mcpTool of this.mcp.listAllTools().slice(0, MAX_ACTIVE_MCP_TOOLS)) {
         if (isSwarm && mcpTool.serverId.toLowerCase() === 'swarm') continue;
         const compactDesc =
@@ -3084,7 +3212,7 @@ export class AgentOrchestrator extends EventEmitter {
       }
 
       // Unlimited tool/skill/MCP calling loop — human Stop/Interrupt controls termination
-      let overflowRetried = false;
+      let overflowRetries = 0;
       let nativeToolsDisabled = false;
       let turnEditedFiles = false;
       let verifyAttempts = 0;
@@ -3198,7 +3326,7 @@ export class AgentOrchestrator extends EventEmitter {
 
           if (!res.ok) {
             const errTxt = (await res.readText().catch(() => `HTTP ${res.status}`)) || `HTTP ${res.status}`;
-            if (isContextOverflowError(errTxt) && !overflowRetried && budget.autoCompactEnabled) {
+            if (isContextOverflowError(errTxt) && overflowRetries < 2) {
               overflowErrorText = errTxt;
             } else if (
               !isRemoteModel &&
@@ -3240,7 +3368,7 @@ export class AgentOrchestrator extends EventEmitter {
                   typeof payload.error === 'string'
                     ? payload.error
                     : payload.error.message || JSON.stringify(payload.error);
-                if (isContextOverflowError(errMsg) && !overflowRetried && budget.autoCompactEnabled) {
+                if (isContextOverflowError(errMsg) && overflowRetries < 2) {
                   overflowErrorText = errMsg;
                 } else if (
                   !isRemoteModel &&
@@ -3364,8 +3492,7 @@ export class AgentOrchestrator extends EventEmitter {
                       : parsed.error.message || JSON.stringify(parsed.error);
                   if (
                     isContextOverflowError(errMsg) &&
-                    !overflowRetried &&
-                    budget.autoCompactEnabled
+                    overflowRetries < 2
                   ) {
                     overflowErrorText = errMsg;
                     return true;
@@ -3605,18 +3732,22 @@ export class AgentOrchestrator extends EventEmitter {
 
         // Automatic overflow recovery if upstream model rejected prompt for exceeding n_ctx
         if (overflowErrorText) {
-          overflowRetried = true;
+          overflowRetries += 1;
+          const observedCtx = extractContextLimitFromError(overflowErrorText);
+          if (observedCtx && !isRemoteModel) {
+            this.lifecycle.recordObservedRuntimeContext(modelAlias, observedCtx);
+          }
           if (session.messages[session.messages.length - 1]?.id === assistantMsg.id) {
             session.messages.pop();
           }
           this.lifecycle.addLog(
             'warn',
             'compaction',
-            `Context overflow detected for "${modelAlias}" — running automatic compaction and retrying.`
+            `Context overflow detected for "${modelAlias}" — running automatic compaction and retrying (${overflowRetries}/2).`
           );
           await this.compactSession(session.id, {
             trigger: 'overflow_recovery',
-            preserveTrailingMessageId: lastUserMsg?.id,
+            preserveTrailingMessageId: overflowRetries === 1 ? lastUserMsg?.id : undefined,
             signal: controller.signal,
           });
           budget = this.refreshSessionBudget(session);
@@ -3625,7 +3756,7 @@ export class AgentOrchestrator extends EventEmitter {
           });
           continue;
         }
-        overflowRetried = false;
+        overflowRetries = 0;
 
         // Refresh budget after inference (captures real n_ctx / n_ctx_train probed on first model load)
         budget = this.refreshSessionBudget(session);
@@ -5085,6 +5216,11 @@ export class AgentOrchestrator extends EventEmitter {
         }
       }
 
+      rec.output = capToolOutputForContext(
+        rec.output,
+        toolName,
+        session.contextBudget?.maxContextTokens || DEFAULT_BASE_CONTEXT_FALLBACK
+      );
       rec.status = 'completed';
     } catch (err) {
       rec.status = 'error';

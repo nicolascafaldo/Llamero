@@ -34,7 +34,7 @@ const SAFE_CORES_PATTERN = /^[0-9,-]{1,32}$/;
 
 export function createDefaultLlamaArgs(overrides?: Partial<LlamaServerArgs>): LlamaServerArgs {
   return {
-    ngl: 99,
+    ngl: 'auto',
     ctxSize: 0,
     batchSize: 2048,
     ubatchSize: 512,
@@ -159,7 +159,7 @@ export function normalizeModelEntry(aliasKey: string, raw: Partial<ModelEntry>):
       const n = Number(trimmed);
       if (Number.isFinite(n)) return Math.max(0, Math.min(999, Math.round(n)));
     }
-    return 99;
+    return 'auto';
   };
 
   const normalizeFlashAttn = (val: unknown): FlashAttnMode => {
@@ -426,10 +426,16 @@ export function buildLlamaServerCommand(
   llamaArgs.push('--host', '127.0.0.1', '--port', String(port));
 
   if (!hasExplicitFlag(passthrough, ['-ngl', '--n-gpu-layers', '--gpu-layers'])) {
-    llamaArgs.push('-ngl', String(a.ngl));
+    if (a.ngl === 'all') {
+      llamaArgs.push('-ngl', 'all');
+    } else if (typeof a.ngl === 'number' && Number.isFinite(a.ngl)) {
+      llamaArgs.push('-ngl', String(a.ngl));
+    }
   }
   if (!hasExplicitFlag(passthrough, ['-c', '--ctx-size'])) {
-    llamaArgs.push('-c', String(a.ctxSize));
+    if (a.ctxSize > 0 || a.fit === 'off') {
+      llamaArgs.push('-c', String(a.ctxSize));
+    }
   }
   if (!hasExplicitFlag(passthrough, ['-b', '--batch-size'])) {
     llamaArgs.push('-b', String(a.batchSize));

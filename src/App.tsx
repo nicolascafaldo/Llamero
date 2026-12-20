@@ -1182,7 +1182,7 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
       keepAliveSec: config.defaultKeepAliveSec,
       wrapper: { type: 'none' },
       llamaArgs: {
-        ngl: 99,
+        ngl: 'auto',
         ctxSize: 0,
         batchSize: 2048,
         ubatchSize: 512,

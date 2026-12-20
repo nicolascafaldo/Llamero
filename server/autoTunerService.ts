@@ -175,16 +175,10 @@ export function computeAutoTuneRecommendation(
       batchSize = usableVramGb >= 12 ? 2048 : 1024;
       ubatchSize = usableVramGb >= 12 ? 512 : 256;
 
-      if (vramAfterWeights >= 8) {
-        cacheTypeK = 'q8_0';
-        cacheTypeV = 'q8_0';
-      } else if (vramAfterWeights >= 3) {
-        cacheTypeK = 'q8_0';
-        cacheTypeV = 'q8_0';
-      } else {
-        cacheTypeK = 'q4_0';
-        cacheTypeV = 'q4_0';
-      }
+      // Always use q8_0 (paired with Flash Attention) rather than q4_0, since q4_0 KV cache
+      // crashes models whose attention head_dim is not a multiple of 32 and breaks MLA when mismatched.
+      cacheTypeK = 'q8_0';
+      cacheTypeV = 'q8_0';
 
       const candidates = [131072, 65536, 32768, 16384, 8192, 4096];
       ctxSize = 4096;

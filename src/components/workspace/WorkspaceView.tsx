@@ -976,7 +976,7 @@ export function WorkspaceView({
         : null);
     const detectedBase = baseCtx || runtimeCtx || null;
     const maxCtx = rawPerSlot && rawPerSlot >= 256 ? rawPerSlot : 32768;
-    const threshold = Math.max(1024, Math.floor(maxCtx / 3));
+    const threshold = Math.max(1024, Math.floor(Math.min(maxCtx * 0.78, 65536)));
     return {
       maxContextTokens: maxCtx,
       baseModelContextTokens: detectedBase,
@@ -1010,8 +1010,8 @@ export function WorkspaceView({
       : resolvedContextBudget.source === 'remote_provider'
         ? 'provider ctx'
         : resolvedContextBudget.source === 'base_model'
-          ? 'base model · 1/3 auto'
-          : 'base fallback · 1/3 auto';
+          ? 'base model · auto'
+          : 'base fallback · auto';
   const sessionUsage = activeSession?.usage || {
     totalInputTokens: 0,
     totalOutputTokens: 0,

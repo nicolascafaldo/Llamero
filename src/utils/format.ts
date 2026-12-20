@@ -92,10 +92,16 @@ export function buildClientCommandPreview(config: DaemonConfig, model: ModelEntr
   tokens.push('--host', '127.0.0.1', '--port', String(config.upstreamPort));
 
   if (!hasExplicitFlag(passthrough, ['-ngl', '--n-gpu-layers', '--gpu-layers'])) {
-    tokens.push('-ngl', String(a.ngl));
+    if (a.ngl === 'all') {
+      tokens.push('-ngl', 'all');
+    } else if (typeof a.ngl === 'number' && Number.isFinite(a.ngl)) {
+      tokens.push('-ngl', String(a.ngl));
+    }
   }
   if (!hasExplicitFlag(passthrough, ['-c', '--ctx-size'])) {
-    tokens.push('-c', String(a.ctxSize));
+    if (a.ctxSize > 0 || a.fit === 'off') {
+      tokens.push('-c', String(a.ctxSize));
+    }
   }
   if (!hasExplicitFlag(passthrough, ['-b', '--batch-size'])) {
     tokens.push('-b', String(a.batchSize));
