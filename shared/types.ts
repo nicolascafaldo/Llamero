@@ -313,5 +313,7 @@ export interface LocalGgufFile {
   suggestedAlias: string;
   registeredAliases: string[];
   modifiedAt: number;
+  detectedArchitecture?: string | null;
+  detectedCapabilities?: ModelCapability[];
   securityScan?: GgufSecurityReport;
 }

@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DaemonConfig, GgufSecurityReport, LocalGgufFile } from '../shared/types.ts';
+import { detectModelCapabilities } from '../shared/modelCapabilities.ts';
 import { estimateVramGb, extractQuantization } from './hfService.ts';
-import { getCachedGgufScan, scanGgufFile } from './ggufSecurityScanner.ts';
+import { getCachedGgufScan, readGgufCapabilityHints, scanGgufFile } from './ggufSecurityScanner.ts';
 
 const MAX_SCAN_DEPTH = 3;
 const MAX_FILES = 200;
@@ -110,6 +111,18 @@ export function scanLocalGgufFiles(config: DaemonConfig): {
             // Keep file entry even if passive scan could not open file
           }
 
+          const hints = readGgufCapabilityHints(fullPath);
+          const suggestedAlias = suggestLocalAlias(entry.name);
+          const detectedCaps = detectModelCapabilities({
+            alias: suggestedAlias,
+            filename: entry.name,
+            ggufPath: relativePath,
+            architecture: hints?.architecture ?? securityScan?.architecture ?? null,
+            modelName: hints?.modelName ?? null,
+            chatTemplate: hints?.chatTemplate ?? null,
+            hasVisionEncoder: hints?.hasVisionEncoder ?? false,
+          });
+
           found.push({
             filename: entry.name,
             relativePath,
@@ -119,9 +132,11 @@ export function scanLocalGgufFiles(config: DaemonConfig): {
               ? 'MMPROJ'
               : extractQuantization(entry.name),
             estimatedVramGb: estimateVramGb(stat.size),
-            suggestedAlias: suggestLocalAlias(entry.name),
+            suggestedAlias,
             registeredAliases: Array.from(matched),
             modifiedAt: stat.mtimeMs,
+            detectedArchitecture: hints?.architecture ?? securityScan?.architecture ?? null,
+            detectedCapabilities: detectedCaps.capabilities,
             securityScan,
           });
         } catch {

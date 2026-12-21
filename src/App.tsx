@@ -12,6 +12,7 @@ import type {
   PullMethod,
   RuntimeStatus,
 } from '../shared/types';
+import { detectModelCapabilities } from '../shared/modelCapabilities';
 import type {
   AgentMode,
   AgentSession,
@@ -1218,14 +1219,28 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
 
   const openRegisterFromLocalFile = (file: LocalGgufFile) => {
     if (!config) return;
+    const detected = detectModelCapabilities({
+      alias: file.suggestedAlias,
+      filename: file.filename,
+      ggufPath: file.relativePath,
+      architecture: file.detectedArchitecture ?? file.securityScan?.architecture ?? null,
+    });
+    const capabilities =
+      file.detectedCapabilities && file.detectedCapabilities.length > 0
+        ? file.detectedCapabilities
+        : detected.capabilities;
+    const isEmbed = capabilities.includes('embeddings');
+    const archText = file.detectedArchitecture
+      ? `${file.quant} · ${file.detectedArchitecture}`
+      : `${file.quant} · Local GGUF`;
     const prefilled: ModelEntry = {
       alias: file.suggestedAlias,
       description: `Local GGUF weight discovered in ${config.modelsDir}.`,
       source: 'local',
       ggufPath: file.relativePath,
       sizeBytes: file.sizeBytes,
-      architecture: `${file.quant} · Local GGUF`,
-      capabilities: ['chat', 'tools'],
+      architecture: archText,
+      capabilities,
       keepAliveSec: config.defaultKeepAliveSec,
       wrapper: { type: 'none' },
       llamaArgs: {
@@ -1235,11 +1250,11 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
         ubatchSize: 512,
         parallel: 1,
         threads: null,
-        flashAttn: true,
+        flashAttn: !isEmbed,
         cacheTypeK: 'q8_0',
         cacheTypeV: 'q8_0',
-        jinja: true,
-        embeddings: false,
+        jinja: !isEmbed,
+        embeddings: isEmbed,
         overrideTensors: [],
         ropeScaling: 'none',
         ropeFreqBase: null,

@@ -23,6 +23,7 @@ import {
   hasExplicitFlag,
   tokenizeCliArgs,
 } from '../../shared/cliArgs';
+import { getSupportedCapabilities } from '../../shared/modelCapabilities';
 import { KineticSlashes } from './LlameroMark';
 import { PillSwitch } from './ui/PillSwitch';
 
@@ -798,23 +799,37 @@ export function ModelEditorDrawer({
               <div>
                 <span className="block text-xs font-medium text-ink-secondary mb-1.5">Capabilities</span>
                 <div className="flex flex-wrap gap-1.5">
-                  {CAPABILITIES.map((cap) => {
-                    const active = draft.capabilities.includes(cap.key);
-                    return (
-                      <button
-                        key={cap.key}
-                        type="button"
-                        onClick={() => toggleCapability(cap.key)}
-                        className={`px-3 py-1 text-xs font-medium rounded-sm border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          active
-                            ? 'border-accent bg-accent-soft text-accent'
-                            : 'border-border-strong bg-canvas text-ink-secondary hover:border-accent hover:text-ink'
-                        }`}
-                      >
-                        {cap.label}
-                      </button>
+                  {(() => {
+                    const supported = new Set(
+                      getSupportedCapabilities({
+                        alias: draft.alias,
+                        ggufPath: draft.ggufPath,
+                        hfRepo: draft.hfRepo,
+                        hfFile: draft.hfFile,
+                        architecture: draft.architecture,
+                        extraArgs: draft.llamaArgs.extraArgs,
+                        explicitEmbeddings: draft.llamaArgs.embeddings,
+                        existingCapabilities: draft.capabilities,
+                      })
                     );
-                  })}
+                    return CAPABILITIES.filter((cap) => supported.has(cap.key)).map((cap) => {
+                      const active = draft.capabilities.includes(cap.key);
+                      return (
+                        <button
+                          key={cap.key}
+                          type="button"
+                          onClick={() => toggleCapability(cap.key)}
+                          className={`px-3 py-1 text-xs font-medium rounded-sm border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            active
+                              ? 'border-accent bg-accent-soft text-accent'
+                              : 'border-border-strong bg-canvas text-ink-secondary hover:border-accent hover:text-ink'
+                          }`}
+                        >
+                          {cap.label}
+                        </button>
+                      );
+                    });
+                  })()}
                 </div>
               </div>
 

@@ -12,6 +12,7 @@ import type {
   LazyModeType,
   FlashAttnMode,
 } from '../shared/types.ts';
+import { detectModelCapabilities } from '../shared/modelCapabilities.ts';
 import {
   filterProxyManagedFlags,
   formatCliArgv,
@@ -115,9 +116,21 @@ export function validateExtraArg(arg: string): string {
 export function normalizeModelEntry(aliasKey: string, raw: Partial<ModelEntry>): ModelEntry {
   const alias = sanitizeAlias(raw.alias || aliasKey);
   const validCapabilities: ModelCapability[] = ['chat', 'tools', 'embeddings', 'vision', 'reasoning'];
-  const capabilities: ModelCapability[] = Array.isArray(raw.capabilities)
+  const parsedCaps: ModelCapability[] = Array.isArray(raw.capabilities)
     ? raw.capabilities.filter((c): c is ModelCapability => validCapabilities.includes(c as ModelCapability))
-    : ['chat'];
+    : [];
+  const capabilities: ModelCapability[] =
+    parsedCaps.length > 0
+      ? parsedCaps
+      : detectModelCapabilities({
+          alias,
+          ggufPath: raw.ggufPath,
+          hfRepo: raw.hfRepo,
+          hfFile: raw.hfFile,
+          architecture: raw.architecture,
+          extraArgs: raw.llamaArgs?.extraArgs,
+          explicitEmbeddings: raw.llamaArgs?.embeddings,
+        }).capabilities;
 
   const source = raw.source === 'huggingface' ? 'huggingface' : 'local';
   const wrapperType =

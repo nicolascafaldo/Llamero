@@ -1356,3 +1356,107 @@ export function readGgufBaseContextLength(
     return null;
   }
 }
+
+export interface GgufCapabilityHints {
+  architecture: string | null;
+  modelName: string | null;
+  chatTemplate: string | null;
+  hasVisionEncoder: boolean;
+}
+
+const capabilityHintsCache = new Map<
+  string,
+  { mtimeMs: number; size: number; hints: GgufCapabilityHints }
+>();
+
+/**
+ * Fast, cached reader that extracts architecture, model name, chat_template,
+ * and vision encoder flags from a local GGUF file header for capability auto-detection.
+ */
+export function readGgufCapabilityHints(filePath: string): GgufCapabilityHints | null {
+  try {
+    const absPath = path.resolve(filePath);
+    if (!fs.existsSync(absPath)) return null;
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile() || stat.size < 24) return null;
+
+    const cached = capabilityHintsCache.get(absPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.hints;
+    }
+
+    const fd = fs.openSync(absPath, 'r');
+    try {
+      const headLen = Math.min(stat.size, HEAD_READ_WINDOW);
+      const headBuf = readSliceFromFd(fd, 0, headLen);
+      if (headBuf.length < 24 || !headBuf.subarray(0, 4).equals(GGUF_MAGIC)) {
+        return null;
+      }
+
+      const reader = new BoundedReader(headBuf);
+      reader.offset = 4;
+      const version = reader.readUInt32();
+      const tensorCount = reader.readUInt64AsSafeNumber();
+      const kvCount = reader.readUInt64AsSafeNumber();
+      if (
+        version === null ||
+        version < 1 ||
+        version > 3 ||
+        tensorCount === null ||
+        kvCount === null ||
+        kvCount > MAX_KV_COUNT
+      ) {
+        return null;
+      }
+
+      let architecture: string | null = null;
+      let modelName: string | null = null;
+      let chatTemplate: string | null = null;
+      let hasVisionEncoder = false;
+      const dummyFindings: GgufSecurityFinding[] = [];
+
+      for (let i = 0; i < kvCount; i++) {
+        const keyRes = reader.readString(4096);
+        if (!keyRes || keyRes.value === null) break;
+        const key = keyRes.value;
+        const valueType = reader.readUInt32();
+        if (valueType === null) break;
+
+        if (key === 'clip.has_vision_encoder' || key.includes('.vision.')) {
+          hasVisionEncoder = true;
+        }
+
+        const ok = skipOrInspectMetadataValue(reader, key, valueType, dummyFindings, (captured) => {
+          if (key === 'general.architecture' && typeof captured === 'string') {
+            architecture = captured;
+          } else if (key === 'general.name' && typeof captured === 'string') {
+            modelName = captured;
+          } else if (key === 'tokenizer.chat_template' && typeof captured === 'string') {
+            chatTemplate = captured;
+          } else if (key === 'clip.has_vision_encoder' && Boolean(captured)) {
+            hasVisionEncoder = true;
+          }
+        });
+        if (!ok) break;
+        if (architecture && modelName && chatTemplate !== null && hasVisionEncoder) break;
+      }
+
+      const hints: GgufCapabilityHints = {
+        architecture,
+        modelName,
+        chatTemplate,
+        hasVisionEncoder,
+      };
+      capabilityHintsCache.set(absPath, {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        hints,
+      });
+      return hints;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}

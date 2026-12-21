@@ -10,8 +10,9 @@ import type {
   PullJob,
   PullMethod,
 } from '../shared/types.ts';
+import { detectModelCapabilities } from '../shared/modelCapabilities.ts';
 import { createDefaultLlamaArgs, sanitizeAlias } from './configStore.ts';
-import { scanGgufFile } from './ggufSecurityScanner.ts';
+import { readGgufCapabilityHints, scanGgufFile } from './ggufSecurityScanner.ts';
 
 const REPO_ID_PATTERN = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
 const ALLOWED_HF_HOSTS = new Set([
@@ -293,6 +294,13 @@ export class HfPullManager {
       };
       this.jobs.set(id, job);
 
+      const detected = detectModelCapabilities({
+        alias: safeAlias,
+        hfRepo: safeRepo,
+        hfFile: filename,
+        explicitEmbeddings: isEmbed,
+      });
+
       const entry: ModelEntry = {
         alias: safeAlias,
         description: `Pulled from Hugging Face (${safeRepo}) via native llama-server -hf caching.`,
@@ -303,13 +311,13 @@ export class HfPullManager {
         hfQuant: params.quant,
         sizeBytes: params.sizeBytes || undefined,
         architecture: `${params.quant} · Hugging Face`,
-        capabilities: isEmbed ? ['embeddings'] : ['chat', 'tools'],
+        capabilities: detected.capabilities,
         keepAliveSec: params.config.defaultKeepAliveSec,
         wrapper: { type: 'none' },
         llamaArgs: createDefaultLlamaArgs({
-          embeddings: isEmbed,
-          jinja: !isEmbed,
-          flashAttn: !isEmbed,
+          embeddings: detected.isEmbedding,
+          jinja: !detected.isEmbedding,
+          flashAttn: !detected.isEmbedding,
         }),
       };
 
@@ -376,6 +384,20 @@ export class HfPullManager {
   }
 
   private registerLocalPulledModel(job: PullJob, config: DaemonConfig, isEmbed: boolean): void {
+    const absPath = path.resolve(process.cwd(), job.targetPath);
+    const hints = readGgufCapabilityHints(absPath);
+    const detected = detectModelCapabilities({
+      alias: job.alias,
+      filename: job.filename,
+      ggufPath: job.targetPath,
+      hfRepo: job.repoId,
+      hfFile: job.filename,
+      architecture: hints?.architecture ?? null,
+      modelName: hints?.modelName ?? null,
+      chatTemplate: hints?.chatTemplate ?? null,
+      hasVisionEncoder: hints?.hasVisionEncoder ?? false,
+      explicitEmbeddings: isEmbed,
+    });
     const entry: ModelEntry = {
       alias: job.alias,
       description: `Downloaded from Hugging Face (${job.repoId} · ${job.filename}).`,
@@ -385,14 +407,16 @@ export class HfPullManager {
       hfFile: job.filename,
       hfQuant: job.quant,
       sizeBytes: job.totalBytes || job.bytesDownloaded || undefined,
-      architecture: `${job.quant} · Local GGUF`,
-      capabilities: isEmbed ? ['embeddings'] : ['chat', 'tools'],
+      architecture: hints?.architecture
+        ? `${job.quant} · ${hints.architecture}`
+        : `${job.quant} · Local GGUF`,
+      capabilities: detected.capabilities,
       keepAliveSec: config.defaultKeepAliveSec,
       wrapper: { type: 'none' },
       llamaArgs: createDefaultLlamaArgs({
-        embeddings: isEmbed,
-        jinja: !isEmbed,
-        flashAttn: !isEmbed,
+        embeddings: detected.isEmbedding,
+        jinja: !detected.isEmbedding,
+        flashAttn: !detected.isEmbedding,
       }),
     };
     this.onRegisterModel(entry);
