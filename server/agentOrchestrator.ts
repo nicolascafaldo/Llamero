@@ -1359,6 +1359,7 @@ export class AgentOrchestrator extends EventEmitter {
         isLocal &&
         (session.status === 'running' ||
           session.status === 'queued' ||
+          session.status === 'compacting' ||
           session.status === 'awaiting_approval' ||
           session.status === 'awaiting_question')
       ) {
@@ -1576,8 +1577,17 @@ export class AgentOrchestrator extends EventEmitter {
     }
 
     if (patch.modelAlias !== undefined) {
+      const switchedModel = patch.modelAlias !== session.modelAlias;
       session.modelAlias = patch.modelAlias;
       session.error = null;
+      if (switchedModel) {
+        // Token counts were measured by the previous model's tokenizer/context; re-estimate for the new model
+        // so pre-turn auto-compaction decisions aren't driven by stale numbers.
+        const est = estimateTokens(getActiveWindowSlice(session.messages).activeMessages);
+        session.tokenEstimate = est;
+        if (session.usage) session.usage = { ...session.usage, contextTokens: est, exact: false };
+        this.restoredKvBySession.delete(session.id);
+      }
     }
 
     if (patch.verification !== undefined) {
@@ -2304,6 +2314,34 @@ export class AgentOrchestrator extends EventEmitter {
       }
     }
 
+    // After a model switch the target model may not be loaded yet. Load it explicitly (outside the compaction
+    // timeout) so the proxy never swaps models mid-request and the timer never aborts a model load.
+    if (llmAllowed && !isRemoteModel) {
+      const st = this.lifecycle.getStatus();
+      if (st.state !== 'running' || st.activeAlias !== modelAlias) {
+        try {
+          session.activity = `Loading ${modelAlias} for context compaction...`;
+          this.emit('session-update', session);
+          await this.lifecycle.ensureModelReady(modelAlias, 'agent_turn');
+        } catch (err) {
+          llmAllowed = false;
+          if (holdingSlot) {
+            this.releaseGpuSlot();
+            holdingSlot = false;
+          }
+          this.lifecycle.addLog(
+            'warn',
+            'compaction',
+            `Could not load ${modelAlias} for compaction of session ${session.id}, using structured fallback: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        } finally {
+          session.activity = null;
+        }
+      }
+    }
+
     if (llmAllowed) {
 
       const compactionTimeoutCtrl = new AbortController();
@@ -2358,6 +2396,7 @@ export class AgentOrchestrator extends EventEmitter {
             stream_options: { include_usage: true },
             temperature: 0.2,
             max_tokens: maxSummaryTokens,
+            ...(isRemoteModel ? {} : { chat_template_kwargs: { enable_thinking: false } }),
             messages: compactionMessages,
           }),
           signal: compactionTimeoutCtrl.signal,
@@ -2468,6 +2507,15 @@ export class AgentOrchestrator extends EventEmitter {
       method = 'fallback';
     }
 
+    // The handoff must fit comfortably inside the (possibly smaller) context of the model that continues the
+    // session, otherwise the very next request overflows and the turn stalls in a compaction loop.
+    {
+      const capTokens = Math.max(400, Math.floor(budget.maxContextTokens * 0.3));
+      const capChars = capTokens * 4;
+      if (summaryText.length > capChars) {
+        summaryText = `${summaryText.slice(0, capChars)}\n\n...[handoff truncated to fit the ${budget.maxContextTokens.toLocaleString()}-token context of ${modelAlias}]`;
+      }
+    }
     checkpointMsg.content = summaryText.trim();
 
     // Mark compacted messages non-destructively so UI can collapse them and LLM excludes them
