@@ -99,9 +99,7 @@ export function buildClientCommandPreview(config: DaemonConfig, model: ModelEntr
     }
   }
   if (!hasExplicitFlag(passthrough, ['-c', '--ctx-size'])) {
-    if (a.ctxSize > 0 || a.fit === 'off') {
-      tokens.push('-c', String(a.ctxSize));
-    }
+    tokens.push('-c', String(a.ctxSize));
   }
   if (!hasExplicitFlag(passthrough, ['-b', '--batch-size'])) {
     tokens.push('-b', String(a.batchSize));

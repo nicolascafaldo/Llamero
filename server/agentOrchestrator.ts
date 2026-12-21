@@ -2462,7 +2462,7 @@ export class AgentOrchestrator extends EventEmitter {
     );
     const systemBaselineEstimate =
       estimateTextTokens(
-        this.buildToolingManifestPrompt([], session.workspacePath)
+        this.buildToolingManifestPrompt([], session.workspacePath, refreshedBudget.maxContextTokens)
       ) + 450;
     const tokensAfter = Math.min(
       tokensBefore,
@@ -3313,7 +3313,8 @@ export class AgentOrchestrator extends EventEmitter {
     // Skip for read-only verifiers, and omit duplicate `mcp__swarm__*` tools inside native swarm sessions.
     if (!isVerifier) {
       const ctxCap = maxContextTokens ?? session.contextBudget?.maxContextTokens ?? 32768;
-      const MAX_ACTIVE_MCP_TOOLS = ctxCap <= 10240 ? 10 : ctxCap <= 16384 ? 16 : 24;
+      const MAX_ACTIVE_MCP_TOOLS =
+        ctxCap <= 6144 ? 0 : ctxCap <= 8192 ? 4 : ctxCap <= 10240 ? 10 : ctxCap <= 16384 ? 16 : 24;
       for (const mcpTool of this.mcp.listAllTools().slice(0, MAX_ACTIVE_MCP_TOOLS)) {
         if (isSwarm && mcpTool.serverId.toLowerCase() === 'swarm') continue;
         const compactDesc =
@@ -3377,7 +3378,18 @@ export class AgentOrchestrator extends EventEmitter {
       .sort((a, b) => compareAlphaNum(a.function.name, b.function.name));
   }
 
-  private buildToolingManifestPrompt(_tools: BuiltinToolSpec[], workspacePath: string): string {
+  private buildToolingManifestPrompt(
+    _tools: BuiltinToolSpec[],
+    workspacePath: string,
+    maxContextTokens?: number
+  ): string {
+    if (maxContextTokens !== undefined && maxContextTokens <= 6144) {
+      return [
+        '## Environment (Compact Context Mode)',
+        `- Workspace: ${workspacePath}`,
+        `- Model context is ${maxContextTokens.toLocaleString()} tokens; verbose host inventory and MCP schemas are omitted to preserve working space. Use \`list_files\`, \`search_files\`, \`read_file\`, \`patch_file\`, and \`run_command\` concisely.`,
+      ].join('\n');
+    }
     const host = getHostEnvironmentSummary();
     const wsOrientation = getWorkspaceOrientationSummary(workspacePath);
     const lines: string[] = [
@@ -3532,7 +3544,7 @@ export class AgentOrchestrator extends EventEmitter {
           this.config.terminalPolicy === 'turbo' || session.swarmContext
             ? 'Autonomous Execution: Active — do not pause to ask clarifying questions; execute and coordinate via tools.'
             : '',
-          this.buildToolingManifestPrompt(currentTools, session.workspacePath),
+          this.buildToolingManifestPrompt(currentTools, session.workspacePath, preBudget.maxContextTokens),
           agentsMdSnippet ? `\n## Workspace AGENTS.md\n${agentsMdSnippet}` : '',
           attachmentBlocks.length > 0 ? `\n## Referenced Files\n${attachmentBlocks.join('\n\n')}` : '',
         ]

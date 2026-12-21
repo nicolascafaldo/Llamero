@@ -433,9 +433,7 @@ export function buildLlamaServerCommand(
     }
   }
   if (!hasExplicitFlag(passthrough, ['-c', '--ctx-size'])) {
-    if (a.ctxSize > 0 || a.fit === 'off') {
-      llamaArgs.push('-c', String(a.ctxSize));
-    }
+    llamaArgs.push('-c', String(a.ctxSize));
   }
   if (!hasExplicitFlag(passthrough, ['-b', '--batch-size'])) {
     llamaArgs.push('-b', String(a.batchSize));

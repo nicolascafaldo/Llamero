@@ -780,7 +780,7 @@ export class LlamaLifecycleManager extends EventEmitter {
             tokPerSec: tokPerSec && Number.isFinite(tokPerSec) ? tokPerSec : undefined,
           };
           this.emit('generation-progress', this.lastGenerationProgress);
-        } else if (/prompt processing progress/i.test(line)) {
+        } else if (/prompt processing\b.*progress\s*=\s*[0-9.]+/i.test(line)) {
           const progMatch = line.match(/progress\s*=\s*([0-9.]+)/i);
           const tokMatch = line.match(/n_tokens\s*=\s*(\d+)/i);
           const promptProgress = progMatch ? Number.parseFloat(progMatch[1]) : undefined;
