@@ -2228,69 +2228,6 @@ async function startServer() {
     }
   });
 
-  // Headless loopback bridge for external swarm-runtime workers (extensions/mcps/swarm/swarm-runtime/llamero-worker.mjs)
-  app.post('/api/swarm/worker-turn', async (req, res) => {
-    const remoteIp = req.socket.remoteAddress || req.ip || '';
-    const isLoopback =
-      remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
-    if (!isLoopback) {
-      res.status(403).json({ error: 'Swarm worker bridge is restricted to loopback requests.' });
-      return;
-    }
-    try {
-      const rawAgent = typeof req.body?.agent === 'string' ? req.body.agent.trim() : '';
-      const agent = rawAgent.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'worker';
-      const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 64_000) : '';
-      if (!prompt) {
-        res.status(400).json({ error: 'Worker prompt is required.' });
-        return;
-      }
-      const requestedModel =
-        typeof req.body?.model === 'string' && req.body.model.trim()
-          ? req.body.model.trim()
-          : lifecycle.getStatus().activeAlias || Object.keys(lifecycle.getConfig().models)[0] || '';
-      if (!requestedModel) {
-        res.status(400).json({ error: 'No local model configured in Llamero.' });
-        return;
-      }
-      const sessionId =
-        typeof req.body?.sessionId === 'string' && /^ses_[A-Za-z0-9_-]+$/.test(req.body.sessionId)
-          ? req.body.sessionId
-          : `ses_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-
-      const upstream = await fetch(`http://127.0.0.1:${PORT}/v1/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(DESKTOP_TOKEN ? { 'X-Llamero-Desktop-Token': DESKTOP_TOKEN } : {}),
-        },
-        body: JSON.stringify({
-          model: requestedModel,
-          stream: false,
-          messages: [
-            {
-              role: 'system',
-              content: `You are swarm worker "@${agent}" running through Llamero. Respond concisely with concrete findings, actions, or board updates.`,
-            },
-            { role: 'user', content: prompt },
-          ],
-        }),
-      });
-      if (!upstream.ok) {
-        const errText = await upstream.text().catch(() => `HTTP ${upstream.status}`);
-        res.status(upstream.status).json({ error: errText });
-        return;
-      }
-      const data = (await upstream.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      const content = data.choices?.[0]?.message?.content || '';
-      res.json({ sessionId, model: requestedModel, content });
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Worker turn failed.' });
-    }
-  });
-
   // =========================================================================
   // 4b-ter. Community Marketplace API (llamero-store: /api/store/*)
   // =========================================================================
