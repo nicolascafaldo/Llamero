@@ -750,6 +750,7 @@ export class LlamaLifecycleManager extends EventEmitter {
       }
     });
 
+    let loggedNonPegHint = false;
     child.stderr?.on('data', (chunk: Buffer) => {
       const lines = chunk.toString('utf8').split(/\r?\n/).filter((l) => l.trim().length > 0);
       for (const line of lines) {
@@ -757,6 +758,14 @@ export class LlamaLifecycleManager extends EventEmitter {
         else {
           startupStderr.shift();
           startupStderr.push(line);
+        }
+        if (!loggedNonPegHint && /not\s+peg[-_ ]?native|falling back to generic/i.test(line)) {
+          loggedNonPegHint = true;
+          this.addLog(
+            'warn',
+            'lifecycle',
+            `Model "${model.alias}" chat template is not PEG-native in llama-server. Llamero's automatic tool-call & <think> fallback parser will handle its output; for native PEG parsing, set --chat-template in Model Config.`
+          );
         }
         // Track live llama-server generation & prompt-eval heartbeats so buffered --jinja tool calls never look stalled
         const genMatch = line.match(/\bn_gen\s*=\s*(\d+)(?:.*?tg(?:_3s)?\s*=\s*([0-9.]+)\s*t\/s)?/i);

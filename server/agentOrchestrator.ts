@@ -304,6 +304,11 @@ function isToolCompatError(errTxt: string): boolean {
     lower.includes('grammar') ||
     lower.includes('gbnf') ||
     lower.includes('jinja') ||
+    lower.includes('peg-native') ||
+    lower.includes('peg_native') ||
+    lower.includes('peg parser') ||
+    lower.includes('autoparser') ||
+    lower.includes('chat format') ||
     lower.includes('chat template') ||
     lower.includes('stream_options') ||
     lower.includes('json schema') ||
@@ -771,9 +776,143 @@ function runWorkspaceShellCommand(
 }
 
 /**
- * Fallback parser for local GGUF models (Qwen, Llama 3, Hermes, Mistral, DeepSeek)
- * that occasionally emit XML/JSON tool calls in assistant text content when llama-server
- * chat templates do not extract them into structured delta.tool_calls.
+ * Removes leaked special chat/EOS stop tokens emitted by non-PEG or custom GGUF templates
+ * so they never clutter the user-facing response or break tool parsing.
+ */
+export function stripSpecialStopTokens(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(/<\|(?:im_end|im_start|eot_id|endoftext|end|end_of_text|assistant|finetune_right_pad_id)\|>/gi, '')
+    .replace(/<\/?end_of_turn>/gi, '')
+    .replace(/<\/s>\s*$/g, '')
+    .trim();
+}
+
+/**
+ * Extracts leaked inline reasoning blocks (`<think>...</think>`, `<thought>...</thought>`,
+ * `<reasoning>...</reasoning>`, or unclosed `<think>...` truncated at `n_ctx`) from plain
+ * content when a non-PEG-native GGUF template does not populate `delta.reasoning_content`.
+ */
+export function extractInlineReasoningTags(content: string): {
+  reasoning: string;
+  cleanedContent: string;
+  hadUnclosedThink: boolean;
+} {
+  if (!content || !/<(?:think|thought|reasoning)\b/i.test(content)) {
+    return { reasoning: '', cleanedContent: content, hadUnclosedThink: false };
+  }
+  const chunks: string[] = [];
+  let hadUnclosedThink = false;
+  let cleaned = content.replace(
+    /<(think|thought|reasoning)>([\s\S]*?)<\/\1>/gi,
+    (_full, _tag: string, inner: string) => {
+      const trimmed = inner.trim();
+      if (trimmed) chunks.push(trimmed);
+      return '';
+    }
+  );
+  // Handle unclosed <think> / <thought> / <reasoning> (common when hitting finish_reason=length)
+  const unclosedRe = /<(think|thought|reasoning)>([\s\S]*)$/i;
+  const unclosedMatch = cleaned.match(unclosedRe);
+  if (unclosedMatch) {
+    hadUnclosedThink = true;
+    const trimmed = unclosedMatch[2].trim();
+    if (trimmed) chunks.push(trimmed);
+    cleaned = cleaned.replace(unclosedRe, '');
+  }
+  return {
+    reasoning: chunks.join('\n\n'),
+    cleanedContent: cleaned.trim(),
+    hadUnclosedThink,
+  };
+}
+
+/**
+ * Resilient JSON argument parser for local models: handles double-encoded JSON strings,
+ * stray markdown code fences, and trailing commas before closing braces/brackets.
+ */
+export function tryParseToolArgsJson(
+  rawText: string
+): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
+  const attempt = (src: string): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } => {
+    try {
+      const parsed: unknown = JSON.parse(src);
+      if (typeof parsed === 'string') {
+        const inner = parsed.trim();
+        if (inner.startsWith('{') && inner.endsWith('}')) {
+          const innerParsed: unknown = JSON.parse(inner);
+          if (innerParsed && typeof innerParsed === 'object' && !Array.isArray(innerParsed)) {
+            return { ok: true, value: innerParsed as Record<string, unknown> };
+          }
+        }
+        return { ok: false, error: 'Tool arguments decoded to a string instead of a JSON object.' };
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { ok: true, value: parsed as Record<string, unknown> };
+      }
+      if (parsed === null || parsed === undefined) {
+        return { ok: true, value: {} };
+      }
+      return { ok: false, error: 'Tool arguments must be a JSON object.' };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON' };
+    }
+  };
+
+  const trimmed = (rawText || '').trim();
+  if (!trimmed) return { ok: true, value: {} };
+
+  const direct = attempt(trimmed);
+  if (direct.ok) return direct;
+
+  // Strip accidental markdown fence wrapper and trailing commas before } or ]
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const repaired = unfenced.replace(/,\s*([}\]])/g, '$1');
+  if (repaired !== trimmed) {
+    const second = attempt(repaired);
+    if (second.ok) return second;
+  }
+
+  return direct;
+}
+
+function parseXmlParametersBlock(body: string): Record<string, unknown> | null {
+  const params: Record<string, unknown> = {};
+  let found = 0;
+  const paramRe = /<parameter=([a-zA-Z0-9_.:-]+)>([\s\S]*?)<\/parameter>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = paramRe.exec(body)) !== null) {
+    found += 1;
+    const key = m[1].trim();
+    const rawVal = m[2].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+    const trimmedVal = rawVal.trim();
+    if (trimmedVal === 'true') params[key] = true;
+    else if (trimmedVal === 'false') params[key] = false;
+    else if (/^-?\d+(?:\.\d+)?$/.test(trimmedVal) && trimmedVal.length <= 15) {
+      params[key] = Number(trimmedVal);
+    } else if (
+      (trimmedVal.startsWith('{') && trimmedVal.endsWith('}')) ||
+      (trimmedVal.startsWith('[') && trimmedVal.endsWith(']'))
+    ) {
+      try {
+        params[key] = JSON.parse(trimmedVal);
+      } catch {
+        params[key] = rawVal;
+      }
+    } else {
+      params[key] = rawVal;
+    }
+  }
+  return found > 0 ? params : null;
+}
+
+/**
+ * Fallback parser for local GGUF models (Qwen3/Qwen3-Coder, Llama 3/4, Hermes, Mistral, DeepSeek,
+ * and custom non-PEG-native fine-tunes) that emit XML/JSON tool calls in assistant text content
+ * when llama-server chat templates do not extract them into structured delta.tool_calls.
  */
 export function extractFallbackTextToolCalls(
   content: string
@@ -781,7 +920,14 @@ export function extractFallbackTextToolCalls(
   calls: Array<{ id: string; name: string; argsText: string }>;
   cleanedContent: string;
 } {
-  if (!content || (!content.includes('<tool_call') && !content.includes('[TOOL_CALLS]') && !content.includes('<function='))) {
+  if (
+    !content ||
+    (!content.includes('<tool_call') &&
+      !content.includes('[TOOL_CALLS]') &&
+      !content.includes('<function=') &&
+      !content.includes('<|tool_call_start|>') &&
+      !content.includes('```tool_call'))
+  ) {
     return { calls: [], cleanedContent: content };
   }
 
@@ -791,9 +937,24 @@ export function extractFallbackTextToolCalls(
   const pushParsed = (obj: unknown) => {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
     const rec = obj as Record<string, unknown>;
-    const rawName = typeof rec.name === 'string' ? rec.name.trim() : '';
+    const fnObj =
+      rec.function && typeof rec.function === 'object' && !Array.isArray(rec.function)
+        ? (rec.function as Record<string, unknown>)
+        : null;
+    const rawName =
+      typeof rec.name === 'string'
+        ? rec.name.trim()
+        : typeof fnObj?.name === 'string'
+          ? fnObj.name.trim()
+          : '';
     if (!rawName || rawName.length > 120) return;
-    const rawArgs = rec.arguments ?? rec.parameters ?? rec.params ?? rec.args ?? {};
+    const rawArgs =
+      rec.arguments ??
+      fnObj?.arguments ??
+      rec.parameters ??
+      rec.params ??
+      rec.args ??
+      {};
     const argsText =
       typeof rawArgs === 'string'
         ? rawArgs.trim() || '{}'
@@ -801,47 +962,75 @@ export function extractFallbackTextToolCalls(
     calls.push({ id: makeId('tc'), name: rawName, argsText });
   };
 
-  // 1. <tool_call>...</tool_call>
-  cleaned = cleaned.replace(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi, (full, inner: string) => {
+  const tryParseJsonBlock = (raw: string): boolean => {
+    const candidate = raw.trim().replace(/,\s*([}\]])/g, '$1');
     try {
-      const parsed = JSON.parse(inner.trim());
+      const parsed = JSON.parse(candidate);
+      const before = calls.length;
       if (Array.isArray(parsed)) {
         for (const item of parsed) pushParsed(item);
       } else {
         pushParsed(parsed);
       }
-      return '';
+      return calls.length > before;
     } catch {
-      return full;
+      return false;
     }
-  });
+  };
 
-  // 2. [TOOL_CALLS] [...]
-  cleaned = cleaned.replace(/\[TOOL_CALLS\]\s*(\[[\s\S]*?\])/g, (full, arrText: string) => {
-    try {
-      const parsed = JSON.parse(arrText.trim());
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) pushParsed(item);
+  // 1. <tool_call>...</tool_call> (supports JSON and Qwen3-Coder <function=name><parameter=k>v</parameter></function>)
+  cleaned = cleaned.replace(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi, (full, inner: string) => {
+    if (tryParseJsonBlock(inner)) return '';
+    const fnMatch = inner.match(/<function=([a-zA-Z0-9_.:/-]+)>([\s\S]*?)<\/function>/i);
+    if (fnMatch) {
+      const fnName = fnMatch[1].trim();
+      const fnBody = fnMatch[2].trim();
+      const xmlParams = parseXmlParametersBlock(fnBody);
+      if (xmlParams) {
+        pushParsed({ name: fnName, arguments: xmlParams });
         return '';
       }
-    } catch {
-      // keep raw
+      const jsonArgs = tryParseToolArgsJson(fnBody);
+      if (jsonArgs.ok) {
+        pushParsed({ name: fnName, arguments: jsonArgs.value });
+        return '';
+      }
     }
     return full;
   });
 
-  // 3. <function=name>{...}</function>
+  // 2. ```tool_call ... ``` fenced blocks
+  cleaned = cleaned.replace(/```tool_call\s*\n([\s\S]*?)```/gi, (full, inner: string) => {
+    return tryParseJsonBlock(inner) ? '' : full;
+  });
+
+  // 3. <|tool_call_start|>...<|tool_call_end|>
   cleaned = cleaned.replace(
-    /<function=([a-zA-Z0-9_.:/-]+)>\s*([\s\S]*?)\s*<\/function>/gi,
+    /<\|tool_call_start\|>\s*([\s\S]*?)\s*<\|tool_call_end\|>/gi,
+    (full, inner: string) => (tryParseJsonBlock(inner) ? '' : full)
+  );
+
+  // 4. [TOOL_CALLS] [...]
+  cleaned = cleaned.replace(/\[TOOL_CALLS\]\s*(\[[\s\S]*?\])/g, (full, arrText: string) => {
+    return tryParseJsonBlock(arrText) ? '' : full;
+  });
+
+  // 5. Standalone <function=name>...</function> (JSON or XML <parameter=...>)
+  cleaned = cleaned.replace(
+    /<function=([a-zA-Z0-9_.:/-]+)>([\s\S]*?)<\/function>/gi,
     (full, name: string, body: string) => {
-      try {
-        const trimmed = body.trim();
-        const parsedArgs = trimmed ? JSON.parse(trimmed) : {};
-        pushParsed({ name, arguments: parsedArgs });
+      const trimmed = body.trim();
+      const xmlParams = parseXmlParametersBlock(trimmed);
+      if (xmlParams) {
+        pushParsed({ name, arguments: xmlParams });
         return '';
-      } catch {
-        return full;
       }
+      const parsed = tryParseToolArgsJson(trimmed);
+      if (parsed.ok) {
+        pushParsed({ name, arguments: parsed.value });
+        return '';
+      }
+      return full;
     }
   );
 
@@ -3851,6 +4040,18 @@ export class AgentOrchestrator extends EventEmitter {
               rawToolCalls = Array.from(tcAccum.values()).filter((t) => t.name.length > 0);
             }
 
+            if (assistantMsg.content) {
+              assistantMsg.content = stripSpecialStopTokens(assistantMsg.content);
+              const inlineThink = extractInlineReasoningTags(assistantMsg.content);
+              if (inlineThink.reasoning) {
+                capturedReasoning = capturedReasoning
+                  ? `${capturedReasoning}\n\n${inlineThink.reasoning}`
+                  : inlineThink.reasoning;
+                assistantMsg.reasoning = capturedReasoning;
+                assistantMsg.content = inlineThink.cleanedContent;
+              }
+            }
+
             if (rawToolCalls.length === 0 && assistantMsg.content) {
               const fallback = extractFallbackTextToolCalls(assistantMsg.content);
               if (fallback.calls.length > 0) {
@@ -3858,8 +4059,28 @@ export class AgentOrchestrator extends EventEmitter {
                 assistantMsg.content = fallback.cleanedContent;
               }
             }
-            // If a reasoning model emitted only reasoning_content and zero visible content/tools,
-            // surface the reasoning instead of leaving an empty bubble.
+
+            // finish_reason=length: generation hit n_ctx mid-<think> or mid tool-call JSON -> compact and retry
+            // IMPORTANT: runs BEFORE reasoning-only fallback promotion so truncated <think> triggers compaction!
+            if (
+              !overflowErrorText &&
+              !toolCompatFallbackReason &&
+              !controller.signal.aborted &&
+              finishReason === 'length' &&
+              overflowRetries < 2
+            ) {
+              const brokenArgs = rawToolCalls.some((tc) => !tryParseToolArgsJson(tc.argsText || '{}').ok);
+              if (
+                brokenArgs ||
+                (rawToolCalls.length === 0 && !assistantMsg.content.trim() && capturedReasoning.trim().length > 0)
+              ) {
+                overflowErrorText = 'Generation hit context window limit (finish_reason=length)';
+                rawToolCalls = [];
+              }
+            }
+
+            // If a reasoning model finished normally (not truncated by n_ctx) with only reasoning_content
+            // and zero visible content/tools, surface the reasoning instead of leaving an empty bubble.
             if (
               !overflowErrorText &&
               !toolCompatFallbackReason &&
@@ -3875,31 +4096,6 @@ export class AgentOrchestrator extends EventEmitter {
                 delta: assistantMsg.content,
                 activity: null,
               });
-            }
-
-            // finish_reason=length: generation hit n_ctx mid-<think> or mid tool-call JSON -> compact and retry
-            if (
-              !overflowErrorText &&
-              !toolCompatFallbackReason &&
-              !controller.signal.aborted &&
-              finishReason === 'length' &&
-              overflowRetries < 2
-            ) {
-              const brokenArgs = rawToolCalls.some((tc) => {
-                try {
-                  JSON.parse(tc.argsText || '{}');
-                  return false;
-                } catch {
-                  return true;
-                }
-              });
-              if (
-                brokenArgs ||
-                (rawToolCalls.length === 0 && !assistantMsg.content.trim() && capturedReasoning.trim().length > 0)
-              ) {
-                overflowErrorText = 'Generation hit context window limit (finish_reason=length)';
-                rawToolCalls = [];
-              }
             }
 
             // If a local llama-server returned HTTP 200 with 0 tokens while native tools were attached,
@@ -4171,21 +4367,15 @@ export class AgentOrchestrator extends EventEmitter {
         let pausedForPlanReview = false;
         for (const tc of rawToolCalls) {
           if (controller.signal.aborted) break;
-          let parsedArgs: Record<string, unknown> = {};
-          let badJson: string | null = null;
-          try {
-            parsedArgs = JSON.parse(tc.argsText || '{}') as Record<string, unknown>;
-          } catch (jerr) {
-            badJson = jerr instanceof Error ? jerr.message : 'parse error';
-          }
-          if (badJson) {
+          const parsedResult = tryParseToolArgsJson(tc.argsText || '{}');
+          if (!parsedResult.ok) {
             const badRec: ToolCallRecord = {
               id: tc.id,
               name: tc.name,
               displayName: tc.name,
               args: {},
               status: 'error',
-              output: `Invalid JSON tool arguments (${badJson}). Re-issue this tool call with valid JSON; for large edits use patch_file in smaller chunks.`,
+              output: `Invalid JSON tool arguments (${parsedResult.error}). Re-issue this tool call with valid JSON; for large edits use patch_file in smaller chunks.`,
             } as ToolCallRecord;
             assistantMsg.toolCalls = assistantMsg.toolCalls || [];
             assistantMsg.toolCalls.push(badRec);
@@ -4196,6 +4386,7 @@ export class AgentOrchestrator extends EventEmitter {
             );
             continue;
           }
+          const parsedArgs = parsedResult.value;
           const rec = await this.executeToolWithPolicy(session, assistantMsg, tc.id, tc.name, parsedArgs, controller.signal);
           const normalizedCallName = normalizeUniversalName(tc.name, tc.name);
           if (
