@@ -13,7 +13,8 @@
     "package:release": "node scripts/build-release.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-app server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:unit": "node --import tsx --test tests/js/*.test.ts"
   },
   "dependencies": {
     "@fontsource/bricolage-grotesque": "^5.3.2",

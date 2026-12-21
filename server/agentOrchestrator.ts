@@ -137,6 +137,7 @@ export interface SwarmToolDelegate {
     options?: { timeoutSec?: number; channel?: string; signal?: AbortSignal }
   ): Promise<string>;
   getSwarmStatusText(swarmId: string, memberName: string): string;
+  mergeBranches(swarmId: string): string;
   addMember(
     swarmId: string,
     req: { name: string; brief: string; role?: 'coordinator' | 'worker' | 'peer' | 'verifier'; modelAlias?: string }
@@ -1516,7 +1517,7 @@ export class AgentOrchestrator extends EventEmitter {
         event: 'SessionStart',
         workspacePath: session.workspacePath,
         sessionId: session.id,
-      }).catch(() => {});
+      }).catch((e) => this.lifecycle.addLog("warn", "agent", `Background task failed: ${e instanceof Error ? e.message : String(e)}`));
     }
     return session;
   }
@@ -2281,14 +2282,29 @@ export class AgentOrchestrator extends EventEmitter {
     let compactionInputTokens = 0;
     let compactionOutputTokens = 0;
 
-    if (canUseLlm) {
+    let llmAllowed = canUseLlm;
+    let holdingSlot = false;
+    if (llmAllowed) {
       const acquiredHere = !options?.holdGpuSlot;
-      let holdingSlot = false;
       if (acquiredHere) {
-        holdingSlot = await this.acquireGpuSlot(session, modelAlias, options?.signal);
+        try {
+          holdingSlot = await this.acquireGpuSlot(session, modelAlias, options?.signal);
+        } catch (err) {
+          llmAllowed = false;
+          this.lifecycle.addLog(
+            'warn',
+            'compaction',
+            `Could not acquire GPU slot for compaction of session ${session.id}, using structured fallback: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        }
         session.status = 'compacting';
         this.emit('session-update', session);
       }
+    }
+
+    if (llmAllowed) {
 
       const compactionTimeoutCtrl = new AbortController();
       const compactionStartedAt = Date.now();
@@ -2418,6 +2434,13 @@ export class AgentOrchestrator extends EventEmitter {
           if (summaryText.trim().length >= 40) {
             method = 'llm';
           }
+        } else {
+          const errBody = await res.text().catch(() => '');
+          this.lifecycle.addLog(
+            'warn',
+            'compaction',
+            `LLM compaction request returned HTTP ${res.status} for session ${session.id}; using structured fallback. ${errBody.slice(0, 300)}`
+          );
         }
       } catch (err) {
         this.lifecycle.addLog(
@@ -3191,6 +3214,18 @@ export class AgentOrchestrator extends EventEmitter {
             name: 'swarm_status',
             description:
               'Inspect current swarm members, roles, states, turn counts, and worktree paths.',
+            parameters: {
+              type: 'object',
+              properties: {},
+            },
+          },
+        },
+        {
+          type: 'function',
+          function: {
+            name: 'swarm_merge',
+            description:
+              'Integrate all swarm members\' git worktree branches back into the primary workspace (auto-commits pending work, merges each branch, aborts and reports on conflicts). Call once workers are finished.',
             parameters: {
               type: 'object',
               properties: {},
@@ -4627,7 +4662,7 @@ export class AgentOrchestrator extends EventEmitter {
           workspacePath: session.workspacePath,
           sessionId: session.id,
           turnStatus: controller.signal.aborted ? 'aborted' : session.status,
-        }).catch(() => {});
+        }).catch((e) => this.lifecycle.addLog("warn", "agent", `Background task failed: ${e instanceof Error ? e.message : String(e)}`));
       }
       if (
         !controller.signal.aborted &&
@@ -4640,7 +4675,7 @@ export class AgentOrchestrator extends EventEmitter {
         (session.usage?.contextTokens || 0) >= 2048
       ) {
         const upPort = this.lifecycle.getConfig().upstreamPort;
-        void saveSessionKvCache(upPort, session.id, session.modelAlias).catch(() => {});
+        void saveSessionKvCache(upPort, session.id, session.modelAlias).catch((e) => this.lifecycle.addLog("warn", "kv-cache", `KV cache save failed: ${e instanceof Error ? e.message : String(e)}`));
       }
     }
   }
@@ -5091,6 +5126,8 @@ export class AgentOrchestrator extends EventEmitter {
       message_board_wait: { key: 'swarm-wait', label: 'swarm_wait' },
       board_wait: { key: 'swarm-wait', label: 'swarm_wait' },
       swarm_status: { key: 'swarm-status', label: 'swarm_status' },
+      swarm_merge: { key: 'swarm-merge', label: 'swarm_merge' },
+      swarm_merge_branches: { key: 'swarm-merge', label: 'swarm_merge' },
       swarm_add_member: { key: 'swarm-add-member', label: 'swarm_add_member' },
       swarm_create_channel: { key: 'swarm-create-channel', label: 'swarm_create_channel' },
     };
@@ -5763,6 +5800,14 @@ export class AgentOrchestrator extends EventEmitter {
           session.swarmContext.memberName,
           { timeoutSec: Number.isFinite(timeoutSec) ? timeoutSec : 30, channel, signal }
         );
+      } else if (key === 'swarm-merge') {
+        if (!session.swarmContext || !this.swarmDelegate) {
+          throw new Error('swarm_merge is only available inside an active Swarm session.');
+        }
+        if (session.swarmContext.role === 'verifier') {
+          throw new Error('swarm_merge is not available to read-only verifiers.');
+        }
+        rec.output = this.swarmDelegate.mergeBranches(session.swarmContext.swarmId);
       } else if (key === 'swarm-status') {
         if (!session.swarmContext || !this.swarmDelegate) {
           throw new Error('swarm_status is only available inside an active Swarm session.');

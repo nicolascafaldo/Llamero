@@ -2200,6 +2200,19 @@ async function startServer() {
     }
   });
 
+  app.post('/api/swarm/:id/merge', (req, res) => {
+    try {
+      const result = swarmManager.mergeMemberBranches(req.params.id);
+      const run = swarmManager.getRun(req.params.id);
+      res.json({
+        ...result,
+        snapshot: run ? swarmManager.getSnapshot(run.workspacePath, run.modelAlias) : undefined,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not merge swarm branches.' });
+    }
+  });
+
   app.post('/api/swarm/:id/worktrees/cleanup', (req, res) => {
     try {
       const run = swarmManager.cleanupWorktrees(req.params.id);

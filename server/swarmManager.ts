@@ -515,6 +515,31 @@ export class SwarmManager extends EventEmitter implements SwarmToolDelegate {
     };
   }
 
+  private ensureSwarmDirExcluded(workspacePath: string): void {
+    try {
+      const rel = runGit(workspacePath, ['rev-parse', '--git-path', 'info/exclude']);
+      const excludePath = path.isAbsolute(rel) ? rel : path.resolve(workspacePath, rel);
+      fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+      const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+      if (!/^\/?\.swarm\/?$/m.test(existing)) {
+        fs.appendFileSync(excludePath, `${existing && !existing.endsWith('\n') ? '\n' : ''}.swarm/\n`, 'utf8');
+      }
+    } catch {
+      // best effort; worktrees still work without the exclude entry
+    }
+  }
+
+  /** Snapshot of the primary workspace (HEAD + uncommitted tracked changes) so members see current work. */
+  private resolveWorktreeBase(workspacePath: string): string {
+    try {
+      const snap = runGit(workspacePath, ['stash', 'create']);
+      if (snap) return snap;
+    } catch {
+      // fall through to HEAD
+    }
+    return 'HEAD';
+  }
+
   private createMemberWorktree(
     workspacePath: string,
     swarmId: string,
@@ -531,6 +556,7 @@ export class SwarmManager extends EventEmitter implements SwarmToolDelegate {
 
     try {
       fs.mkdirSync(path.dirname(targetDir), { recursive: true });
+      this.ensureSwarmDirExcluded(workspacePath);
       try {
         runGit(workspacePath, ['worktree', 'prune']);
       } catch {
@@ -548,7 +574,8 @@ export class SwarmManager extends EventEmitter implements SwarmToolDelegate {
       } catch {
         // branch did not exist
       }
-      runGit(workspacePath, ['worktree', 'add', '-b', branch, targetDir, 'HEAD']);
+      const base = this.resolveWorktreeBase(workspacePath);
+      runGit(workspacePath, ['worktree', 'add', '-b', branch, targetDir, base], 60_000);
       return { worktreePath: targetDir, worktreeBranch: branch };
     } catch (err) {
       this.lifecycle.addLog(
@@ -558,6 +585,113 @@ export class SwarmManager extends EventEmitter implements SwarmToolDelegate {
       );
       return { worktreePath: null, worktreeBranch: null };
     }
+  }
+
+  /** Commit any pending changes inside a member worktree so no work is lost on merge/cleanup. */
+  private commitWorktreeChanges(worktreePath: string, memberName: string): void {
+    try {
+      if (!fs.existsSync(worktreePath)) return;
+      const status = runGit(worktreePath, ['status', '--porcelain']);
+      if (!status) return;
+      runGit(worktreePath, ['add', '-A']);
+      runGit(
+        worktreePath,
+        [
+          '-c',
+          'user.name=Llamero Swarm',
+          '-c',
+          'user.email=swarm@llamero.local',
+          'commit',
+          '-m',
+          `swarm: ${memberName} work-in-progress`,
+          '--no-verify',
+        ],
+        30_000
+      );
+    } catch (err) {
+      this.lifecycle.addLog(
+        'warn',
+        'swarm',
+        `Could not auto-commit worktree for ${memberName}: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  public mergeMemberBranches(swarmId: string): {
+    merged: string[];
+    conflicts: string[];
+    empty: string[];
+    failed: string[];
+    summary: string;
+  } {
+    const run = this.runs.get(swarmId);
+    if (!run) throw new Error('Swarm run not found.');
+    const merged: string[] = [];
+    const conflicts: string[] = [];
+    const empty: string[] = [];
+    const failed: string[] = [];
+
+    for (const member of run.members) {
+      if (!member.worktreeBranch) continue;
+      if (member.worktreePath) this.commitWorktreeChanges(member.worktreePath, member.name);
+      try {
+        const ahead = Number(
+          runGit(run.workspacePath, ['rev-list', '--count', `HEAD..${member.worktreeBranch}`])
+        );
+        if (!ahead) {
+          empty.push(member.name);
+          continue;
+        }
+        runGit(
+          run.workspacePath,
+          [
+            '-c',
+            'user.name=Llamero Swarm',
+            '-c',
+            'user.email=swarm@llamero.local',
+            'merge',
+            '--no-ff',
+            '--no-edit',
+            '-m',
+            `Merge swarm member @${member.name} (${member.worktreeBranch})`,
+            member.worktreeBranch,
+          ],
+          60_000
+        );
+        merged.push(member.name);
+      } catch (err) {
+        try {
+          runGit(run.workspacePath, ['merge', '--abort']);
+        } catch {
+          // no merge in progress
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/conflict/i.test(msg) || /CONFLICT/.test((err as { stdout?: string })?.stdout || '')) {
+          conflicts.push(member.name);
+        } else {
+          failed.push(`${member.name} (${msg.split('\n')[0].slice(0, 160)})`);
+        }
+      }
+    }
+
+    const parts = [
+      `merged: ${merged.length ? merged.map((n) => `@${n}`).join(', ') : 'none'}`,
+      `no new commits: ${empty.length ? empty.map((n) => `@${n}`).join(', ') : 'none'}`,
+    ];
+    if (conflicts.length) {
+      parts.push(
+        `CONFLICTS (merge aborted, branch kept — resolve manually with \`git merge <branch>\`): ${conflicts
+          .map((n) => {
+            const m = run.members.find((x) => x.name === n);
+            return `@${n} [${m?.worktreeBranch || ''}]`;
+          })
+          .join(', ')}`
+      );
+    }
+    if (failed.length) parts.push(`failed: ${failed.join('; ')}`);
+    const summary = parts.join(' | ');
+    this.lifecycle.addLog('info', 'swarm', `Swarm ${swarmId} merge: ${summary}`);
+    return { merged, conflicts, empty, failed, summary };
   }
 
   public cleanupWorktrees(swarmId: string): SwarmRun {
@@ -570,6 +704,8 @@ export class SwarmManager extends EventEmitter implements SwarmToolDelegate {
         try {
           const safeTarget = assertPathInside(member.worktreePath, worktreesRoot);
           if (fs.existsSync(safeTarget)) {
+            // Preserve uncommitted work on the member branch before the directory is removed.
+            this.commitWorktreeChanges(safeTarget, member.name);
             try {
               runGit(run.workspacePath, ['worktree', 'remove', '--force', safeTarget]);
             } catch {
@@ -587,11 +723,16 @@ export class SwarmManager extends EventEmitter implements SwarmToolDelegate {
       }
       if (member.worktreeBranch) {
         try {
-          runGit(run.workspacePath, ['branch', '-D', member.worktreeBranch]);
+          // Safe delete: refuses when the branch has unmerged commits so work is never silently discarded.
+          runGit(run.workspacePath, ['branch', '-d', member.worktreeBranch]);
+          member.worktreeBranch = null;
         } catch {
-          // ignore if branch already deleted or merged
+          this.lifecycle.addLog(
+            'warn',
+            'swarm',
+            `Kept unmerged branch ${member.worktreeBranch} for @${member.name}; merge it (swarm_merge) or delete it manually with \`git branch -D\`.`
+          );
         }
-        member.worktreeBranch = null;
       }
     }
 
@@ -1311,7 +1452,7 @@ export class SwarmManager extends EventEmitter implements SwarmToolDelegate {
               '### Coordinator Team Protocol (Coordinator Role)',
               '- Break the user goal into clear, non-overlapping subtasks and delegate to `@worker-1`, `@worker-2`, etc. via `post_message()`.',
               '- Track worker progress with `read_board()` and `swarm_status()`.',
-              '- Once workers report completion, ask `@verifier` to audit their changes before you post the final unified summary.',
+              '- Once workers report completion, ask `@verifier` to audit their changes, then call `swarm_merge()` to integrate every worker\'s git worktree branch into the primary workspace (conflicting branches are reported and kept) before you post the final unified summary.',
             ].join('\n')
           : ctx.role === 'verifier'
             ? [
@@ -1474,6 +1615,10 @@ export class SwarmManager extends EventEmitter implements SwarmToolDelegate {
       return `No new messages arrived after waiting ${Math.round(timeoutMs / 1000)}s.`;
     }
     return this.readBoard(swarmId, memberName, { last: 15, channel });
+  }
+
+  public mergeBranches(swarmId: string): string {
+    return this.mergeMemberBranches(swarmId).summary;
   }
 
   public getSwarmStatusText(swarmId: string, _memberName: string): string {

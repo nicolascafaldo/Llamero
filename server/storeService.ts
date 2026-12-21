@@ -895,6 +895,17 @@ export class StoreService {
       }
 
       const relFiles = this.walkFiles(stageDir);
+      if (!entry.sha256 && !blocked) {
+        sha256Verified = false;
+        findings.push({
+          severity: 'medium',
+          category: 'integrity',
+          file: 'manifest',
+          message:
+            'Registry entry declares no SHA-256, so package integrity could not be verified (computed ' +
+            `${computedSha256.slice(0, 16)}…). Review the files before installing.`,
+        });
+      }
       const fileEntries = relFiles.map((rel) => ({
         path: rel,
         bytes: fs.statSync(path.join(stageDir, rel)).size,

@@ -177,6 +177,8 @@ function diagnoseMcpError(
     : 'Verify the HTTP URL is reachable and implements the MCP JSON-RPC 2.0 initialize and tools/list methods.';
 }
 
+const MCP_PROTOCOL_VERSION = '2025-03-26';
+
 export class McpManager extends EventEmitter {
   private configs: Record<string, McpServerConfig> = {};
   private runtimes = new Map<string, McpServerRuntime>();
@@ -389,6 +391,20 @@ export class McpManager extends EventEmitter {
         ? 'This remote MCP server requires OAuth sign-in. Click "Sign in" to authenticate.'
         : diagnoseMcpError(msg, cfg, runtime.stderr || []);
       runtime.tools = [];
+      const leaked = this.stdioClients.get(cfg.id);
+      if (leaked) {
+        for (const p of leaked.pending.values()) {
+          clearTimeout(p.timer);
+          p.reject(new Error('MCP server connection failed.'));
+        }
+        leaked.pending.clear();
+        this.stdioClients.delete(cfg.id);
+        try {
+          leaked.proc.kill('SIGKILL');
+        } catch {
+          // already exited
+        }
+      }
       runtime.lastCheckedAt = Date.now();
     }
 
@@ -472,10 +488,30 @@ export class McpManager extends EventEmitter {
         if (!trimmed) continue;
         try {
           const msg = JSON.parse(trimmed) as {
-            id?: number;
+            id?: number | string;
+            method?: string;
             result?: unknown;
             error?: { message?: string };
           };
+          if (typeof msg.method === 'string' && msg.id !== undefined) {
+            // Server-initiated request: answer so the server never blocks waiting on us.
+            const reply =
+              msg.method === 'ping'
+                ? { jsonrpc: '2.0', id: msg.id, result: {} }
+                : msg.method === 'roots/list'
+                  ? { jsonrpc: '2.0', id: msg.id, result: { roots: [] } }
+                  : {
+                      jsonrpc: '2.0',
+                      id: msg.id,
+                      error: { code: -32601, message: `Method not supported: ${msg.method}` },
+                    };
+            try {
+              proc.stdin.write(`${JSON.stringify(reply)}\n`);
+            } catch {
+              // process is going away
+            }
+            continue;
+          }
           if (typeof msg.id === 'number' && client.pending.has(msg.id)) {
             const p = client.pending.get(msg.id)!;
             clearTimeout(p.timer);
@@ -523,7 +559,7 @@ export class McpManager extends EventEmitter {
       cfg.id,
       'initialize',
       {
-        protocolVersion: '2024-11-05',
+        protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
         clientInfo: { name: 'llamad-studio', version: '1.0.0' },
       },
@@ -570,7 +606,8 @@ export class McpManager extends EventEmitter {
     serverId: string,
     method: string,
     params: Record<string, unknown>,
-    timeoutMs = 15000
+    timeoutMs = 15000,
+    signal?: AbortSignal
   ): Promise<unknown> {
     const client = this.stdioClients.get(serverId);
     if (!client) {
@@ -583,6 +620,27 @@ export class McpManager extends EventEmitter {
         reject(new Error(`MCP RPC "${method}" timed out after ${Math.round(timeoutMs / 1000)}s.`));
       }, timeoutMs);
       client.pending.set(id, { resolve, reject, timer });
+      if (signal) {
+        const onAbort = () => {
+          if (!client.pending.has(id)) return;
+          clearTimeout(timer);
+          client.pending.delete(id);
+          try {
+            client.proc.stdin.write(
+              `${JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'notifications/cancelled',
+                params: { requestId: id, reason: 'Cancelled by user.' },
+              })}\n`
+            );
+          } catch {
+            // process gone
+          }
+          reject(new Error('Cancelled by user.'));
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      }
       const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params });
       try {
         client.proc.stdin.write(`${payload}\n`);
@@ -612,17 +670,23 @@ export class McpManager extends EventEmitter {
     if (!cfg.url) throw new Error('HTTP MCP server requires a url.');
     const targetUrl = validateHttpMcpUrl(expandEnvPlaceholders(cfg.url));
     const resolvedHeaders = await this.buildHttpHeaders(cfg);
+    this.httpSessions.delete(targetUrl.toString());
 
     await this.sendHttpRpc(
       targetUrl.toString(),
       resolvedHeaders,
       'initialize',
       {
-        protocolVersion: '2024-11-05',
+        protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
         clientInfo: { name: 'llamad-studio', version: '1.0.0' },
       },
       resolveMcpTimeout(cfg, 'startup')
+    );
+    await this.sendHttpNotification(
+      targetUrl.toString(),
+      resolvedHeaders,
+      'notifications/initialized'
     );
 
     const listRes = (await this.sendHttpRpc(
@@ -657,6 +721,33 @@ export class McpManager extends EventEmitter {
       .sort((a, b) => compareAlphaNum(a.name, b.name));
   }
 
+  private httpSessions = new Map<string, string>();
+
+  private async sendHttpNotification(
+    url: string,
+    headers: Record<string, string>,
+    method: string,
+    timeoutMs = 10000
+  ): Promise<void> {
+    const sessionId = this.httpSessions.get(url);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+          ...headers,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', method }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      await res.text().catch(() => '');
+    } catch {
+      // Notifications are best-effort; servers may reject them without breaking tool calls.
+    }
+  }
+
   private async sendHttpRpc(
     url: string,
     headers: Record<string, string>,
@@ -665,6 +756,7 @@ export class McpManager extends EventEmitter {
     timeoutMs = 15000
   ): Promise<unknown> {
     const id = this.httpNextId++;
+    const sessionId = this.httpSessions.get(url);
     let res: Response;
     try {
       res = await fetch(url, {
@@ -672,6 +764,7 @@ export class McpManager extends EventEmitter {
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/event-stream',
+          ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
           ...headers,
         },
         body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
@@ -685,7 +778,14 @@ export class McpManager extends EventEmitter {
       throw err instanceof Error ? err : new Error('HTTP request to MCP server failed.');
     }
 
+    const newSession = res.headers.get('mcp-session-id');
+    if (newSession) this.httpSessions.set(url, newSession);
+
     if (!res.ok) {
+      if (res.status === 404 && sessionId) {
+        // Session expired server-side; next connect/initialize will establish a fresh one.
+        this.httpSessions.delete(url);
+      }
       const errBody = await res.text().catch(() => '');
       const detail = errBody.trim() ? ` — ${errBody.trim().slice(0, 200)}` : '';
       throw new Error(`MCP HTTP server returned ${res.status}${detail}`);
@@ -693,19 +793,32 @@ export class McpManager extends EventEmitter {
 
     const text = await res.text();
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    type RpcMsg = { id?: number | string; result?: unknown; error?: { message?: string } };
     // Support both direct JSON responses and Streamable HTTP SSE (`event: message\ndata: {...}`) envelopes
-    let jsonLine = text.trim();
-    if (contentType.includes('text/event-stream') || /^(?:event|data):/m.test(jsonLine)) {
-      const dataLines = jsonLine
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter((l) => l.startsWith('data:'))
-        .map((l) => l.slice(5).trim())
-        .filter((l) => l.length > 0 && l !== '[DONE]');
-      jsonLine = dataLines[dataLines.length - 1] || '{}';
+    let parsed: RpcMsg | undefined;
+    const body = text.trim();
+    if (contentType.includes('text/event-stream') || /^(?:event|data):/m.test(body)) {
+      const candidates: RpcMsg[] = [];
+      for (const line of body.split(/\r?\n/)) {
+        const l = line.trim();
+        if (!l.startsWith('data:')) continue;
+        const d = l.slice(5).trim();
+        if (!d || d === '[DONE]') continue;
+        try {
+          candidates.push(JSON.parse(d) as RpcMsg);
+        } catch {
+          // skip malformed event
+        }
+      }
+      parsed =
+        candidates.find((c) => c.id === id && (c.result !== undefined || c.error)) ||
+        candidates.find((c) => c.result !== undefined || c.error);
+    } else if (body) {
+      parsed = JSON.parse(body) as RpcMsg;
     }
-
-    const parsed = JSON.parse(jsonLine) as { result?: unknown; error?: { message?: string } };
+    if (!parsed) {
+      throw new Error(`MCP HTTP server returned no JSON-RPC response for "${method}".`);
+    }
     if (parsed.error) {
       throw new Error(parsed.error.message || 'MCP HTTP JSON-RPC error');
     }
@@ -850,7 +963,8 @@ export class McpManager extends EventEmitter {
             cfg.id,
             'tools/call',
             { name: wireName, arguments: args },
-            execTimeout
+            execTimeout,
+            signal
           )
         : this.sendHttpRpc(
             validateHttpMcpUrl(expandEnvPlaceholders(cfg.url || '')).toString(),
@@ -882,11 +996,40 @@ export class McpManager extends EventEmitter {
       : await rpcPromise;
 
     if (typeof result === 'string') return result;
-    const obj = result as { content?: Array<{ type?: string; text?: string }> } | undefined;
+    const obj = result as
+      | {
+          isError?: boolean;
+          content?: Array<{
+            type?: string;
+            text?: string;
+            mimeType?: string;
+            data?: string;
+            resource?: { uri?: string; text?: string; mimeType?: string };
+          }>;
+        }
+      | undefined;
     if (obj && Array.isArray(obj.content)) {
-      return obj.content
-        .map((c) => (typeof c.text === 'string' ? c.text : JSON.stringify(c)))
+      const text = obj.content
+        .map((c) => {
+          if (typeof c.text === 'string') return c.text;
+          if (c.type === 'resource' && c.resource) {
+            return typeof c.resource.text === 'string'
+              ? c.resource.text
+              : `[resource ${c.resource.uri || ''} ${c.resource.mimeType || ''}]`;
+          }
+          if (typeof c.data === 'string' && c.data.length > 512) {
+            return `[${c.type || 'binary'} content omitted: ${c.mimeType || 'unknown type'}, ${c.data.length.toLocaleString()} base64 chars]`;
+          }
+          return JSON.stringify(c);
+        })
         .join('\n');
+      if (obj.isError) {
+        throw new Error(`MCP tool "${wireName}" reported an error: ${text || '(no details)'}`);
+      }
+      return text;
+    }
+    if (obj?.isError) {
+      throw new Error(`MCP tool "${wireName}" reported an error: ${JSON.stringify(result)}`);
     }
     return JSON.stringify(result, null, 2);
   }
