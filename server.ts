@@ -222,8 +222,8 @@ async function startServer() {
     broadcastSse('mcp-update', mcpManager.listRuntimes());
   });
 
-  // Remote-tunnel bearer token enforcement for OpenAI/Ollama inference endpoints (/v1/*, /api/tags, /api/ps)
-  app.use(['/v1', '/api/tags', '/api/ps'], (req, res, next) => {
+  // Remote-tunnel bearer token enforcement for inference (/v1/*) and management/agent (/api/*) endpoints
+  app.use(['/v1', '/api'], (req, res, next) => {
     const allowed = networkManager.verifyIncomingRequest(
       req.socket.remoteAddress || req.ip,
       typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
@@ -2537,6 +2537,13 @@ async function startServer() {
     networkManager.shutdown();
     mcpManager.shutdownAll();
     await lifecycle.shutdown();
+    try {
+      httpServer.closeAllConnections?.();
+    } catch {
+      // ignore
+    }
+    const forceTimer = setTimeout(() => process.exit(0), 3000);
+    forceTimer.unref();
     httpServer.close(() => process.exit(0));
   };
   process.on('SIGTERM', () => void handleExit());

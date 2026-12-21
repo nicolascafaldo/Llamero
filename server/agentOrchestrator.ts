@@ -20,11 +20,15 @@ import {
   type QuestionAnswerPayload,
   type ReviewComment,
   type SessionContextBudget,
-  AUTO_COMPACT_CONTEXT_RATIO,
   type TaskChecklistItem,
   type ToolCallRecord,
   type ToolSourceKind,
 } from '../shared/harnessTypes.ts';
+import {
+  DEFAULT_BASE_CONTEXT_FALLBACK,
+  resolveContextBudget as resolveSharedContextBudget,
+  resolveModelParallelSlots,
+} from '../shared/contextBudget.ts';
 import type { LlamaLifecycleManager } from './lifecycle.ts';
 import type { OAuthManager } from './oauthManager.ts';
 import {
@@ -470,8 +474,6 @@ function toSnakeToolName(raw: string): string {
   return cleaned || 'tool';
 }
 
-const DEFAULT_BASE_CONTEXT_FALLBACK = 32768;
-
 const LLAMERO_COMPACTION_SYSTEM_PROMPT = `You are Llamero's context compaction specialist. Produce a clean, scannable, high-signal continuation handoff so the next turn resumes seamlessly with zero context loss.
 
 Rules:
@@ -596,42 +598,6 @@ function estimatePayloadTokens(payload: unknown): number {
   } catch {
     return 0;
   }
-}
-
-function extractExplicitCtxFromExtraArgs(extraArgs?: string[]): number | null {
-  if (!Array.isArray(extraArgs) || extraArgs.length === 0) return null;
-  for (let i = extraArgs.length - 1; i >= 0; i -= 1) {
-    const tok = extraArgs[i]?.trim() || '';
-    if (tok === '-c' || tok === '--ctx-size') {
-      const next = Number.parseInt(extraArgs[i + 1] || '', 10);
-      if (Number.isFinite(next) && next >= 0) return next;
-    } else if (tok.startsWith('--ctx-size=')) {
-      const val = Number.parseInt(tok.slice('--ctx-size='.length), 10);
-      if (Number.isFinite(val) && val >= 0) return val;
-    } else if (tok.startsWith('-c=')) {
-      const val = Number.parseInt(tok.slice(3), 10);
-      if (Number.isFinite(val) && val >= 0) return val;
-    }
-  }
-  return null;
-}
-
-function extractExplicitParallelFromExtraArgs(extraArgs?: string[]): number | null {
-  if (!Array.isArray(extraArgs) || extraArgs.length === 0) return null;
-  for (let i = extraArgs.length - 1; i >= 0; i -= 1) {
-    const tok = extraArgs[i]?.trim() || '';
-    if (tok === '-np' || tok === '--parallel') {
-      const next = Number.parseInt(extraArgs[i + 1] || '', 10);
-      if (Number.isFinite(next)) return next;
-    } else if (tok.startsWith('--parallel=')) {
-      const val = Number.parseInt(tok.slice('--parallel='.length), 10);
-      if (Number.isFinite(val)) return val;
-    } else if (tok.startsWith('-np=')) {
-      const val = Number.parseInt(tok.slice(4), 10);
-      if (Number.isFinite(val)) return val;
-    }
-  }
-  return null;
 }
 
 export function isContextOverflowError(errText: string): boolean {
@@ -1108,127 +1074,33 @@ export class AgentOrchestrator extends EventEmitter {
   public getModelParallelSlots(modelAlias: string | null | undefined): number {
     const alias = (modelAlias || '').trim();
     if (!alias) return 1;
-    if (parseProviderModelAlias(alias)) return 8;
-    const daemonCfg = this.lifecycle.getConfig();
-    const model = daemonCfg.models[alias];
-    if (!model) return 1;
-    const extraNp = extractExplicitParallelFromExtraArgs(model.llamaArgs.extraArgs);
-    const raw = extraNp !== null ? extraNp : model.llamaArgs.parallel;
-    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw === 0) return 1;
-    // llama-server `-np -1` means auto; cap orchestrator concurrency to 4 safe slots
-    if (raw < 0) return 4;
-    return Math.max(1, Math.min(32, Math.floor(raw)));
+    const isRemote = Boolean(parseProviderModelAlias(alias));
+    const model = isRemote ? null : this.lifecycle.getConfig().models[alias];
+    return resolveModelParallelSlots({ isRemote, model });
   }
 
   public resolveContextBudget(modelAlias: string | null | undefined): SessionContextBudget {
     const autoCompactEnabled = this.config.autoCompact !== false;
     const alias = (modelAlias || '').trim();
-
-    // 1. Remote signed-in provider models
-    if (alias && parseProviderModelAlias(alias)) {
+    const isRemote = Boolean(alias && parseProviderModelAlias(alias));
+    if (isRemote) {
       const remoteModel = this.oauth?.listConnectedProviderModels().find((m) => m.id === alias);
-      const maxContextTokens =
-        remoteModel && remoteModel.ctxSize > 0 ? remoteModel.ctxSize : 128000;
-      const outputReserve = Math.min(16384, Math.max(2048, Math.floor(maxContextTokens * 0.15)));
-      const autoCompactThresholdTokens = Math.max(
-        1024,
-        Math.min(Math.floor(maxContextTokens * AUTO_COMPACT_CONTEXT_RATIO), maxContextTokens - outputReserve)
-      );
-      return {
-        maxContextTokens,
-        baseModelContextTokens: maxContextTokens,
-        configuredContextTokens: maxContextTokens,
-        source: 'remote_provider',
-        autoCompactThresholdTokens,
-        autoCompactRatio: Number((autoCompactThresholdTokens / maxContextTokens).toFixed(3)),
+      return resolveSharedContextBudget({
         autoCompactEnabled,
-      };
+        isRemote: true,
+        remoteCtxSize: remoteModel?.ctxSize ?? null,
+      });
     }
-
-    // 2. Local GGUF / llama-server models
-    const daemonCfg = this.lifecycle.getConfig();
-    const model = alias ? daemonCfg.models[alias] : undefined;
+    const model = alias ? this.lifecycle.getConfig().models[alias] : undefined;
     const detected = alias
       ? this.lifecycle.getDetectedModelContext(alias)
       : { runtimeCtxSize: null, baseModelCtxSize: null };
-
-    const extraCtx = model ? extractExplicitCtxFromExtraArgs(model.llamaArgs.extraArgs) : null;
-    const rawConfiguredCtx =
-      extraCtx !== null ? extraCtx : model ? model.llamaArgs.ctxSize : 0;
-    const explicitCtx =
-      typeof rawConfiguredCtx === 'number' && Number.isFinite(rawConfiguredCtx) && rawConfiguredCtx > 0
-        ? Math.round(rawConfiguredCtx)
-        : null;
-    const parallelSlots = this.getModelParallelSlots(alias);
-
-    // 2a. Explicit context size configured -> honor per-slot context (-c / -np) and auto-compact near ceiling (~80% w/ reserve)
-    // Note: llama-server `/props` `default_generation_settings.n_ctx` already reports the per-slot context!
-    if (explicitCtx !== null) {
-      const configuredPerSlot =
-        parallelSlots > 1
-          ? Math.max(1024, Math.floor(explicitCtx / parallelSlots))
-          : explicitCtx;
-      const effectiveMax =
-        detected.runtimeCtxSize &&
-        detected.runtimeCtxSize >= 256 &&
-        detected.runtimeCtxSize < configuredPerSlot
-          ? detected.runtimeCtxSize
-          : configuredPerSlot;
-      const outputReserve = Math.min(8192, Math.max(1024, Math.floor(effectiveMax * 0.15)));
-      const autoCompactThresholdTokens = Math.max(
-        1024,
-        Math.min(Math.floor(effectiveMax * AUTO_COMPACT_CONTEXT_RATIO), effectiveMax - outputReserve)
-      );
-      return {
-        maxContextTokens: effectiveMax,
-        baseModelContextTokens: detected.baseModelCtxSize,
-        configuredContextTokens: explicitCtx,
-        parallelSlots,
-        source: 'configured',
-        autoCompactThresholdTokens,
-        autoCompactRatio: Number((autoCompactThresholdTokens / effectiveMax).toFixed(3)),
-        autoCompactEnabled,
-      };
-    }
-
-    // 2b. No explicit context set (ctxSize === 0 / unset):
-    // - If live llama-server has already been probed (`detected.runtimeCtxSize`), that exact per-slot KV cache
-    //   is allocated in VRAM — use ~78% (with output reserve, capped at 65,536 for huge 128K+ unpinned contexts)
-    //   so 8K/12K/16K/32K models never prematurely compact at 1/3 (2.7K–5.4K tokens) and thrash!
-    // - If the model has NOT been booted yet (`runtimeCtxSize === null`) and we only have the static GGUF header
-    //   (`n_ctx_train`, often 131K–262K before `--fit` shrinks it to VRAM), cap pre-boot working budget at 32,768
-    //   until `ensureModelReady` probes the real fitted slot context.
-    const hasProbedRuntime = Boolean(detected.runtimeCtxSize && detected.runtimeCtxSize >= 256);
-    const rawBasePerSlot =
-      detected.baseModelCtxSize && detected.baseModelCtxSize >= 256
-        ? parallelSlots > 1
-          ? Math.max(1024, Math.floor(detected.baseModelCtxSize / parallelSlots))
-          : detected.baseModelCtxSize
-        : null;
-    const detectedBase = detected.baseModelCtxSize || detected.runtimeCtxSize || null;
-
-    const maxContextTokens = hasProbedRuntime
-      ? detected.runtimeCtxSize!
-      : rawBasePerSlot !== null
-        ? Math.min(rawBasePerSlot, DEFAULT_BASE_CONTEXT_FALLBACK)
-        : DEFAULT_BASE_CONTEXT_FALLBACK;
-    const source: ContextSourceKind =
-      hasProbedRuntime || rawBasePerSlot !== null ? 'base_model' : 'fallback';
-    const outputReserve = Math.min(8192, Math.max(1024, Math.floor(maxContextTokens * 0.15)));
-    const rawThreshold = Math.min(Math.floor(maxContextTokens * AUTO_COMPACT_CONTEXT_RATIO), maxContextTokens - outputReserve);
-    // Compact at 1/3 of the real per-slot window (proportional to the model's own context, no fixed token cap).
-    const autoCompactThresholdTokens = Math.max(1024, rawThreshold);
-
-    return {
-      maxContextTokens,
-      baseModelContextTokens: detectedBase,
-      configuredContextTokens: null,
-      parallelSlots,
-      source,
-      autoCompactThresholdTokens,
-      autoCompactRatio: Number((autoCompactThresholdTokens / maxContextTokens).toFixed(3)),
+    return resolveSharedContextBudget({
       autoCompactEnabled,
-    };
+      isRemote: false,
+      model,
+      detected,
+    });
   }
 
   private refreshSessionBudget(session: AgentSession): SessionContextBudget {

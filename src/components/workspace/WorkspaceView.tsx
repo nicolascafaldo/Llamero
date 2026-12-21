@@ -37,7 +37,7 @@ import {
 import { MarkdownContent } from '../ui/MarkdownContent';
 import { CompactionHandoffCard } from './CompactionHandoffCard';
 import type { DaemonConfig, HostTelemetrySnapshot, RuntimeStatus } from '../../../shared/types';
-import { AUTO_COMPACT_CONTEXT_RATIO } from '../../../shared/harnessTypes';
+import { resolveContextBudget as resolveSharedContextBudget } from '../../../shared/contextBudget';
 import type {
   AgentMode,
   AgentSession,
@@ -428,6 +428,13 @@ export function WorkspaceView({
   });
   const [resizingWorkbench, setResizingWorkbench] = useState(false);
   const workbenchWidthRef = useRef<number>(440);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+    };
+  }, []);
 
   const clampWorkbenchWidth = (raw: number): number => {
     const viewport = typeof window !== 'undefined' ? window.innerWidth : 1440;
@@ -447,6 +454,7 @@ export function WorkspaceView({
 
   const startWorkbenchResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     const startX = e.clientX;
     const startWidth = workbenchWidthRef.current;
     setResizingWorkbench(true);
@@ -460,20 +468,26 @@ export function WorkspaceView({
       setCustomWorkbenchWidth(next);
     };
 
-    const onUp = () => {
+    const cleanup = (persist: boolean) => {
       setResizingWorkbench(false);
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      try {
-        window.localStorage.setItem('llamero-workbench-width', String(workbenchWidthRef.current));
-      } catch {
-        // ignore
+      if (persist) {
+        try {
+          window.localStorage.setItem('llamero-workbench-width', String(workbenchWidthRef.current));
+        } catch {
+          // ignore
+        }
       }
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      resizeCleanupRef.current = null;
     };
 
+    const onUp = () => cleanup(true);
+
+    resizeCleanupRef.current = () => cleanup(false);
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
@@ -966,28 +980,14 @@ export function WorkspaceView({
       return activeSession.contextBudget;
     }
     const autoCompactEnabled = harnessConfig.autoCompact !== false;
-    if (activeRemoteModel && activeRemoteModel.ctxSize > 0) {
-      const maxCtx = activeRemoteModel.ctxSize;
-      const reserve = Math.min(16384, Math.max(2048, Math.floor(maxCtx * 0.15)));
-      const threshold = Math.max(1024, Math.min(Math.floor(maxCtx * AUTO_COMPACT_CONTEXT_RATIO), maxCtx - reserve));
-      return {
-        maxContextTokens: maxCtx,
-        baseModelContextTokens: maxCtx,
-        configuredContextTokens: maxCtx,
-        source: 'remote_provider' as const,
-        autoCompactThresholdTokens: threshold,
-        autoCompactRatio: Number((threshold / maxCtx).toFixed(3)),
+    if (activeRemoteModel) {
+      return resolveSharedContextBudget({
         autoCompactEnabled,
-      };
+        isRemote: true,
+        remoteCtxSize: activeRemoteModel.ctxSize,
+      });
     }
     const localModel = daemonConfig.models[activeModelAlias];
-    const rawParallel = localModel?.llamaArgs.parallel;
-    const parallelSlots =
-      typeof rawParallel === 'number' && Number.isFinite(rawParallel)
-        ? rawParallel < 0
-          ? 4
-          : Math.max(1, Math.min(32, Math.floor(rawParallel)))
-        : 1;
     const runtimeCtx =
       daemonStatus.activeAlias === activeModelAlias &&
       daemonStatus.activeRuntimeCtxSize &&
@@ -1000,46 +1000,12 @@ export function WorkspaceView({
       daemonStatus.activeBaseModelCtxSize >= 256
         ? daemonStatus.activeBaseModelCtxSize
         : null;
-    const configuredCtx = localModel?.llamaArgs.ctxSize && localModel.llamaArgs.ctxSize > 0
-      ? localModel.llamaArgs.ctxSize
-      : null;
-    if (configuredCtx) {
-      const perSlot =
-        parallelSlots > 1 ? Math.max(1024, Math.floor(configuredCtx / parallelSlots)) : configuredCtx;
-      const effectiveMax = runtimeCtx && runtimeCtx < perSlot ? runtimeCtx : perSlot;
-      const reserve = Math.min(8192, Math.max(1024, Math.floor(effectiveMax * 0.15)));
-      const threshold = Math.max(1024, Math.min(Math.floor(effectiveMax * AUTO_COMPACT_CONTEXT_RATIO), effectiveMax - reserve));
-      return {
-        maxContextTokens: effectiveMax,
-        baseModelContextTokens: baseCtx,
-        configuredContextTokens: configuredCtx,
-        parallelSlots,
-        source: 'configured' as const,
-        autoCompactThresholdTokens: threshold,
-        autoCompactRatio: Number((threshold / effectiveMax).toFixed(3)),
-        autoCompactEnabled,
-      };
-    }
-    const rawPerSlot =
-      runtimeCtx ??
-      (baseCtx
-        ? parallelSlots > 1
-          ? Math.max(1024, Math.floor(baseCtx / parallelSlots))
-          : baseCtx
-        : null);
-    const detectedBase = baseCtx || runtimeCtx || null;
-    const maxCtx = rawPerSlot && rawPerSlot >= 256 ? rawPerSlot : 32768;
-    const threshold = Math.max(1024, Math.floor(maxCtx * AUTO_COMPACT_CONTEXT_RATIO));
-    return {
-      maxContextTokens: maxCtx,
-      baseModelContextTokens: detectedBase,
-      configuredContextTokens: null,
-      parallelSlots,
-      source: rawPerSlot ? ('base_model' as const) : ('fallback' as const),
-      autoCompactThresholdTokens: threshold,
-      autoCompactRatio: Number((threshold / maxCtx).toFixed(3)),
+    return resolveSharedContextBudget({
       autoCompactEnabled,
-    };
+      isRemote: false,
+      model: localModel,
+      detected: { runtimeCtxSize: runtimeCtx, baseModelCtxSize: baseCtx },
+    });
   }, [
     activeSession?.contextBudget,
     harnessConfig.autoCompact,
@@ -1208,6 +1174,11 @@ export function WorkspaceView({
     await handleSwitchPersona(nextPersonaId);
   }, [personaAgents, handleSwitchPersona]);
 
+  const toggleBuildPlanRef = useRef(handleToggleBuildPlan);
+  toggleBuildPlanRef.current = handleToggleBuildPlan;
+  const cyclePersonaRef = useRef(handleCyclePersona);
+  cyclePersonaRef.current = handleCyclePersona;
+
   // Allow Tab (Build/Plan) and Shift+Tab (Persona cycle) when canvas body has focus
   useEffect(() => {
     if (subView !== 'session' || drawerTab || sessionsDrawerOpen || showQuestionModal || editingPath) {
@@ -1221,23 +1192,15 @@ export function WorkspaceView({
       }
       e.preventDefault();
       if (e.shiftKey) {
-        void handleCyclePersona();
+        void cyclePersonaRef.current();
       } else {
-        void handleToggleBuildPlan();
+        void toggleBuildPlanRef.current();
       }
       composerRef.current?.focus();
     };
     window.addEventListener('keydown', onWindowKeyDown);
     return () => window.removeEventListener('keydown', onWindowKeyDown);
-  }, [
-    subView,
-    drawerTab,
-    sessionsDrawerOpen,
-    showQuestionModal,
-    editingPath,
-    handleToggleBuildPlan,
-    handleCyclePersona,
-  ]);
+  }, [subView, drawerTab, sessionsDrawerOpen, showQuestionModal, editingPath]);
 
   const handleSwitchModel = async (nextModelAlias: string) => {
     const sess = await ensureActiveSession();
