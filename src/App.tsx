@@ -1445,6 +1445,7 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
           onCleanupSwarmWorktrees={handleCleanupSwarmWorktrees}
           onDeleteSwarm={handleDeleteSwarm}
           onEnableSwarmModelSlots={handleEnableSwarmModelSlots}
+          telemetry={telemetry}
           onToast={pushToast}
         />
         {toastPortal}

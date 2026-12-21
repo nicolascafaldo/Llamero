@@ -17,11 +17,12 @@ import {
   Play,
   Send,
 } from 'lucide-react';
-import type { DaemonConfig } from '../../../shared/types';
+import type { DaemonConfig, HostTelemetrySnapshot, RuntimeStatus } from '../../../shared/types';
 import type {
   AgentSession,
   ArtifactType,
   GitChangeFile,
+  SessionContextBudget,
   WorkspaceEntry,
 } from '../../../shared/harnessTypes';
 import type { ProviderModelOption } from '../../../shared/oauthTypes';
@@ -32,8 +33,9 @@ import type {
 } from '../../../shared/swarmTypes';
 import { WorkspaceBrowserPanel } from './WorkspaceBrowserPanel';
 import { SwarmBoardPanel } from './SwarmBoardPanel';
+import { StatsPanel } from './StatsPanel';
 
-export type RightTab = 'plan' | 'tasks' | 'files' | 'changes' | 'browser' | 'swarm' | 'walkthrough';
+export type RightTab = 'plan' | 'tasks' | 'files' | 'changes' | 'browser' | 'swarm' | 'stats' | 'walkthrough';
 
 interface ArtifactsWorkbenchProps {
   session: AgentSession | null;
@@ -61,6 +63,11 @@ interface ArtifactsWorkbenchProps {
   onDeleteSwarm: (swarmId: string) => Promise<void>;
   onInspectSession: (sessionId: string) => void;
   onEnableSwarmModelSlots?: (modelAlias: string, slots: number) => Promise<void>;
+  telemetry?: HostTelemetrySnapshot | null;
+  daemonStatus?: RuntimeStatus;
+  contextBudget?: SessionContextBudget;
+  onCompactSession?: () => void;
+  compacting?: boolean;
   onRefreshWorkspace: () => Promise<void>;
   onAttachFile: (relativePath: string) => void;
   onAddComment: (
@@ -129,6 +136,11 @@ export function ArtifactsWorkbench({
   onDeleteSwarm,
   onInspectSession,
   onEnableSwarmModelSlots,
+  telemetry = null,
+  daemonStatus,
+  contextBudget,
+  onCompactSession,
+  compacting = false,
   onRefreshWorkspace,
   onAttachFile,
   onAddComment,
@@ -308,6 +320,7 @@ export function ArtifactsWorkbench({
     { id: 'files', label: 'Files' },
     { id: 'changes', label: 'Changes', count: gitChanges.length || undefined },
     { id: 'swarm', label: 'Swarm', count: activeSwarmAgentsCount || undefined },
+    { id: 'stats', label: 'Stats' },
     { id: 'plan', label: 'Plan', count: openComments.length || undefined },
     { id: 'tasks', label: 'Tasks', count: taskCount || undefined },
     { id: 'browser', label: 'Browser' },
@@ -716,6 +729,30 @@ export function ArtifactsWorkbench({
           onDeleteSwarm={onDeleteSwarm}
           onInspectSession={onInspectSession}
           onEnableSwarmModelSlots={onEnableSwarmModelSlots}
+        />
+      )}
+
+      {/* STATS TAB */}
+      {tab === 'stats' && (
+        <StatsPanel
+          session={session}
+          contextBudget={
+            contextBudget || {
+              maxContextTokens: 32768,
+              baseModelContextTokens: null,
+              configuredContextTokens: null,
+              parallelSlots: 1,
+              source: 'fallback',
+              autoCompactThresholdTokens: 25559,
+              autoCompactRatio: 0.78,
+              autoCompactEnabled: true,
+            }
+          }
+          telemetry={telemetry}
+          daemonStatus={daemonStatus}
+          activeModelAlias={defaultModelAlias}
+          onCompactSession={onCompactSession}
+          compacting={compacting}
         />
       )}
 

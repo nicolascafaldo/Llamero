@@ -36,7 +36,7 @@ import {
 } from 'lucide-react';
 import { MarkdownContent } from '../ui/MarkdownContent';
 import { CompactionHandoffCard } from './CompactionHandoffCard';
-import type { DaemonConfig, RuntimeStatus } from '../../../shared/types';
+import type { DaemonConfig, HostTelemetrySnapshot, RuntimeStatus } from '../../../shared/types';
 import type {
   AgentMode,
   AgentSession,
@@ -135,6 +135,7 @@ interface WorkspaceViewProps {
   onCleanupSwarmWorktrees: (swarmId: string) => Promise<void>;
   onDeleteSwarm: (swarmId: string) => Promise<void>;
   onEnableSwarmModelSlots?: (modelAlias: string, slots: number) => Promise<void>;
+  telemetry?: HostTelemetrySnapshot | null;
   onToast: (text: string, kind?: 'info' | 'error') => void;
 }
 
@@ -399,6 +400,7 @@ export function WorkspaceView({
   onCleanupSwarmWorktrees,
   onDeleteSwarm,
   onEnableSwarmModelSlots,
+  telemetry = null,
   onToast,
 }: WorkspaceViewProps) {
   const [subView, setSubView] = useState<'session' | 'mission'>('session');
@@ -2885,6 +2887,13 @@ export function WorkspaceView({
               setSubView('session');
             }}
             onEnableSwarmModelSlots={onEnableSwarmModelSlots}
+            telemetry={telemetry}
+            daemonStatus={daemonStatus}
+            contextBudget={resolvedContextBudget}
+            onCompactSession={
+              activeSession ? () => void onCompactSession(activeSession.id) : undefined
+            }
+            compacting={activeSession?.status === 'compacting'}
             onRefreshWorkspace={refreshWorkspace}
             onAttachFile={handleAttachFile}
             onAddComment={onAddComment}
