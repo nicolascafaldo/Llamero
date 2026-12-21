@@ -2027,9 +2027,91 @@ export function WorkspaceView({
                                     <div className="text-sm text-ink whitespace-pre-wrap leading-relaxed">
                                       {msg.content}
                                     </div>
-                                  ) : (
-                                    <MarkdownContent content={msg.content} />
-                                  ))}
+                                  ) : (() => {
+                                    // Split out inline <think>/<thought>/<reasoning> blocks, echoed [Used ...] tool dumps,
+                                    // and long numbered code-line dumps (10+ consecutive `123: ...` lines) into a collapsible bubble.
+                                    const dumpParts: Array<{ label: string; text: string }> = [];
+                                    let prose = msg.content.replace(
+                                      /<(think|thought|reasoning)>([\s\S]*?)(?:<\/\1>|$)/gi,
+                                      (_m, tag, inner) => {
+                                        const cleaned = String(inner || '').trim();
+                                        if (cleaned) {
+                                          dumpParts.push({
+                                            label: String(tag).toLowerCase() === 'think' ? 'Thoughts' : 'Reasoning',
+                                            text: cleaned,
+                                          });
+                                        }
+                                        return '\n';
+                                      }
+                                    );
+                                    const lines = prose.split('\n');
+                                    const kept: string[] = [];
+                                    let i = 0;
+                                    while (i < lines.length) {
+                                      const line = lines[i];
+                                      if (/^\s*\[Used\s+[^\]]+\]/.test(line)) {
+                                        const start = i;
+                                        i += 1;
+                                        while (
+                                          i < lines.length &&
+                                          (/^\s*\d{1,6}:\s/.test(lines[i]) ||
+                                            /^\s*\[Used\s+[^\]]+\]/.test(lines[i]) ||
+                                            /^\s*$/.test(lines[i]))
+                                        ) {
+                                          i += 1;
+                                        }
+                                        const chunk = lines.slice(start, i).join('\n').trim();
+                                        if (chunk) {
+                                          dumpParts.push({
+                                            label: `Tool trace (${i - start} lines)`,
+                                            text: chunk,
+                                          });
+                                        }
+                                        continue;
+                                      }
+                                      if (/^\s*\d{1,6}:\s/.test(line)) {
+                                        let j = i + 1;
+                                        while (j < lines.length && /^\s*\d{1,6}:\s/.test(lines[j])) {
+                                          j += 1;
+                                        }
+                                        if (j - i >= 10) {
+                                          const chunk = lines.slice(i, j).join('\n').trim();
+                                          dumpParts.push({
+                                            label: `Code trace (${j - i} lines)`,
+                                            text: chunk,
+                                          });
+                                          i = j;
+                                          continue;
+                                        }
+                                      }
+                                      kept.push(line);
+                                      i += 1;
+                                    }
+                                    prose = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+                                    const isLastMsg =
+                                      msg.id === activeSession.messages[activeSession.messages.length - 1]?.id;
+                                    const isStreamingDump =
+                                      activeSession.status === 'running' && isLastMsg && !prose;
+                                    return (
+                                      <>
+                                        {dumpParts.map((part, idx) => (
+                                          <details
+                                            key={`${msg.id}-dump-${idx}`}
+                                            open={isStreamingDump && idx === dumpParts.length - 1}
+                                            className="rounded-sm border border-border-subtle bg-surface/60 px-3 py-2 text-xs text-ink-muted"
+                                          >
+                                            <summary className="cursor-pointer select-none font-mono text-[11px] text-ink-secondary hover:text-ink">
+                                              {part.label}
+                                            </summary>
+                                            <div className="mt-2 font-mono text-[11px] whitespace-pre-wrap leading-relaxed text-ink-muted max-h-64 overflow-y-auto">
+                                              {part.text}
+                                            </div>
+                                          </details>
+                                        ))}
+                                        {prose && <MarkdownContent content={prose} />}
+                                      </>
+                                    );
+                                  })())}
                               </div>
                             );
                           })}

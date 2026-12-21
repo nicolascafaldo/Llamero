@@ -2018,10 +2018,11 @@ export class AgentOrchestrator extends EventEmitter {
           .map((tc) => {
             const snippet = tc.output
               ? tc.prunedOutput
-                ? tc.output.slice(0, 200)
-                : tc.output.slice(0, 600)
+                ? tc.output.slice(0, 120)
+                : tc.output.slice(0, 240)
               : '';
-            return `[Used ${tc.sourceKind || 'tool'}:${tc.displayName || tc.name} (${tc.status})]${snippet ? ` -> ${snippet}` : ''}`;
+            const cleanSnippet = snippet.replace(/\s+/g, ' ').trim();
+            return `• ${tc.displayName || tc.name} (${tc.status})${cleanSnippet ? `: ${cleanSnippet}` : ''}`;
           })
           .join('\n');
         const combined = [m.content, tcSummary].filter(Boolean).join('\n\n');
