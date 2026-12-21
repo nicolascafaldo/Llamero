@@ -2228,6 +2228,20 @@ export class AgentOrchestrator extends EventEmitter {
       return session;
     }
 
+    // Anti-thrash: if the previous checkpoint already left us at/above the threshold (static prompt + tool schemas
+    // dominate a small context) and little new material has accumulated since, re-compacting cannot help and would
+    // just re-summarize the summary on every turn/step.
+    if (trigger === 'auto' && checkpointIndex >= 0) {
+      const lastCp = session.messages[checkpointIndex];
+      const newTokens = estimateTokens(session.messages.slice(checkpointIndex + 1));
+      if (
+        (lastCp.compaction?.tokensAfter ?? 0) >= budget.autoCompactThresholdTokens * 0.9 &&
+        newTokens < budget.autoCompactThresholdTokens * 0.25
+      ) {
+        return session;
+      }
+    }
+
     const tokensBefore = Math.max(
       session.usage?.contextTokens || 0,
       estimateTokens(session.messages)
