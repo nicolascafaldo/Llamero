@@ -1090,6 +1090,53 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
     if (data.snapshot) setSwarmState(data.snapshot);
   };
 
+  const handleWakeSwarmMember = async (swarmId: string, memberName: string) => {
+    const res = await fetch(
+      `/api/swarm/${encodeURIComponent(swarmId)}/members/${encodeURIComponent(memberName)}/wake`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) }
+    );
+    const data = await res.json();
+    if (!res.ok) {
+      pushToast(data.error || `Could not wake @${memberName}`, 'error');
+      return;
+    }
+    if (data.snapshot) setSwarmState(data.snapshot);
+    pushToast(`Woke @${memberName}`);
+  };
+
+  const handleAddSwarmMember = async (
+    swarmId: string,
+    payload: { name: string; brief: string; role?: 'coordinator' | 'worker' | 'peer' | 'verifier'; modelAlias?: string }
+  ) => {
+    const res = await fetch(`/api/swarm/${encodeURIComponent(swarmId)}/members`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      pushToast(data.error || 'Could not add swarm worker', 'error');
+      return;
+    }
+    if (data.snapshot) setSwarmState(data.snapshot);
+    pushToast(`Added @${data.member?.name || payload.name} to swarm`);
+  };
+
+  const handleCreateSwarmChannel = async (swarmId: string, name: string, description?: string) => {
+    const res = await fetch(`/api/swarm/${encodeURIComponent(swarmId)}/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, description }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      pushToast(data.error || 'Could not create channel', 'error');
+      return;
+    }
+    if (data.snapshot) setSwarmState(data.snapshot);
+    pushToast(`Created #${data.channel?.name || name}`);
+  };
+
   const handleCleanupSwarmWorktrees = async (swarmId: string) => {
     const res = await fetch(`/api/swarm/${encodeURIComponent(swarmId)}/worktrees/cleanup`, {
       method: 'POST',
@@ -1392,6 +1439,9 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
           onPostSwarmBoard={handlePostSwarmBoard}
           onStopSwarm={handleStopSwarm}
           onStopSwarmMember={handleStopSwarmMember}
+          onWakeSwarmMember={handleWakeSwarmMember}
+          onAddSwarmMember={handleAddSwarmMember}
+          onCreateSwarmChannel={handleCreateSwarmChannel}
           onCleanupSwarmWorktrees={handleCleanupSwarmWorktrees}
           onDeleteSwarm={handleDeleteSwarm}
           onEnableSwarmModelSlots={handleEnableSwarmModelSlots}

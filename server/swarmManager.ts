@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AgentSession } from '../shared/harnessTypes.ts';
 import type {
+  SwarmAddMemberRequest,
   SwarmBoardMessage,
   SwarmChannel,
   SwarmLaunchRequest,
@@ -1041,6 +1042,180 @@ export class SwarmManager extends EventEmitter implements SwarmToolDelegate {
     this.saveRunToDisk(run);
     this.emitUpdate(run.workspacePath, run.modelAlias);
     return run;
+  }
+
+  public addMember(
+    swarmId: string,
+    req: SwarmAddMemberRequest
+  ): { run: SwarmRun; member: SwarmMember } {
+    const run = this.runs.get(swarmId);
+    if (!run) throw new Error('Swarm run not found.');
+    if (run.members.length >= 20) {
+      throw new Error('Swarm member limit reached (max 20 members).');
+    }
+    const safeName = sanitizeSwarmSlug(req.name, 'memberName');
+    if (safeName === 'all' || safeName === 'user') {
+      throw new Error(`Reserved member name "${safeName}".`);
+    }
+    if (run.members.some((m) => m.name === safeName)) {
+      throw new Error(`Swarm member "@${safeName}" already exists.`);
+    }
+    const brief = String(req.brief || '').trim();
+    if (!brief) throw new Error('Member brief is required.');
+
+    const role: SwarmRole =
+      req.role === 'coordinator' || req.role === 'verifier' || req.role === 'peer'
+        ? req.role
+        : run.topology === 'smolswarm_peers'
+          ? 'peer'
+          : 'worker';
+    const wakeMode = req.wakeMode || (role === 'peer' ? 'any' : 'mentions');
+    const modelAlias = (req.modelAlias || run.modelAlias).trim() || run.modelAlias;
+    const needsWorktree = run.useGitWorktrees && role !== 'verifier' && role !== 'coordinator';
+    const wt = needsWorktree
+      ? this.createMemberWorktree(run.workspacePath, run.id, safeName)
+      : { worktreePath: null, worktreeBranch: null };
+    const memberWorkspace = wt.worktreePath || run.workspacePath;
+
+    const session = this.orchestrator.createSession({
+      title: `[Swarm: ${safeName}] ${run.title.slice(0, 36)}`,
+      workspacePath: memberWorkspace,
+      mode: 'build',
+      personaId: null,
+      modelAlias,
+      swarmContext: {
+        swarmId: run.id,
+        memberName: safeName,
+        role,
+        topology: run.topology,
+        boardDir: run.boardDir,
+        worktreePath: wt.worktreePath,
+      },
+    });
+
+    const now = Date.now();
+    const member: SwarmMember = {
+      name: safeName,
+      role,
+      sessionId: session.id,
+      modelAlias,
+      state: 'idle',
+      wakeMode,
+      worktreePath: wt.worktreePath,
+      worktreeBranch: wt.worktreeBranch,
+      turnCount: 0,
+      tokensUsed: 0,
+      lastActiveAt: now,
+      lastError: null,
+    };
+    run.members.push(member);
+    this.sessionToMember.set(session.id, { swarmId: run.id, memberName: member.name });
+    for (const ch of run.channels) {
+      if (ch.name === 'general' && !ch.members.includes(member.name)) {
+        ch.members.push(member.name);
+      }
+    }
+    if (run.status !== 'running') {
+      run.status = 'running';
+    }
+
+    const msg = this.appendBoardMessage(
+      run,
+      'user',
+      `@${member.name} joined as ${member.role}. Brief: ${brief}`,
+      'general'
+    );
+    this.wakeMember(
+      run,
+      member,
+      `You have been added to active swarm "${run.title}" as @${member.name} (${member.role}).\nBrief: ${brief}\n\nCall read_board() to catch up, execute your assignment, and report progress via post_message().`,
+      msg.id
+    );
+
+    run.updatedAt = Date.now();
+    this.saveRunToDisk(run);
+    this.emitUpdate(run.workspacePath, run.modelAlias);
+    return { run, member };
+  }
+
+  public createChannel(
+    swarmId: string,
+    rawName: string,
+    description?: string
+  ): { run: SwarmRun; channel: SwarmChannel } {
+    const run = this.runs.get(swarmId);
+    if (!run) throw new Error('Swarm run not found.');
+    const safeName = sanitizeSwarmSlug(rawName, 'channel');
+    const existing = run.channels.find((c) => c.name === safeName);
+    if (existing) {
+      return { run, channel: existing };
+    }
+    const channel: SwarmChannel = {
+      name: safeName,
+      description: String(description || `Channel #${safeName}`).trim().slice(0, 140),
+      members: run.members.map((m) => m.name),
+    };
+    run.channels.push(channel);
+    run.updatedAt = Date.now();
+    this.saveRunToDisk(run);
+    this.emitUpdate(run.workspacePath, run.modelAlias);
+    return { run, channel };
+  }
+
+  public wakeOrRestartMember(
+    swarmId: string,
+    memberName: string,
+    prompt?: string
+  ): { run: SwarmRun; member: SwarmMember; woken: boolean } {
+    const run = this.runs.get(swarmId);
+    if (!run) throw new Error('Swarm run not found.');
+    const safeName = sanitizeSwarmSlug(memberName, 'memberName');
+    const member = run.members.find((m) => m.name === safeName);
+    if (!member) throw new Error(`Swarm member "@${safeName}" not found.`);
+
+    if (run.status !== 'running') {
+      run.status = 'running';
+    }
+    if (member.state === 'stopped' || member.state === 'done' || member.state === 'error') {
+      member.state = 'idle';
+      member.lastError = null;
+    }
+    if (member.turnCount >= run.maxTurnsPerAgent) {
+      run.maxTurnsPerAgent = member.turnCount + 2;
+    }
+
+    const wakeText =
+      String(prompt || '').trim() ||
+      `Manual wake/check-in for @${member.name}. Call read_board() to inspect recent swarm activity, continue your assigned work, and post a status update via post_message().`;
+    const woken = this.wakeMember(run, member, wakeText);
+    run.updatedAt = Date.now();
+    this.saveRunToDisk(run);
+    this.emitUpdate(run.workspacePath, run.modelAlias);
+    return { run, member, woken };
+  }
+
+  public switchMemberModel(
+    swarmId: string,
+    memberName: string,
+    modelAlias: string
+  ): { run: SwarmRun; member: SwarmMember } {
+    const run = this.runs.get(swarmId);
+    if (!run) throw new Error('Swarm run not found.');
+    const safeName = sanitizeSwarmSlug(memberName, 'memberName');
+    const member = run.members.find((m) => m.name === safeName);
+    if (!member) throw new Error(`Swarm member "@${safeName}" not found.`);
+    const trimmedModel = String(modelAlias || '').trim();
+    if (!trimmedModel) throw new Error('Target modelAlias is required.');
+
+    member.modelAlias = trimmedModel;
+    const sess = this.orchestrator.getSession(member.sessionId);
+    if (sess) {
+      sess.modelAlias = trimmedModel;
+    }
+    run.updatedAt = Date.now();
+    this.saveRunToDisk(run);
+    this.emitUpdate(run.workspacePath, run.modelAlias);
+    return { run, member };
   }
 
   public stopSwarm(swarmId: string): SwarmRun {

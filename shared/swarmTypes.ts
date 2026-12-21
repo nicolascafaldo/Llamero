@@ -83,3 +83,27 @@ export interface SwarmStateSnapshot {
   swarmMdDetected: boolean;
   activeModelParallelSlots: number;
 }
+
+export interface SwarmAddMemberRequest {
+  name: string;
+  brief: string;
+  role?: SwarmRole;
+  modelAlias?: string;
+  wakeMode?: SwarmWakeMode;
+}
+
+export function isSwarmModelAlias(alias?: string | null): boolean {
+  if (!alias) return false;
+  return /\b(?:smolswarm|hydra|swarm|multi[-_ ]?agent)\b|smolswarm|hydra/i.test(alias);
+}
+
+export function isSwarmCapableModel(
+  alias?: string | null,
+  parallelSlots?: number | null
+): boolean {
+  if (isSwarmModelAlias(alias)) return true;
+  if (typeof parallelSlots === 'number' && (parallelSlots > 1 || parallelSlots === -1)) {
+    return true;
+  }
+  return false;
+}

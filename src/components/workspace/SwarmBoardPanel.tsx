@@ -31,6 +31,12 @@ interface SwarmBoardPanelProps {
   onPostBoardMessage: (swarmId: string, text: string, channel?: string) => Promise<void>;
   onStopSwarm: (swarmId: string) => Promise<void>;
   onStopMember: (swarmId: string, memberName: string) => Promise<void>;
+  onWakeMember?: (swarmId: string, memberName: string) => Promise<void>;
+  onAddMember?: (
+    swarmId: string,
+    payload: { name: string; brief: string; role?: 'coordinator' | 'worker' | 'peer' | 'verifier'; modelAlias?: string }
+  ) => Promise<void>;
+  onCreateChannel?: (swarmId: string, name: string, description?: string) => Promise<void>;
   onCleanupWorktrees: (swarmId: string) => Promise<void>;
   onDeleteSwarm: (swarmId: string) => Promise<void>;
   onInspectSession: (sessionId: string) => void;
@@ -92,6 +98,9 @@ export function SwarmBoardPanel({
   onPostBoardMessage,
   onStopSwarm,
   onStopMember,
+  onWakeMember,
+  onAddMember,
+  onCreateChannel,
   onCleanupWorktrees,
   onDeleteSwarm,
   onInspectSession,
@@ -116,16 +125,25 @@ export function SwarmBoardPanel({
   const [channelFilter, setChannelFilter] = useState<string>('all');
   const [boardDraft, setBoardDraft] = useState<string>('');
   const [posting, setPosting] = useState<boolean>(false);
+  const [showAddWorker, setShowAddWorker] = useState<boolean>(false);
+  const [newWorkerName, setNewWorkerName] = useState<string>('');
+  const [newWorkerRole, setNewWorkerRole] = useState<'worker' | 'peer' | 'verifier'>('worker');
+  const [newWorkerBrief, setNewWorkerBrief] = useState<string>('');
+  const [addingWorker, setAddingWorker] = useState<boolean>(false);
+  const [showAddChannel, setShowAddChannel] = useState<boolean>(false);
+  const [newChannelName, setNewChannelName] = useState<string>('');
   const feedEndRef = useRef<HTMLDivElement | null>(null);
 
   const localAliases = useMemo(() => Object.keys(daemonConfig.models), [daemonConfig.models]);
 
   useEffect(() => {
-    if (!modelAlias) {
-      const first = defaultModelAlias || localAliases[0] || remoteModels[0]?.id || '';
+    if (defaultModelAlias) {
+      setModelAlias(defaultModelAlias);
+    } else if (!modelAlias) {
+      const first = localAliases[0] || remoteModels[0]?.id || '';
       if (first) setModelAlias(first);
     }
-  }, [defaultModelAlias, localAliases, modelAlias, remoteModels]);
+  }, [defaultModelAlias, localAliases, remoteModels]);
 
   useEffect(() => {
     if (!selectedRunId && swarmState?.activeRunId) {
@@ -518,59 +536,158 @@ export function SwarmBoardPanel({
       </div>
 
       {/* Roster */}
-      <div className="border-b border-border-subtle px-3 py-2 space-y-1 max-h-44 overflow-y-auto shrink-0">
-        {activeRun.members.map((member) => (
-          <div
-            key={member.name}
-            className="flex items-center justify-between gap-2 py-1 border-b border-border-subtle/50 last:border-0 text-[11px]"
-          >
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 font-mono truncate">
-                <span className="font-semibold text-ink">@{member.name}</span>
-                <span className="text-ink-muted">·</span>
-                <span className="text-ink-secondary">{member.role}</span>
-                <span className="text-ink-muted">·</span>
-                <span className={stateTextClass(member.state)}>{member.state}</span>
-              </div>
-              <div className="font-mono text-[10px] text-ink-muted tabular-nums truncate">
-                turns {member.turnCount}/{activeRun.maxTurnsPerAgent} ·{' '}
-                {formatCompactTokens(member.tokensUsed)} tok
-                {member.worktreeBranch ? ` · ${member.worktreeBranch}` : ''}
-                {member.lastError ? ` · ${member.lastError}` : ''}
-              </div>
-            </div>
+      <div className="border-b border-border-subtle px-3 py-2 space-y-1 max-h-56 overflow-y-auto shrink-0">
+        <div className="flex items-center justify-between gap-2 pb-1">
+          <span className="font-mono text-[10px] uppercase tracking-wider text-ink-muted">
+            Workers ({activeRun.members.filter((m) => m.state === 'working').length} active / {activeRun.members.length})
+          </span>
+          {onAddMember && (
+            <button
+              type="button"
+              onClick={() => setShowAddWorker((v) => !v)}
+              className="inline-flex items-center gap-1 font-mono text-[10px] text-accent hover:underline cursor-pointer"
+            >
+              <Plus className="h-3 w-3" />
+              {showAddWorker ? 'Cancel' : 'Add worker'}
+            </button>
+          )}
+        </div>
 
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => onInspectSession(member.sessionId)}
-                title={`Inspect @${member.name} conversation`}
-                className="p-1 rounded-sm text-ink-muted hover:text-accent cursor-pointer"
+        {showAddWorker && onAddMember && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!newWorkerName.trim() || !newWorkerBrief.trim()) return;
+              setAddingWorker(true);
+              try {
+                await onAddMember(activeRun.id, {
+                  name: newWorkerName.trim(),
+                  brief: newWorkerBrief.trim(),
+                  role: newWorkerRole,
+                });
+                setNewWorkerName('');
+                setNewWorkerBrief('');
+                setShowAddWorker(false);
+              } finally {
+                setAddingWorker(false);
+              }
+            }}
+            className="rounded-xs border border-border-subtle bg-canvas/80 p-2 space-y-1.5 mb-1.5"
+          >
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={newWorkerName}
+                onChange={(e) => setNewWorkerName(e.target.value)}
+                placeholder="worker name (e.g. tests)"
+                className="flex-1 min-w-0 rounded-xs border border-border-subtle bg-surface px-2 py-1 text-[11px] font-mono text-ink focus:border-accent focus:outline-none"
+              />
+              <select
+                value={newWorkerRole}
+                onChange={(e) => setNewWorkerRole(e.target.value as 'worker' | 'peer' | 'verifier')}
+                className="rounded-xs border border-border-subtle bg-surface px-1.5 py-1 text-[11px] font-mono text-ink focus:border-accent focus:outline-none"
               >
-                <Eye className="h-3.5 w-3.5" />
+                <option value="worker">worker</option>
+                <option value="peer">peer</option>
+                <option value="verifier">verifier</option>
+              </select>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={newWorkerBrief}
+                onChange={(e) => setNewWorkerBrief(e.target.value)}
+                placeholder="Assignment / brief for this worker..."
+                className="flex-1 min-w-0 rounded-xs border border-border-subtle bg-surface px-2 py-1 text-[11px] text-ink focus:border-accent focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={addingWorker || !newWorkerName.trim() || !newWorkerBrief.trim()}
+                className="rounded-xs bg-accent px-2.5 py-1 text-[11px] font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-40 cursor-pointer shrink-0"
+              >
+                Spawn
               </button>
-              {(member.state === 'working' || member.state === 'waiting') && (
+            </div>
+          </form>
+        )}
+
+        {activeRun.members.map((member) => {
+          const dotClass =
+            member.state === 'working'
+              ? 'bg-status-ok animate-pulse'
+              : member.state === 'waiting'
+                ? 'bg-status-warn'
+                : member.state === 'error'
+                  ? 'bg-status-err'
+                  : 'bg-ink-muted/50';
+          return (
+            <div
+              key={member.name}
+              className="flex items-center justify-between gap-2 py-1 border-b border-border-subtle/50 last:border-0 text-[11px]"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 font-mono truncate">
+                  <span className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${dotClass}`} />
+                  <span className="font-semibold text-ink">@{member.name}</span>
+                  <span className="text-ink-muted">·</span>
+                  <span className="text-ink-secondary">{member.role}</span>
+                  <span className="text-ink-muted">·</span>
+                  <span className={stateTextClass(member.state)}>{member.state}</span>
+                </div>
+                <div className="font-mono text-[10px] text-ink-muted tabular-nums truncate pl-3">
+                  turns {member.turnCount}/{activeRun.maxTurnsPerAgent} ·{' '}
+                  {formatCompactTokens(member.tokensUsed)} tok
+                  {member.worktreeBranch ? ` · ${member.worktreeBranch}` : ''}
+                  {member.lastError ? ` · ${member.lastError}` : ''}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
-                  onClick={() => void onStopMember(activeRun.id, member.name)}
-                  title={`Stop @${member.name}`}
-                  className="p-1 rounded-sm text-ink-muted hover:text-status-err cursor-pointer"
+                  onClick={() => onInspectSession(member.sessionId)}
+                  title={`Inspect @${member.name} conversation`}
+                  className="p-1 rounded-sm text-ink-muted hover:text-accent cursor-pointer"
                 >
-                  <Square className="h-3 w-3" />
+                  <Eye className="h-3.5 w-3.5" />
                 </button>
-              )}
+                {onWakeMember &&
+                  (member.state === 'idle' ||
+                    member.state === 'stopped' ||
+                    member.state === 'done' ||
+                    member.state === 'error') && (
+                    <button
+                      type="button"
+                      onClick={() => void onWakeMember(activeRun.id, member.name)}
+                      title={`Wake / restart @${member.name}`}
+                      className="p-1 rounded-sm text-ink-muted hover:text-status-ok cursor-pointer"
+                    >
+                      <Play className="h-3 w-3" />
+                    </button>
+                  )}
+                {(member.state === 'working' || member.state === 'waiting') && (
+                  <button
+                    type="button"
+                    onClick={() => void onStopMember(activeRun.id, member.name)}
+                    title={`Stop @${member.name}`}
+                    className="p-1 rounded-sm text-ink-muted hover:text-status-err cursor-pointer"
+                  >
+                    <Square className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
-      {/* Optional Channel Filter */}
-      {activeRun.channels.length > 1 && (
-        <div className="flex items-center gap-2 px-3 py-1.5 border-b border-border-subtle font-mono text-[10px] overflow-x-auto shrink-0">
+      {/* Channel Filter + Quick Channel Creator */}
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-border-subtle font-mono text-[10px] shrink-0">
+        <div className="flex items-center gap-2 overflow-x-auto min-w-0">
           <button
             type="button"
             onClick={() => setChannelFilter('all')}
-            className={`cursor-pointer ${
+            className={`cursor-pointer shrink-0 ${
               channelFilter === 'all' ? 'text-accent font-semibold' : 'text-ink-muted hover:text-ink'
             }`}
           >
@@ -581,7 +698,7 @@ export function SwarmBoardPanel({
               key={ch.name}
               type="button"
               onClick={() => setChannelFilter(ch.name)}
-              className={`cursor-pointer ${
+              className={`cursor-pointer shrink-0 ${
                 channelFilter === ch.name
                   ? 'text-accent font-semibold'
                   : 'text-ink-muted hover:text-ink'
@@ -591,7 +708,48 @@ export function SwarmBoardPanel({
             </button>
           ))}
         </div>
-      )}
+        {onCreateChannel &&
+          (showAddChannel ? (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!newChannelName.trim()) return;
+                await onCreateChannel(activeRun.id, newChannelName.trim());
+                setNewChannelName('');
+                setShowAddChannel(false);
+              }}
+              className="flex items-center gap-1 shrink-0"
+            >
+              <input
+                type="text"
+                value={newChannelName}
+                onChange={(e) => setNewChannelName(e.target.value)}
+                placeholder="channel"
+                className="w-20 rounded-xs border border-border-subtle bg-canvas px-1.5 py-0.5 text-[10px] text-ink focus:border-accent focus:outline-none"
+                autoFocus
+              />
+              <button type="submit" className="text-accent hover:underline cursor-pointer">
+                Add
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAddChannel(false)}
+                className="text-ink-muted hover:text-ink cursor-pointer"
+              >
+                ×
+              </button>
+            </form>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowAddChannel(true)}
+              title="Create new channel"
+              className="text-ink-muted hover:text-accent cursor-pointer shrink-0"
+            >
+              + #
+            </button>
+          ))}
+      </div>
 
       {/* Live Shared Board Feed */}
       <div className="flex-1 overflow-y-auto p-3 space-y-2.5 min-h-0">

@@ -51,10 +51,12 @@ import type {
   WorkspaceEntry,
 } from '../../../shared/harnessTypes';
 import type { ProviderModelOption } from '../../../shared/oauthTypes';
-import type {
-  SwarmLaunchRequest,
-  SwarmRun,
-  SwarmStateSnapshot,
+import {
+  isSwarmCapableModel,
+  isSwarmModelAlias,
+  type SwarmLaunchRequest,
+  type SwarmRun,
+  type SwarmStateSnapshot,
 } from '../../../shared/swarmTypes';
 import type { ThemeId } from '../../themes/theme';
 import { ArtifactsWorkbench, type RightTab } from './ArtifactsWorkbench';
@@ -124,6 +126,12 @@ interface WorkspaceViewProps {
   onPostSwarmBoard: (swarmId: string, text: string, channel?: string) => Promise<void>;
   onStopSwarm: (swarmId: string) => Promise<void>;
   onStopSwarmMember: (swarmId: string, memberName: string) => Promise<void>;
+  onWakeSwarmMember?: (swarmId: string, memberName: string) => Promise<void>;
+  onAddSwarmMember?: (
+    swarmId: string,
+    payload: { name: string; brief: string; role?: 'coordinator' | 'worker' | 'peer' | 'verifier'; modelAlias?: string }
+  ) => Promise<void>;
+  onCreateSwarmChannel?: (swarmId: string, name: string, description?: string) => Promise<void>;
   onCleanupSwarmWorktrees: (swarmId: string) => Promise<void>;
   onDeleteSwarm: (swarmId: string) => Promise<void>;
   onEnableSwarmModelSlots?: (modelAlias: string, slots: number) => Promise<void>;
@@ -385,6 +393,9 @@ export function WorkspaceView({
   onPostSwarmBoard,
   onStopSwarm,
   onStopSwarmMember,
+  onWakeSwarmMember,
+  onAddSwarmMember,
+  onCreateSwarmChannel,
   onCleanupSwarmWorktrees,
   onDeleteSwarm,
   onEnableSwarmModelSlots,
@@ -913,6 +924,40 @@ export function WorkspaceView({
     () => remoteModels.find((m) => m.id === activeModelAlias) || null,
     [remoteModels, activeModelAlias]
   );
+  const activeLocalModelCfg = daemonConfig.models[activeModelAlias] || null;
+  const activeLocalParallelSlots = activeLocalModelCfg
+    ? activeLocalModelCfg.llamaArgs.parallel === -1
+      ? 4
+      : Math.max(1, activeLocalModelCfg.llamaArgs.parallel || 1)
+    : null;
+  const isActiveModelSwarm = useMemo(
+    () =>
+      Boolean(activeSession?.swarmContext) ||
+      isSwarmCapableModel(activeModelAlias, activeLocalModelCfg?.llamaArgs.parallel),
+    [activeSession?.swarmContext, activeModelAlias, activeLocalModelCfg?.llamaArgs.parallel]
+  );
+  const activeWorkspaceSwarmRun = useMemo(() => {
+    const runs = swarmState?.runs || [];
+    if (activeSession?.swarmContext?.swarmId) {
+      return runs.find((r) => r.id === activeSession.swarmContext?.swarmId) || null;
+    }
+    if (swarmState?.activeRunId) {
+      const hit = runs.find((r) => r.id === swarmState.activeRunId);
+      if (hit) return hit;
+    }
+    return runs.find((r) => r.status === 'running') || runs[0] || null;
+  }, [swarmState, activeSession?.swarmContext?.swarmId]);
+
+  const lastAutoOpenedSwarmKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (subView !== 'session') return;
+    if (!isActiveModelSwarm) return;
+    const key = `${activeSession?.id || 'empty'}:${activeModelAlias}`;
+    if (lastAutoOpenedSwarmKeyRef.current === key) return;
+    lastAutoOpenedSwarmKeyRef.current = key;
+    setWorkbenchOpen(true);
+    setWorkbenchTab('swarm');
+  }, [subView, isActiveModelSwarm, activeSession?.id, activeModelAlias]);
   const resolvedContextBudget = useMemo(() => {
     if (activeSession?.contextBudget) {
       return activeSession.contextBudget;
@@ -1696,6 +1741,90 @@ export function WorkspaceView({
 
             {/* Full-Height Flush-Right Scrollable Workspace Container (Conversation + Sticky Composer) */}
             <div className="relative z-10 flex-1 overflow-y-auto w-full flex flex-col">
+              {/* Live Swarm Model & Worker Health Strip */}
+              {(isActiveModelSwarm || activeWorkspaceSwarmRun?.status === 'running') && (
+                <div className="sticky top-0 z-20 border-b border-accent/30 bg-surface/90 backdrop-blur-xs px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="inline-flex items-center gap-1.5 rounded-xs border border-accent/50 bg-accent/15 px-1.5 py-0.5 text-[10px] font-semibold text-accent shrink-0">
+                      <Users className="h-3 w-3 shrink-0" />
+                      <span>SWARM MODEL</span>
+                    </span>
+                    <span className="text-ink font-medium truncate max-w-[180px]" title={activeModelAlias}>
+                      {activeModelAlias}
+                    </span>
+                    {activeLocalModelCfg && activeLocalParallelSlots !== null && (
+                      activeLocalParallelSlots > 1 ? (
+                        <span className="text-status-ok text-[10px] shrink-0">
+                          {activeLocalParallelSlots}x parallel slots
+                        </span>
+                      ) : isSwarmModelAlias(activeModelAlias) && onEnableSwarmModelSlots ? (
+                        <button
+                          type="button"
+                          onClick={() => void onEnableSwarmModelSlots(activeModelAlias, 4)}
+                          className="rounded-xs border border-status-warn/60 bg-status-warn/15 px-1.5 py-0.5 text-[10px] text-status-warn hover:bg-status-warn/25 transition-colors cursor-pointer shrink-0"
+                        >
+                          1 slot — Enable 4x parallel
+                        </button>
+                      ) : null
+                    )}
+
+                    {activeWorkspaceSwarmRun && (
+                      <div className="flex flex-wrap items-center gap-1.5 pl-1 border-l border-border-subtle">
+                        {activeWorkspaceSwarmRun.members.map((m) => {
+                          const dot =
+                            m.state === 'working'
+                              ? 'bg-status-ok animate-pulse'
+                              : m.state === 'waiting'
+                                ? 'bg-status-warn'
+                                : m.state === 'error'
+                                  ? 'bg-status-err'
+                                  : 'bg-ink-muted/60';
+                          const isCurrent = activeSession?.id === m.sessionId;
+                          return (
+                            <button
+                              key={m.name}
+                              type="button"
+                              onClick={() => setActiveSessionId(m.sessionId)}
+                              title={`Inspect @${m.name} (${m.role} · ${m.state} · turns ${m.turnCount}/${activeWorkspaceSwarmRun.maxTurnsPerAgent}${m.lastError ? ` · ${m.lastError}` : ''})`}
+                              className={`inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer ${
+                                isCurrent
+                                  ? 'border-accent bg-accent/15 text-ink'
+                                  : 'border-border-subtle bg-canvas/70 text-ink-secondary hover:border-accent/60 hover:text-ink'
+                              }`}
+                            >
+                              <span className={`inline-block h-1.5 w-1.5 rounded-full ${dot}`} />
+                              <span>@{m.name}</span>
+                              <span className="text-ink-muted">{m.state}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {activeWorkspaceSwarmRun && (
+                      <span className="text-[10px] text-ink-muted tabular-nums">
+                        {activeWorkspaceSwarmRun.messages.length} board msgs
+                      </span>
+                    )}
+                    {(!workbenchOpen || workbenchTab !== 'swarm') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWorkbenchOpen(true);
+                          setWorkbenchTab('swarm');
+                        }}
+                        className="inline-flex items-center gap-1 rounded-xs border border-accent/60 bg-accent/10 px-2 py-0.5 text-[10px] font-semibold text-accent hover:bg-accent hover:text-accent-ink transition-colors cursor-pointer"
+                      >
+                        <Users className="h-3 w-3" />
+                        <span>Open Message Board</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Airy Llamero Conversation Stream */}
               <div className="flex-1 px-5 sm:px-8 py-6">
                 {!activeSession || activeSession.messages.length === 0 ? (
@@ -2746,6 +2875,9 @@ export function WorkspaceView({
             onPostBoardMessage={onPostSwarmBoard}
             onStopSwarm={onStopSwarm}
             onStopMember={onStopSwarmMember}
+            onWakeMember={onWakeSwarmMember}
+            onAddMember={onAddSwarmMember}
+            onCreateChannel={onCreateSwarmChannel}
             onCleanupWorktrees={onCleanupSwarmWorktrees}
             onDeleteSwarm={onDeleteSwarm}
             onInspectSession={(sid) => {

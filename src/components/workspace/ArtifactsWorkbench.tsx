@@ -51,6 +51,12 @@ interface ArtifactsWorkbenchProps {
   onPostBoardMessage: (swarmId: string, text: string, channel?: string) => Promise<void>;
   onStopSwarm: (swarmId: string) => Promise<void>;
   onStopMember: (swarmId: string, memberName: string) => Promise<void>;
+  onWakeMember?: (swarmId: string, memberName: string) => Promise<void>;
+  onAddMember?: (
+    swarmId: string,
+    payload: { name: string; brief: string; role?: 'coordinator' | 'worker' | 'peer' | 'verifier'; modelAlias?: string }
+  ) => Promise<void>;
+  onCreateChannel?: (swarmId: string, name: string, description?: string) => Promise<void>;
   onCleanupWorktrees: (swarmId: string) => Promise<void>;
   onDeleteSwarm: (swarmId: string) => Promise<void>;
   onInspectSession: (sessionId: string) => void;
@@ -116,6 +122,9 @@ export function ArtifactsWorkbench({
   onPostBoardMessage,
   onStopSwarm,
   onStopMember,
+  onWakeMember,
+  onAddMember,
+  onCreateChannel,
   onCleanupWorktrees,
   onDeleteSwarm,
   onInspectSession,
@@ -700,6 +709,9 @@ export function ArtifactsWorkbench({
           onPostBoardMessage={onPostBoardMessage}
           onStopSwarm={onStopSwarm}
           onStopMember={onStopMember}
+          onWakeMember={onWakeMember}
+          onAddMember={onAddMember}
+          onCreateChannel={onCreateChannel}
           onCleanupWorktrees={onCleanupWorktrees}
           onDeleteSwarm={onDeleteSwarm}
           onInspectSession={onInspectSession}

@@ -137,6 +137,15 @@ export interface SwarmToolDelegate {
     options?: { timeoutSec?: number; channel?: string; signal?: AbortSignal }
   ): Promise<string>;
   getSwarmStatusText(swarmId: string, memberName: string): string;
+  addMember(
+    swarmId: string,
+    req: { name: string; brief: string; role?: 'coordinator' | 'worker' | 'peer' | 'verifier'; modelAlias?: string }
+  ): { member: { name: string; role: string; modelAlias: string; worktreePath: string | null } };
+  createChannel(
+    swarmId: string,
+    name: string,
+    description?: string
+  ): { channel: { name: string; description: string } };
 }
 
 function normalizeQuestionItems(args: Record<string, unknown>): AgentQuestionItem[] {
@@ -2961,6 +2970,40 @@ export class AgentOrchestrator extends EventEmitter {
               properties: {},
             },
           },
+        },
+        {
+          type: 'function',
+          function: {
+            name: 'swarm_add_member',
+            description:
+              'Dynamically spawn a new helper worker inside the active swarm with a specific brief and optional role/model.',
+            parameters: {
+              type: 'object',
+              properties: {
+                name: { type: 'string', description: 'Short lowercase slug name for the worker (e.g. "tests", "refactor-1").' },
+                brief: { type: 'string', description: 'Clear assignment describing what this worker owns and what done looks like.' },
+                role: { type: 'string', enum: ['worker', 'peer', 'verifier'], description: 'Optional worker role.' },
+                model: { type: 'string', description: 'Optional model alias override.' },
+              },
+              required: ['name', 'brief'],
+            },
+          },
+        },
+        {
+          type: 'function',
+          function: {
+            name: 'swarm_create_channel',
+            description:
+              'Create a dedicated channel on the swarm board (e.g. "backend", "tests") to organize sub-team discussion.',
+            parameters: {
+              type: 'object',
+              properties: {
+                name: { type: 'string', description: 'Channel slug name without leading #.' },
+                description: { type: 'string', description: 'Short topic description for the channel.' },
+              },
+              required: ['name'],
+            },
+          },
         }
       );
     }
@@ -4800,6 +4843,8 @@ export class AgentOrchestrator extends EventEmitter {
       message_board_wait: { key: 'swarm-wait', label: 'swarm_wait' },
       board_wait: { key: 'swarm-wait', label: 'swarm_wait' },
       swarm_status: { key: 'swarm-status', label: 'swarm_status' },
+      swarm_add_member: { key: 'swarm-add-member', label: 'swarm_add_member' },
+      swarm_create_channel: { key: 'swarm-create-channel', label: 'swarm_create_channel' },
     };
 
     const builtinHit = builtinAliasMap[normSnake];
@@ -5473,6 +5518,30 @@ export class AgentOrchestrator extends EventEmitter {
           session.swarmContext.swarmId,
           session.swarmContext.memberName
         );
+      } else if (key === 'swarm-add-member') {
+        if (!session.swarmContext || !this.swarmDelegate) {
+          throw new Error('swarm_add_member is only available inside an active Swarm session.');
+        }
+        const added = this.swarmDelegate.addMember(session.swarmContext.swarmId, {
+          name: String(args.name || ''),
+          brief: String(args.brief || ''),
+          role:
+            args.role === 'worker' || args.role === 'peer' || args.role === 'verifier'
+              ? args.role
+              : undefined,
+          modelAlias: typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined,
+        });
+        rec.output = `Spawned swarm member @${added.member.name} (role=${added.member.role}, model=${added.member.modelAlias}${added.member.worktreePath ? `, worktree=${added.member.worktreePath}` : ''}) and posted its brief to #general.`;
+      } else if (key === 'swarm-create-channel') {
+        if (!session.swarmContext || !this.swarmDelegate) {
+          throw new Error('swarm_create_channel is only available inside an active Swarm session.');
+        }
+        const created = this.swarmDelegate.createChannel(
+          session.swarmContext.swarmId,
+          String(args.name || ''),
+          typeof args.description === 'string' ? args.description : undefined
+        );
+        rec.output = `Channel #${created.channel.name} ready (${created.channel.description}).`;
       } else if (resolved.mcpTool || resolved.sourceKind === 'mcp') {
         rec.output = await this.mcp.callTool(resolved.mcpTool?.namespacedName || toolName, args, signal);
       } else if (resolved.customTool) {

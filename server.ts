@@ -2142,6 +2142,64 @@ async function startServer() {
     }
   });
 
+  app.post('/api/swarm/:id/members', (req, res) => {
+    try {
+      const result = swarmManager.addMember(req.params.id, {
+        name: String(req.body?.name || ''),
+        brief: String(req.body?.brief || ''),
+        role: req.body?.role,
+        modelAlias: typeof req.body?.modelAlias === 'string' ? req.body.modelAlias : undefined,
+        wakeMode: req.body?.wakeMode,
+      });
+      res.json({
+        ...result,
+        snapshot: swarmManager.getSnapshot(result.run.workspacePath, result.run.modelAlias),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not add swarm member.' });
+    }
+  });
+
+  app.post('/api/swarm/:id/members/:name/wake', (req, res) => {
+    try {
+      const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt : undefined;
+      const result = swarmManager.wakeOrRestartMember(req.params.id, req.params.name, prompt);
+      res.json({
+        ...result,
+        snapshot: swarmManager.getSnapshot(result.run.workspacePath, result.run.modelAlias),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not wake swarm member.' });
+    }
+  });
+
+  app.post('/api/swarm/:id/members/:name/model', (req, res) => {
+    try {
+      const modelAlias = String(req.body?.modelAlias || '');
+      const result = swarmManager.switchMemberModel(req.params.id, req.params.name, modelAlias);
+      res.json({
+        ...result,
+        snapshot: swarmManager.getSnapshot(result.run.workspacePath, result.run.modelAlias),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not switch member model.' });
+    }
+  });
+
+  app.post('/api/swarm/:id/channels', (req, res) => {
+    try {
+      const name = String(req.body?.name || '');
+      const description = typeof req.body?.description === 'string' ? req.body.description : undefined;
+      const result = swarmManager.createChannel(req.params.id, name, description);
+      res.json({
+        ...result,
+        snapshot: swarmManager.getSnapshot(result.run.workspacePath, result.run.modelAlias),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not create channel.' });
+    }
+  });
+
   app.post('/api/swarm/:id/worktrees/cleanup', (req, res) => {
     try {
       const run = swarmManager.cleanupWorktrees(req.params.id);
