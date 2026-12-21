@@ -702,6 +702,7 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
     method: PullMethod;
     sizeBytes: number;
     scanAfterPull?: boolean;
+    pipelineTag?: string | null;
   }) => {
     const res = await fetch('/api/hf/pull', {
       method: 'POST',
@@ -1264,7 +1265,7 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
         draftMax: null,
         draftMin: null,
         draftNgl: null,
-        extraArgs: [],
+        extraArgs: file.detectedMmprojPath ? ['--mmproj', file.detectedMmprojPath] : [],
       },
     };
     setEditingModel(prefilled);

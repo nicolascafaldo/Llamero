@@ -263,6 +263,7 @@ export class HfPullManager {
     sizeBytes: number;
     hfCliPath: string | null;
     scanAfterPull?: boolean;
+    pipelineTag?: string | null;
   }): PullJob {
     const safeRepo = validateRepoId(params.repoId);
     const safeAlias = sanitizeAlias(params.alias || suggestAlias(safeRepo, params.quant));
@@ -272,7 +273,10 @@ export class HfPullManager {
     }
 
     const id = `pull-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    const isEmbed = /embed|bge|nomic|e5/i.test(safeRepo);
+    const isEmbed =
+      params.pipelineTag === 'feature-extraction' ||
+      params.pipelineTag === 'sentence-similarity' ||
+      /embed|bge|nomic|e5/i.test(safeRepo);
 
     // Method 1: Instant registration via `llama-server -hf owner/repo:quant`
     if (params.method === 'hf-flag') {
@@ -298,6 +302,7 @@ export class HfPullManager {
         alias: safeAlias,
         hfRepo: safeRepo,
         hfFile: filename,
+        pipelineTag: params.pipelineTag ?? null,
         explicitEmbeddings: isEmbed,
       });
 

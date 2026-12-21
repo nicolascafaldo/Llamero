@@ -115,13 +115,20 @@ export function validateExtraArg(arg: string): string {
 
 export function normalizeModelEntry(aliasKey: string, raw: Partial<ModelEntry>): ModelEntry {
   const alias = sanitizeAlias(raw.alias || aliasKey);
-  const validCapabilities: ModelCapability[] = ['chat', 'tools', 'embeddings', 'vision', 'reasoning'];
+  const validCapabilities: ModelCapability[] = [
+    'chat',
+    'tools',
+    'embeddings',
+    'vision',
+    'reasoning',
+    'image',
+  ];
   const parsedCaps: ModelCapability[] = Array.isArray(raw.capabilities)
     ? raw.capabilities.filter((c): c is ModelCapability => validCapabilities.includes(c as ModelCapability))
     : [];
   const capabilities: ModelCapability[] =
     parsedCaps.length > 0
-      ? parsedCaps
+      ? [...parsedCaps]
       : detectModelCapabilities({
           alias,
           ggufPath: raw.ggufPath,
@@ -131,6 +138,14 @@ export function normalizeModelEntry(aliasKey: string, raw: Partial<ModelEntry>):
           extraArgs: raw.llamaArgs?.extraArgs,
           explicitEmbeddings: raw.llamaArgs?.embeddings,
         }).capabilities;
+
+  const mmprojCheckArgs = raw.llamaArgs?.extraArgs || [];
+  const hasMmproj =
+    !mmprojCheckArgs.some((a) => a.trim() === '--no-mmproj') &&
+    mmprojCheckArgs.some((a) => /^--?mmproj(?:=|$)/i.test(a.trim()));
+  if (hasMmproj && !capabilities.includes('vision')) {
+    capabilities.push('vision');
+  }
 
   const source = raw.source === 'huggingface' ? 'huggingface' : 'local';
   const wrapperType =

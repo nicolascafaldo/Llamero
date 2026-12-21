@@ -1160,6 +1160,7 @@ async function startServer() {
         method?: PullMethod;
         sizeBytes?: number;
         scanAfterPull?: boolean;
+        pipelineTag?: string | null;
       };
       const method: PullMethod =
         body.method === 'direct-http' || body.method === 'huggingface-cli' ? body.method : 'hf-flag';
@@ -1174,6 +1175,7 @@ async function startServer() {
         sizeBytes: typeof body.sizeBytes === 'number' ? body.sizeBytes : 0,
         hfCliPath: lifecycle.getStatus().hostInfo.hfCliPath,
         scanAfterPull: typeof body.scanAfterPull === 'boolean' ? body.scanAfterPull : undefined,
+        pipelineTag: typeof body.pipelineTag === 'string' ? body.pipelineTag : null,
       });
 
       res.json({ job });

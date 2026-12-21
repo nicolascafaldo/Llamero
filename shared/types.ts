@@ -15,7 +15,7 @@ export type LoadModeType = 'auto' | 'none' | 'mmap' | 'mlock' | 'mmap+mlock' | '
 export type LazyModeType = 'on' | 'auto' | 'off';
 export type FlashAttnMode = 'auto' | 'on' | 'off';
 export type ComputeBackendId = 'vulkan' | 'rocm' | 'cuda' | 'sycl' | 'metal' | 'cpu';
-export type ModelCapability = 'chat' | 'tools' | 'embeddings' | 'vision' | 'reasoning';
+export type ModelCapability = 'chat' | 'tools' | 'embeddings' | 'vision' | 'reasoning' | 'image';
 export type ExecutionMode = 'auto' | 'live' | 'harness';
 export type ProcessState = 'idle' | 'starting' | 'running' | 'stopping' | 'error';
 
@@ -315,5 +315,6 @@ export interface LocalGgufFile {
   modifiedAt: number;
   detectedArchitecture?: string | null;
   detectedCapabilities?: ModelCapability[];
+  detectedMmprojPath?: string | null;
   securityScan?: GgufSecurityReport;
 }

@@ -286,6 +286,7 @@ export class LlamaLifecycleManager extends EventEmitter {
     let runtimeCtx: number | null = null;
     let baseCtx: number | null = null;
     let totalSlotsFromServer: number | null = null;
+    let serverReportsVision = false;
 
     // 1. Probe GET /slots first — gives the exact per-slot n_ctx allocated in VRAM
     try {
@@ -304,16 +305,20 @@ export class LlamaLifecycleManager extends EventEmitter {
       // /slots may be disabled if --no-slots was passed
     }
 
-    // 2. Probe GET /props for default_generation_settings.n_ctx (per-slot) and model_meta.n_ctx_train
+    // 2. Probe GET /props for default_generation_settings.n_ctx (per-slot), model_meta.n_ctx_train, and modalities
     try {
       const propsRes = await fetch(`${baseUrl}/props`, { signal: AbortSignal.timeout(1500) });
       if (propsRes.ok) {
         const props = (await propsRes.json()) as {
           n_ctx?: number;
           total_slots?: number;
+          modalities?: { vision?: boolean; audio?: boolean };
           default_generation_settings?: { n_ctx?: number; params?: { n_ctx?: number } };
           model_meta?: { n_ctx_train?: number };
         };
+        if (props.modalities?.vision === true) {
+          serverReportsVision = true;
+        }
         if (typeof props.total_slots === 'number' && props.total_slots > 0) {
           totalSlotsFromServer = props.total_slots;
         }
@@ -396,8 +401,15 @@ export class LlamaLifecycleManager extends EventEmitter {
         'context',
         `Detected context for "${alias}": per-slot n_ctx=${runtimeCtx ?? 'n/a'}${
           totalSlotsFromServer ? ` (${totalSlotsFromServer} slot${totalSlotsFromServer === 1 ? '' : 's'})` : ''
-        }, base n_ctx_train=${baseCtx ?? 'n/a'}.`
+        }, base n_ctx_train=${baseCtx ?? 'n/a'}${serverReportsVision ? ', vision=enabled' : ''}.`
       );
+    }
+    if (serverReportsVision) {
+      const entry = this.config.models[alias];
+      if (entry && !entry.capabilities.includes('vision')) {
+        entry.capabilities = [...entry.capabilities, 'vision'];
+        this.emit('config', this.config);
+      }
     }
   }
 

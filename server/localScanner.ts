@@ -147,6 +147,50 @@ export function scanLocalGgufFiles(config: DaemonConfig): {
   };
 
   walk(resolvedDir, 0);
+
+  // Auto-pair sibling mmproj*.gguf files in the same directory with their vision model GGUF
+  const mmprojByDir = new Map<string, LocalGgufFile[]>();
+  for (const f of found) {
+    if (f.quant === 'MMPROJ') {
+      const dir = path.dirname(f.relativePath);
+      const list = mmprojByDir.get(dir) || [];
+      list.push(f);
+      mmprojByDir.set(dir, list);
+    }
+  }
+  for (const f of found) {
+    if (f.quant === 'MMPROJ') continue;
+    const dir = path.dirname(f.relativePath);
+    const candidates = mmprojByDir.get(dir);
+    if (!candidates || candidates.length === 0) continue;
+    const stemTokens = f.filename
+      .toLowerCase()
+      .replace(/\.gguf$/i, '')
+      .split(/[-_.]+/)
+      .filter((t) => t.length >= 3 && !/^(q\d|iq\d|f16|f32|bf16|instruct|chat|gguf)$/.test(t));
+    let best: LocalGgufFile | null = null;
+    let bestScore = -1;
+    for (const cand of candidates) {
+      const lower = cand.filename.toLowerCase();
+      const score = stemTokens.reduce((acc, tok) => (lower.includes(tok) ? acc + 1 : acc), 0);
+      if (score > bestScore) {
+        bestScore = score;
+        best = cand;
+      }
+    }
+    if (best && (bestScore >= 1 || candidates.length === 1)) {
+      f.detectedMmprojPath = best.relativePath;
+      const reDetected = detectModelCapabilities({
+        alias: f.suggestedAlias,
+        filename: f.filename,
+        ggufPath: f.relativePath,
+        architecture: f.detectedArchitecture ?? null,
+        hasSiblingMmproj: true,
+      });
+      f.detectedCapabilities = reDetected.capabilities;
+    }
+  }
+
   found.sort((a, b) => b.modifiedAt - a.modifiedAt);
 
   return {

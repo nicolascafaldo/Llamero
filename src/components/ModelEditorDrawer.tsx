@@ -64,6 +64,7 @@ const CAPABILITIES: { key: ModelCapability; label: string }[] = [
   { key: 'reasoning', label: 'Reasoning' },
   { key: 'vision', label: 'Vision' },
   { key: 'embeddings', label: 'Embeddings' },
+  { key: 'image', label: 'Text-to-Image' },
 ];
 
 /**

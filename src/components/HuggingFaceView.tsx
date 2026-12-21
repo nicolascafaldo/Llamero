@@ -48,6 +48,7 @@ interface HuggingFaceViewProps {
     method: PullMethod;
     sizeBytes: number;
     scanAfterPull?: boolean;
+    pipelineTag?: string | null;
   }) => Promise<void>;
   onCancelPull: (id: string) => Promise<void>;
   onToggleGgufScan: (enabled: boolean) => Promise<void>;
@@ -167,6 +168,7 @@ export function HuggingFaceView({
         method,
         sizeBytes: pullModalFile.sizeBytes,
         scanAfterPull: method === 'hf-flag' ? false : Boolean(config.ggufSecurityScan),
+        pipelineTag: results.find((m) => m.id === selectedRepo)?.pipelineTag ?? null,
       });
       setPullModalFile(null);
     } finally {
