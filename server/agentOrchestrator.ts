@@ -687,7 +687,7 @@ export function capToolOutputForContext(
 function runWorkspaceShellCommand(
   workspacePath: string,
   command: string,
-  timeoutMs = 30000,
+  timeoutMs = 120_000,
   signal?: AbortSignal
 ): Promise<{ exitCode: number; output: string }> {
   const cwd = resolveWorkspaceRoot(workspacePath);
@@ -695,6 +695,8 @@ function runWorkspaceShellCommand(
   if (signal?.aborted) {
     return Promise.resolve({ exitCode: 130, output: '[Cancelled before execution]' });
   }
+  const idleLimitMs = Math.max(10_000, Math.min(600_000, timeoutMs));
+  const hardCeilingMs = Math.max(idleLimitMs, 600_000);
   return new Promise((resolve) => {
     const isPosix = process.platform !== 'win32';
     const child = spawn('/bin/bash', ['-lc', command], {
@@ -708,14 +710,8 @@ function runWorkspaceShellCommand(
     let settled = false;
     let combined = '';
     const cap = 24000;
-    const append = (chunk: Buffer) => {
-      if (combined.length < cap) {
-        combined += chunk.toString('utf8');
-        if (combined.length > cap) {
-          combined = `${combined.slice(0, cap)}\n... (output truncated)`;
-        }
-      }
-    };
+    const startedAt = Date.now();
+    let idleTimer: NodeJS.Timeout | null = null;
 
     const killTree = (sig: NodeJS.Signals) => {
       if (isPosix && child.pid) {
@@ -746,9 +742,32 @@ function runWorkspaceShellCommand(
     const finish = (result: { exitCode: number; output: string }) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (idleTimer) clearTimeout(idleTimer);
+      clearTimeout(hardTimer);
       signal?.removeEventListener('abort', onAbort);
       resolve(result);
+    };
+
+    const resetIdleTimer = () => {
+      if (settled) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        terminateChild();
+        finish({
+          exitCode: 124,
+          output: `${combined}\n[Timed out after ${Math.round(idleLimitMs / 1000)}s with no output — pass timeout_sec up to 600 if a longer silent command is expected]`.trim(),
+        });
+      }, idleLimitMs);
+    };
+
+    const append = (chunk: Buffer) => {
+      resetIdleTimer();
+      if (combined.length < cap) {
+        combined += chunk.toString('utf8');
+        if (combined.length > cap) {
+          combined = `${combined.slice(0, cap)}\n... (output truncated)`;
+        }
+      }
     };
 
     const onAbort = () => {
@@ -760,10 +779,15 @@ function runWorkspaceShellCommand(
     child.stdout.on('data', append);
     child.stderr.on('data', append);
 
-    const timer = setTimeout(() => {
+    resetIdleTimer();
+    const hardTimer = setTimeout(() => {
       terminateChild();
-      finish({ exitCode: 124, output: `${combined}\n[Timed out after ${timeoutMs / 1000}s]`.trim() });
-    }, timeoutMs);
+      const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+      finish({
+        exitCode: 124,
+        output: `${combined}\n[Timed out after ${elapsedSec}s hard limit]`.trim(),
+      });
+    }, hardCeilingMs);
 
     child.on('close', (code) => {
       finish({ exitCode: code ?? 0, output: combined.trim() || '(no output)' });
@@ -1649,26 +1673,39 @@ export class AgentOrchestrator extends EventEmitter {
           // ignore
         }
       };
+      let idleTimer: NodeJS.Timeout | null = null;
       const finish = (exitCode: number, text: string) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (idleTimer) clearTimeout(idleTimer);
+        clearTimeout(hardTimer);
         signal?.removeEventListener('abort', onAbort);
         resolve({ exitCode, output: text.trim().slice(-6000) });
+      };
+      const resetIdle = () => {
+        if (settled) return;
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          killGroup();
+          finish(124, `${out}\n[verification timed out after 180s with no output]`);
+        }, 180_000);
       };
       const onAbort = () => {
         killGroup();
         finish(130, `${out}\n[verification aborted]`);
       };
       signal?.addEventListener('abort', onAbort, { once: true });
-      const timer = setTimeout(() => {
+      resetIdle();
+      const hardTimer = setTimeout(() => {
         killGroup();
-        finish(124, `${out}\n[verification timed out after 60s]`);
-      }, 60_000);
+        finish(124, `${out}\n[verification timed out after 300s]`);
+      }, 300_000);
       child.stdout?.on('data', (chunk) => {
+        resetIdle();
         if (out.length < 24_000) out += chunk.toString();
       });
       child.stderr?.on('data', (chunk) => {
+        resetIdle();
         if (out.length < 24_000) out += chunk.toString();
       });
       child.on('error', (err) => finish(1, err.message));
@@ -3234,11 +3271,15 @@ export class AgentOrchestrator extends EventEmitter {
           type: 'function',
           function: {
             name: 'run_command',
-            description: 'Run a shell command inside the active workspace directory (subject to workspace permissions & terminal policy).',
+            description: 'Run a shell command inside the active workspace directory (subject to workspace permissions & terminal policy). Automatically extends while output is streaming.',
             parameters: {
               type: 'object',
               properties: {
                 command: { type: 'string', description: 'Shell command to execute in workspace root' },
+                timeout_sec: {
+                  type: 'number',
+                  description: 'Optional idle timeout in seconds (10-600, default 120).',
+                },
               },
               required: ['command'],
             },
@@ -3257,6 +3298,10 @@ export class AgentOrchestrator extends EventEmitter {
             type: 'object',
             properties: {
               command: { type: 'string', description: 'Verification shell command to execute' },
+              timeout_sec: {
+                type: 'number',
+                description: 'Optional idle timeout in seconds (10-600, default 120).',
+              },
             },
             required: ['command'],
           },
@@ -5529,7 +5574,12 @@ export class AgentOrchestrator extends EventEmitter {
           : `Patched ${res.relativePath}`;
       } else if (key === 'run-command') {
         const cmd = String(args.command || args.cmd || '');
-        const res = await runWorkspaceShellCommand(session.workspacePath, cmd, 30000, signal);
+        const rawSec = Number(args.timeout_sec ?? args.timeout);
+        const timeoutMs =
+          Number.isFinite(rawSec) && rawSec > 0
+            ? Math.max(10_000, Math.min(600_000, Math.round(rawSec * 1000)))
+            : 120_000;
+        const res = await runWorkspaceShellCommand(session.workspacePath, cmd, timeoutMs, signal);
         rec.output = `exit ${res.exitCode}\n${res.output}`;
       } else if (key === 'use-skill') {
         const requested = String(args.name || args.skill || resolved.displayName || '').trim();
@@ -5736,7 +5786,7 @@ export class AgentOrchestrator extends EventEmitter {
       } else if (resolved.mcpTool || resolved.sourceKind === 'mcp') {
         rec.output = await this.mcp.callTool(resolved.mcpTool?.namespacedName || toolName, args, signal);
       } else if (resolved.customTool) {
-        const res = await runCustomTool(resolved.customTool, session.workspacePath, args, 30000, signal);
+        const res = await runCustomTool(resolved.customTool, session.workspacePath, args, 120_000, signal);
         rec.output = `exit ${res.exitCode}\n${res.output}`;
       } else {
         throw new Error(
