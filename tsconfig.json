@@ -24,5 +24,13 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "exclude": ["dist", "extensions"]
+  "include": [
+    "server.ts",
+    "server/**/*",
+    "shared/**/*",
+    "src/**/*",
+    "website/**/*",
+    "vite.config.ts"
+  ],
+  "exclude": ["dist", "dist-app", "extensions", "node_modules"]
 }

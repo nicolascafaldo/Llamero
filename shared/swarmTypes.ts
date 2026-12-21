@@ -94,7 +94,7 @@ export interface SwarmAddMemberRequest {
 
 export function isSwarmModelAlias(alias?: string | null): boolean {
   if (!alias) return false;
-  return /\b(?:smolswarm|hydra|swarm|multi[-_ ]?agent)\b|smolswarm|hydra/i.test(alias);
+  return /(?:smolswarm|hydra|\bswarm\b|multi[-_ ]?agent)/i.test(alias);
 }
 
 export function isSwarmCapableModel(
