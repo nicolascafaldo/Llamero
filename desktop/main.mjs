@@ -4,7 +4,7 @@
  * already-running Llamero daemon on the preferred port) and renders the bundled
  * local UI inside a native desktop window with zero browser or internet reliance.
  */
-import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, shell } from 'electron';
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -281,7 +281,57 @@ async function createDesktopWindow(port) {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      spellcheck: true,
     },
+  });
+
+  try {
+    const avail = mainWindow.webContents.session.availableSpellCheckerLanguages || [];
+    const preferred = avail.includes('en-US') ? ['en-US'] : avail.slice(0, 1);
+    if (preferred.length > 0) {
+      mainWindow.webContents.session.setSpellCheckerLanguages(preferred);
+    }
+  } catch {
+    // ignore on platforms without bundled dictionaries
+  }
+
+  mainWindow.webContents.on('context-menu', (_event, params) => {
+    const template = [];
+    if (params.misspelledWord) {
+      if (params.dictionarySuggestions && params.dictionarySuggestions.length > 0) {
+        for (const suggestion of params.dictionarySuggestions.slice(0, 6)) {
+          template.push({
+            label: suggestion,
+            click: () => mainWindow?.webContents.replaceMisspelling(suggestion),
+          });
+        }
+      } else {
+        template.push({ label: 'No spelling suggestions', enabled: false });
+      }
+      template.push({ type: 'separator' });
+      template.push({
+        label: `Add "${params.misspelledWord}" to dictionary`,
+        click: () =>
+          mainWindow?.webContents.session.addWordToSpellCheckerDictionary(params.misspelledWord),
+      });
+      template.push({ type: 'separator' });
+    }
+
+    if (params.isEditable) {
+      template.push(
+        { role: 'cut', enabled: params.editFlags.canCut },
+        { role: 'copy', enabled: params.editFlags.canCopy },
+        { role: 'paste', enabled: params.editFlags.canPaste },
+        { type: 'separator' },
+        { role: 'selectAll', enabled: params.editFlags.canSelectAll }
+      );
+    } else if (params.selectionText && params.selectionText.trim().length > 0) {
+      template.push({ role: 'copy' }, { role: 'selectAll' });
+    }
+
+    if (template.length > 0) {
+      Menu.buildFromTemplate(template).popup({ window: mainWindow || undefined });
+    }
   });
 
   const localOrigin = `http://127.0.0.1:${port}`;

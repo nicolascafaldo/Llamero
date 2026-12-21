@@ -416,7 +416,7 @@ export function SwarmBoardPanel({
           {/* Goal Input */}
           <div className="space-y-1.5">
             <label className="block text-[11px] font-medium text-ink-secondary">Swarm goal</label>
-            <textarea
+            <textarea spellCheck={true}
               rows={4}
               value={goal}
               onChange={(e) => setGoal(e.target.value)}
@@ -634,7 +634,7 @@ export function SwarmBoardPanel({
         onSubmit={handlePost}
         className="border-t border-border-subtle p-2.5 flex items-end gap-2 shrink-0 bg-canvas/40"
       >
-        <textarea
+        <textarea spellCheck={true}
           rows={2}
           value={boardDraft}
           onChange={(e) => setBoardDraft(e.target.value)}

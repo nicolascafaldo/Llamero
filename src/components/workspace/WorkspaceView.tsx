@@ -31,7 +31,11 @@ import {
   RotateCcw,
   Globe,
   Users,
+  Copy,
+  Check,
 } from 'lucide-react';
+import { MarkdownContent } from '../ui/MarkdownContent';
+import { CompactionHandoffCard } from './CompactionHandoffCard';
 import type { DaemonConfig, RuntimeStatus } from '../../../shared/types';
 import type {
   AgentMode,
@@ -807,6 +811,7 @@ export function WorkspaceView({
   }, [activeSession, refreshWorkspace]);
 
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const isActiveBusy =
     activeSession?.status === 'running' ||
     activeSession?.status === 'queued' ||
@@ -1732,61 +1737,13 @@ export function WorkspaceView({
                           )}
                           {visibleMsgs.map((msg) => {
                             if (msg.compacted) {
-                              const meta = msg.compaction;
-                              const triggerLabel =
-                                meta?.trigger === 'auto'
-                                  ? 'Auto-compacted'
-                                  : meta?.trigger === 'overflow_recovery'
-                                    ? 'Overflow auto-compact'
-                                    : 'Compacted';
-                              const methodLabel =
-                                meta?.method === 'llm' ? 'LLM handoff' : 'structured handoff';
                               return (
-                                <div
+                                <CompactionHandoffCard
                                   key={msg.id}
-                                  className={`rounded-sm border border-accent/40 bg-surface/80 px-4 py-3 space-y-2 ${
-                                    msg.compactedIntoId ? 'opacity-60' : ''
-                                  }`}
-                                >
-                                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-ink-muted">
-                                    <span className="flex items-center gap-1.5 text-accent font-medium">
-                                      <Minimize2 className="h-3 w-3 shrink-0" />
-                                      <span>{triggerLabel}</span>
-                                      <span aria-hidden="true" className="text-ink-muted/60">·</span>
-                                      <span className="text-ink-secondary">{methodLabel}</span>
-                                    </span>
-                                    <span className="flex items-center gap-2 tabular-nums">
-                                      {meta && (
-                                        <>
-                                          <span>
-                                            {formatTokenCount(meta.tokensBefore)} → {formatTokenCount(meta.tokensAfter)} tok
-                                          </span>
-                                          <span aria-hidden="true">·</span>
-                                          <span>{meta.summarizedMessageCount} msgs</span>
-                                          {meta.prunedToolOutputCount > 0 && (
-                                            <>
-                                              <span aria-hidden="true">·</span>
-                                              <span>{meta.prunedToolOutputCount} pruned</span>
-                                            </>
-                                          )}
-                                        </>
-                                      )}
-                                      <span>{formatTimestamp(msg.timestamp)}</span>
-                                    </span>
-                                  </div>
-                                  <details open={!msg.compactedIntoId}>
-                                    <summary className="cursor-pointer select-none font-mono text-[11px] text-ink-secondary hover:text-ink">
-                                      {msg.content
-                                        ? 'Active continuation handoff summary (sent to model)'
-                                        : 'Generating structured handoff summary...'}
-                                    </summary>
-                                    {msg.content && (
-                                      <div className="mt-2.5 text-xs text-ink whitespace-pre-wrap leading-relaxed border-t border-border-subtle pt-2.5">
-                                        {msg.content}
-                                      </div>
-                                    )}
-                                  </details>
-                                </div>
+                                  msg={msg}
+                                  formatTokenCount={formatTokenCount}
+                                  formatTimestamp={formatTimestamp}
+                                />
                               );
                             }
 
@@ -1895,6 +1852,27 @@ export function WorkspaceView({
                                           : `${formatTokenCount(msg.usage.inputTokens)} in · ${formatTokenCount(msg.usage.outputTokens)} out`}
                                       </span>
                                     )}
+                                    {msg.role === 'assistant' && msg.content && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          void navigator.clipboard?.writeText(msg.content).then(() => {
+                                            setCopiedMsgId(msg.id);
+                                            window.setTimeout(() => {
+                                              setCopiedMsgId((cur) => (cur === msg.id ? null : cur));
+                                            }, 1600);
+                                          });
+                                        }}
+                                        title="Copy response"
+                                        className="inline-flex items-center gap-1 rounded-xs px-1 py-0.5 text-[10px] text-ink-muted hover:text-ink hover:bg-surface transition-colors cursor-pointer"
+                                      >
+                                        {copiedMsgId === msg.id ? (
+                                          <Check className="h-3 w-3 text-status-ok" />
+                                        ) : (
+                                          <Copy className="h-3 w-3" />
+                                        )}
+                                      </button>
+                                    )}
                                     <span>{formatTimestamp(msg.timestamp)}</span>
                                   </span>
                                 </div>
@@ -1949,11 +1927,14 @@ export function WorkspaceView({
                                   );
                                 })()}
 
-                                {msg.content && (
-                                  <div className="text-sm text-ink whitespace-pre-wrap leading-relaxed">
-                                    {msg.content}
-                                  </div>
-                                )}
+                                {msg.content &&
+                                  (msg.role === 'user' ? (
+                                    <div className="text-sm text-ink whitespace-pre-wrap leading-relaxed">
+                                      {msg.content}
+                                    </div>
+                                  ) : (
+                                    <MarkdownContent content={msg.content} />
+                                  ))}
                               </div>
                             );
                           })}
@@ -2174,6 +2155,8 @@ export function WorkspaceView({
                   <textarea
                     ref={composerRef}
                     rows={2}
+                    spellCheck={true}
+                    autoCapitalize="sentences"
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
                     onKeyDown={(e) => void handleComposerKeyDown(e)}

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { MarkdownContent } from '../ui/MarkdownContent';
 import {
   FileText,
   Folder,
@@ -709,9 +710,7 @@ export function ArtifactsWorkbench({
       {/* WALKTHROUGH TAB */}
       {tab === 'walkthrough' && (
         <div className="flex-1 overflow-y-auto p-4">
-          <pre className="text-xs text-ink-secondary whitespace-pre-wrap leading-relaxed font-sans">
-            {session?.artifacts.walkthroughMarkdown || ''}
-          </pre>
+          <MarkdownContent content={session?.artifacts.walkthroughMarkdown || ''} compact />
         </div>
       )}
     </aside>

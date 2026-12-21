@@ -177,7 +177,7 @@ export function MissionControlView({
           </span>
         </div>
 
-        <textarea
+        <textarea spellCheck={true}
           rows={2}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}

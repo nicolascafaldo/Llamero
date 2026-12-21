@@ -329,7 +329,7 @@ console.log(res.choices[0].message.content);`;
                 <label className="block text-xs font-medium text-ink-secondary mb-1.5">
                   {endpoint === 'embeddings' ? 'Input' : 'Prompt'}
                 </label>
-                <textarea
+                <textarea spellCheck={true}
                   rows={3}
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}

@@ -456,31 +456,32 @@ function toSnakeToolName(raw: string): string {
 
 const DEFAULT_BASE_CONTEXT_FALLBACK = 32768;
 
-const OPENCODE_COMPACTION_SYSTEM_PROMPT = `You are a coding-session context compaction specialist. Your sole job is to produce a dense, high-signal continuation handoff summary so the next agent turn can seamlessly resume work with zero loss of critical context.
+const LLAMERO_COMPACTION_SYSTEM_PROMPT = `You are Llamero's context compaction specialist. Produce a clean, scannable, high-signal continuation handoff so the next turn resumes seamlessly with zero context loss.
 
 Rules:
-- Do NOT call any tools and do NOT answer the user's pending request directly — ONLY write the structured handoff summary.
-- Be precise: preserve exact file paths, function/type names, CLI commands, error messages, user preferences, and architectural decisions.
-- Omit verbose raw file dumps or repetitive logs; keep only verified facts needed to continue cleanly.
+- Do NOT call any tools, do NOT add conversational preamble or sign-off, and do NOT answer the pending request — ONLY output the structured markdown handoff.
+- Use concise bullet points (\`-\`) under each heading and wrap file paths, commands, and symbols in backticks.
+- Preserve exact file paths, function/type names, CLI commands, error messages, user preferences, and verified architectural decisions.
+- Omit raw file dumps, repetitive logs, and empty/placeholder sections.
 
 Use this exact markdown structure:
 ## Goal
-What the user is trying to accomplish, plus key constraints and preferences.
+- Concise statement of what the user is accomplishing, plus active constraints/preferences.
 
 ## Instructions & Constraints
-Important workspace rules, AGENTS.md requirements, or explicit user constraints to keep following.
+- Workspace rules, AGENTS.md requirements, or explicit user constraints to keep following.
 
 ## Discoveries & Decisions
-Verified findings from inspecting code, root causes identified, and design decisions already made.
+- Verified findings from inspecting code, root causes identified, and design decisions already made.
 
 ## Accomplished
-Completed edits (with exact file paths), created files, and verification results.
+- Completed edits (with exact file paths), created files, and verification results.
 
 ## Relevant Files & Symbols
-Exact file paths and key symbols needed for the next steps.
+- Exact file paths and key symbols needed for the next steps.
 
 ## Remaining Work & Next Step
-The exact next action to execute and any open checklist items or unresolved errors.`;
+- Exact next action to execute, open checklist items, or unresolved errors.`;
 
 /**
  * Structure-aware BPE token estimator calibrated for Qwen, Llama 3, DeepSeek, and Gemma tokenizers.
@@ -1786,6 +1787,7 @@ export class AgentOrchestrator extends EventEmitter {
       );
     }
 
+    const seenTools = new Set<string>();
     const toolSummaryLines: string[] = [];
     for (const m of assistantMsgs) {
       for (const tc of m.toolCalls || []) {
@@ -1793,17 +1795,20 @@ export class AgentOrchestrator extends EventEmitter {
           .map((v) => (typeof v === 'string' ? v : ''))
           .filter(Boolean)
           .join(', ')
-          .slice(0, 120);
-        toolSummaryLines.push(
-          `- \`${tc.displayName || tc.name}\`${argPreview ? ` (${argPreview})` : ''}: ${tc.status}`
-        );
+          .replace(/\s+/g, ' ')
+          .slice(0, 100);
+        const line = `- \`${tc.displayName || tc.name}\`${argPreview ? ` — \`${argPreview}\`` : ''} (${tc.status})`;
+        if (!seenTools.has(line)) {
+          seenTools.add(line);
+          toolSummaryLines.push(line);
+        }
       }
     }
 
     const recentAssistantNotes = assistantMsgs
       .filter((m) => m.content.trim())
       .slice(-3)
-      .map((m) => `- ${m.content.replace(/\s+/g, ' ').trim().slice(0, 260)}`);
+      .map((m) => `- ${m.content.replace(/\s+/g, ' ').trim().slice(0, 240)}`);
 
     const taskLines = session.artifacts.taskItems.map((t) => `- [${t.status}] ${t.label}`);
     const openTasks = session.artifacts.taskItems.filter((t) => t.status !== 'done');
@@ -1818,7 +1823,17 @@ export class AgentOrchestrator extends EventEmitter {
     }
 
     if (priorSummary) {
-      sections.push('', '## Discoveries & Decisions', priorSummary.slice(0, 1400));
+      // Flatten any nested `##` headings from earlier handoffs into bold inline labels so the card stays clean
+      const flattenedPrior = priorSummary
+        .slice(0, 1400)
+        .split('\n')
+        .map((l) => {
+          const h = l.match(/^\s*#{1,3}\s+(.+)$/);
+          return h ? `- **${h[1].trim()}**` : l;
+        })
+        .join('\n')
+        .trim();
+      sections.push('', '## Discoveries & Decisions', flattenedPrior);
     } else if (recentAssistantNotes.length > 0) {
       sections.push('', '## Discoveries & Decisions', ...recentAssistantNotes);
     }
@@ -1827,15 +1842,16 @@ export class AgentOrchestrator extends EventEmitter {
       '',
       '## Accomplished',
       ...(toolSummaryLines.length > 0
-        ? toolSummaryLines.slice(-14)
+        ? toolSummaryLines.slice(-12)
         : ['- Conversation turns summarized without file mutations.'])
     );
 
     if (session.touchedFiles.length > 0) {
+      const uniqueFiles = Array.from(new Set(session.touchedFiles));
       sections.push(
         '',
         '## Relevant Files & Symbols',
-        ...session.touchedFiles.map((f) => `- \`${f}\``)
+        ...uniqueFiles.map((f) => `- \`${f}\``)
       );
     }
 
@@ -2072,7 +2088,7 @@ export class AgentOrchestrator extends EventEmitter {
           customInstructions
         );
         const compactionMessages = [
-          { role: 'system', content: OPENCODE_COMPACTION_SYSTEM_PROMPT },
+          { role: 'system', content: LLAMERO_COMPACTION_SYSTEM_PROMPT },
           { role: 'user', content: transcript },
         ];
         const maxSummaryTokens = Math.min(2048, Math.max(512, Math.floor(budget.maxContextTokens * 0.2)));
