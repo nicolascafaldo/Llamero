@@ -564,3 +564,6 @@ export interface QuestionAnswerPayload {
   answers: QuestionAnswerItem[];
   skipped?: boolean;
 }
+
+/** Auto-compaction fires when the active window reaches this fraction of the model's per-slot context. */
+export const AUTO_COMPACT_CONTEXT_RATIO = 1 / 3;

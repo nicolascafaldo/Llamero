@@ -20,6 +20,7 @@ import {
   type QuestionAnswerPayload,
   type ReviewComment,
   type SessionContextBudget,
+  AUTO_COMPACT_CONTEXT_RATIO,
   type TaskChecklistItem,
   type ToolCallRecord,
   type ToolSourceKind,
@@ -1131,7 +1132,7 @@ export class AgentOrchestrator extends EventEmitter {
       const outputReserve = Math.min(16384, Math.max(2048, Math.floor(maxContextTokens * 0.15)));
       const autoCompactThresholdTokens = Math.max(
         1024,
-        Math.min(Math.floor(maxContextTokens * 0.8), maxContextTokens - outputReserve)
+        Math.min(Math.floor(maxContextTokens * AUTO_COMPACT_CONTEXT_RATIO), maxContextTokens - outputReserve)
       );
       return {
         maxContextTokens,
@@ -1176,7 +1177,7 @@ export class AgentOrchestrator extends EventEmitter {
       const outputReserve = Math.min(8192, Math.max(1024, Math.floor(effectiveMax * 0.15)));
       const autoCompactThresholdTokens = Math.max(
         1024,
-        Math.min(Math.floor(effectiveMax * 0.8), effectiveMax - outputReserve)
+        Math.min(Math.floor(effectiveMax * AUTO_COMPACT_CONTEXT_RATIO), effectiveMax - outputReserve)
       );
       return {
         maxContextTokens: effectiveMax,
@@ -1214,12 +1215,8 @@ export class AgentOrchestrator extends EventEmitter {
     const source: ContextSourceKind =
       hasProbedRuntime || rawBasePerSlot !== null ? 'base_model' : 'fallback';
     const outputReserve = Math.min(8192, Math.max(1024, Math.floor(maxContextTokens * 0.15)));
-    const rawThreshold = Math.min(
-      Math.floor(maxContextTokens * 0.78),
-      maxContextTokens - outputReserve
-    );
-    // Compact at ~78% of the real per-slot window. (A former hard 32K cap made huge-context models such as
-    // 262K/1M Qwen compact at ~3-12% of their window.)
+    const rawThreshold = Math.min(Math.floor(maxContextTokens * AUTO_COMPACT_CONTEXT_RATIO), maxContextTokens - outputReserve);
+    // Compact at 1/3 of the real per-slot window (proportional to the model's own context, no fixed token cap).
     const autoCompactThresholdTokens = Math.max(1024, rawThreshold);
 
     return {

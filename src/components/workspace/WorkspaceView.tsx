@@ -37,6 +37,7 @@ import {
 import { MarkdownContent } from '../ui/MarkdownContent';
 import { CompactionHandoffCard } from './CompactionHandoffCard';
 import type { DaemonConfig, HostTelemetrySnapshot, RuntimeStatus } from '../../../shared/types';
+import { AUTO_COMPACT_CONTEXT_RATIO } from '../../../shared/harnessTypes';
 import type {
   AgentMode,
   AgentSession,
@@ -968,7 +969,7 @@ export function WorkspaceView({
     if (activeRemoteModel && activeRemoteModel.ctxSize > 0) {
       const maxCtx = activeRemoteModel.ctxSize;
       const reserve = Math.min(16384, Math.max(2048, Math.floor(maxCtx * 0.15)));
-      const threshold = Math.max(1024, Math.min(Math.floor(maxCtx * 0.8), maxCtx - reserve));
+      const threshold = Math.max(1024, Math.min(Math.floor(maxCtx * AUTO_COMPACT_CONTEXT_RATIO), maxCtx - reserve));
       return {
         maxContextTokens: maxCtx,
         baseModelContextTokens: maxCtx,
@@ -1007,7 +1008,7 @@ export function WorkspaceView({
         parallelSlots > 1 ? Math.max(1024, Math.floor(configuredCtx / parallelSlots)) : configuredCtx;
       const effectiveMax = runtimeCtx && runtimeCtx < perSlot ? runtimeCtx : perSlot;
       const reserve = Math.min(8192, Math.max(1024, Math.floor(effectiveMax * 0.15)));
-      const threshold = Math.max(1024, Math.min(Math.floor(effectiveMax * 0.8), effectiveMax - reserve));
+      const threshold = Math.max(1024, Math.min(Math.floor(effectiveMax * AUTO_COMPACT_CONTEXT_RATIO), effectiveMax - reserve));
       return {
         maxContextTokens: effectiveMax,
         baseModelContextTokens: baseCtx,
@@ -1028,7 +1029,7 @@ export function WorkspaceView({
         : null);
     const detectedBase = baseCtx || runtimeCtx || null;
     const maxCtx = rawPerSlot && rawPerSlot >= 256 ? rawPerSlot : 32768;
-    const threshold = Math.max(1024, Math.floor(maxCtx * 0.78));
+    const threshold = Math.max(1024, Math.floor(maxCtx * AUTO_COMPACT_CONTEXT_RATIO));
     return {
       maxContextTokens: maxCtx,
       baseModelContextTokens: detectedBase,
