@@ -117,7 +117,10 @@ function estimateKvGb(
   const avgFactor = (quantFactor(cacheTypeK) + quantFactor(cacheTypeV)) / 2;
   // Rough GQA KV footprint: ~0.045 GB per 1K tokens for a ~20GB (32B Q4) model, scaling sub-linearly with size
   const baseGbPer1k = Math.max(0.012, Math.min(0.12, 0.015 + modelSizeGb * 0.0018));
-  return Number(((ctxSize / 1024) * Math.max(1, parallel) * baseGbPer1k * avgFactor).toFixed(2));
+  // `ctxSize` is the TOTAL llama-server `-c` (shared across `-np` slots), so KV memory scales with it directly;
+  // `parallel` is intentionally NOT a multiplier here (callers pass total = perSlot * parallel).
+  void parallel;
+  return Number(((ctxSize / 1024) * baseGbPer1k * avgFactor).toFixed(2));
 }
 
 export function computeAutoTuneRecommendation(
@@ -182,10 +185,11 @@ export function computeAutoTuneRecommendation(
 
       const candidates = [131072, 65536, 32768, 16384, 8192, 4096];
       ctxSize = 4096;
+      // Candidates are PER-SLOT contexts (what the agent actually gets to work with); `-c` is per-slot * parallel
       for (const c of candidates) {
-        const kv = estimateKvGb(estimatedModelGb, c, parallel, cacheTypeK, cacheTypeV);
+        const kv = estimateKvGb(estimatedModelGb, c * parallel, parallel, cacheTypeK, cacheTypeV);
         if (kv <= vramAfterWeights * 0.85) {
-          ctxSize = c;
+          ctxSize = c * parallel;
           break;
         }
       }
@@ -193,7 +197,7 @@ export function computeAutoTuneRecommendation(
         `Detected ${detectedGpuName} (${totalVramGb} GB VRAM). Full GPU offload (-ngl 999) fits with ${vramAfterWeights.toFixed(1)} GB headroom for KV cache.`
       );
       reasoning.push(
-        `Selected ctx-size=${ctxSize.toLocaleString()} with Flash Attention + ${cacheTypeK}/${cacheTypeV} KV quantization (parallel=${parallel}).`
+        `Selected ctx-size=${ctxSize.toLocaleString()}${parallel > 1 ? ` (${(ctxSize / parallel).toLocaleString()} per slot)` : ''} with Flash Attention + ${cacheTypeK}/${cacheTypeV} KV quantization (parallel=${parallel}).`
       );
     } else {
       fitStatus = 'partial-gpu';
@@ -203,7 +207,7 @@ export function computeAutoTuneRecommendation(
       cacheTypeV = 'q8_0';
       batchSize = 1024;
       ubatchSize = 256;
-      ctxSize = usableRamGb >= 24 ? 32768 : usableRamGb >= 12 ? 16384 : 8192;
+      ctxSize = (usableRamGb >= 24 ? 32768 : usableRamGb >= 12 ? 16384 : 8192) * parallel;
       reasoning.push(
         `Model (~${estimatedModelGb} GB) exceeds ${totalVramGb} GB VRAM. Recommended partial GPU offload (-ngl ${ngl}) spilling remaining layers to ${hostInfo.totalMemGb} GB system RAM.`
       );
@@ -213,7 +217,7 @@ export function computeAutoTuneRecommendation(
     ngl = 0;
     cacheTypeK = 'q8_0';
     cacheTypeV = 'q8_0';
-    ctxSize = usableRamGb - estimatedModelGb >= 12 ? 32768 : usableRamGb - estimatedModelGb >= 6 ? 16384 : 8192;
+    ctxSize = (usableRamGb - estimatedModelGb >= 12 ? 32768 : usableRamGb - estimatedModelGb >= 6 ? 16384 : 8192) * parallel;
     reasoning.push(
       `No dedicated GPU VRAM detected; tuned for CPU execution (${hostInfo.cpuCount} threads, ${hostInfo.totalMemGb} GB RAM).`
     );

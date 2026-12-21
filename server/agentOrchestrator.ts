@@ -1218,10 +1218,9 @@ export class AgentOrchestrator extends EventEmitter {
       Math.floor(maxContextTokens * 0.78),
       maxContextTokens - outputReserve
     );
-    const autoCompactThresholdTokens = Math.max(
-      1024,
-      maxContextTokens > 40960 ? Math.min(rawThreshold, 32768) : rawThreshold
-    );
+    // Compact at ~78% of the real per-slot window. (A former hard 32K cap made huge-context models such as
+    // 262K/1M Qwen compact at ~3-12% of their window.)
+    const autoCompactThresholdTokens = Math.max(1024, rawThreshold);
 
     return {
       maxContextTokens,
