@@ -1,0 +1,69 @@
+# vkpool Gameplan — Linux Vulkan Multi-GPU Unified VRAM Pool
+
+> Goal: Pool 2× 16 GiB Linux Vulkan GPUs (e.g. AMD `gfx803` / RADV + 256 GiB system RAM) into one unified 32 GiB virtual GPU for AI inference and general Vulkan compute — **without cutting performance** and **without coupling to Llamero**.
+
+---
+
+## Core Performance Invariants
+
+1. **Never migrate model weights across PCIe**: Weight tensors stay pinned on their home GPU; compute dispatches follow the weights (`DispatchRouter` 10× weight gravity).
+2. **Minimize PCIe crossings to once per forward pass**: Sequential watermark placement (`PlacementPlanner`, default `0.90`) fills GPU 0 with layers `0..N/2` and GPU 1 with layers `N/2+1..N`, so only small activation tensors (KiB–MiB) cross PCIe at the GPU 0 → GPU 1 boundary.
+3. **Overlap PCIe transfers when crossing GPUs**: Use `dma-buf` P2P (`VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf`) when hardware/RADV supports it, and automatically fall back to a pre-allocated, persistently mapped, pipelined host-RAM staging ring on dedicated `VK_QUEUE_TRANSFER_BIT` DMA queues.
+4. **Application-agnostic isolation**: `packages/vkpool/` has zero imports from Llamero and can be split into its own Git repository at any time.
+
+---
+
+## Milestone Checklist
+
+### Phase 1 — Core Engine & Foundation *(Completed)*
+- [x] Standalone CMake C++20 project (`packages/vkpool/CMakeLists.txt`) with C99 ABI (`include/vkpool/vkpool.h`)
+- [x] `DeviceManager`: discrete Linux GPU discovery, AMD `gfx803` safe allocation caps, dedicated compute + transfer queues, `VKPOOL_SIMULATE_MULTI_GPU` mode
+- [x] `PlacementPlanner`: sequential watermark placement (2×16 GiB → 32 GiB) + pinned host-RAM overflow tier
+- [x] `DispatchRouter`: weight-pinned residency scoring (10× weight gravity)
+- [x] `TransferEngine`: pipelined persistently-mapped host-RAM staging ring + bandwidth telemetry
+- [x] `PoolEngine` + `vkpool-cli` (`info`, `bench`, `run -- <cmd>`)
+- [x] Transparent Khronos Vulkan Layer (`libVkLayer_vkpool.so`) synthesizing 1 unified `VkPhysicalDevice`, summed `DEVICE_LOCAL` VRAM & `VK_EXT_memory_budget`, and multi-GPU `vkAllocateMemory` / `vkBindBufferMemory`
+
+### Phase 2 — `dma-buf` P2P Zero-Copy Fast Path in `TransferEngine` *(Completed)*
+- [x] Resolve `vkGetMemoryFdKHR` dynamically per device when `VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf` are enabled
+- [x] Implement `try_copy_dmabuf_p2p(src_device, src_buffer, dst_device, dst_buffer, size)`:
+  - Export peer-accessible `dma-buf` fd from `src_device` staging/source buffer
+  - Import `dma-buf` fd directly into `dst_device` via `VkImportMemoryFdInfoKHR`
+  - Execute single-hop GPU DMA copy into `dst_buffer` and increment `dmabuf_p2p_transfers`
+- [x] Automatically detect unsupported P2P topologies (e.g. non-ACS PCIe root complex, `gfx803` BAR limits, software Vulkan) and cache fallback to the pipelined pinned host-RAM staging ring without failing or retrying per transfer
+- [x] Verify both P2P-enabled (`VKPOOL_DMABUF_P2P=1`) and host-staged (`VKPOOL_DMABUF_P2P=0`) paths in unit/integration tests
+
+### Phase 3 — Transparent Command-Buffer Compute & Copy Interception in `libVkLayer_vkpool.so` *(Completed)*
+- [x] Intercept shader/pipeline/descriptor lifecycle:
+  - `vkCreateShaderModule` / `vkDestroyShaderModule` (retain SPIR-V words for secondary GPU mirroring)
+  - `vkCreateDescriptorSetLayout` / `vkDestroyDescriptorSetLayout`
+  - `vkCreatePipelineLayout` / `vkDestroyPipelineLayout`
+  - `vkCreateComputePipelines` / `vkDestroyPipeline`
+  - `vkAllocateDescriptorSets` / `vkUpdateDescriptorSets` (track buffer bindings per descriptor set)
+- [x] Intercept command buffer recording & submission:
+  - `vkAllocateCommandBuffers`, `vkFreeCommandBuffers`, `vkBeginCommandBuffer`, `vkResetCommandBuffer`, `vkEndCommandBuffer`
+  - `vkCmdBindPipeline`, `vkCmdBindDescriptorSets`, `vkCmdPushConstants`, `vkCmdDispatch`, `vkCmdCopyBuffer`
+  - `vkQueueSubmit` (zero-overhead passthrough when purely local to GPU 0; automatic `DispatchRouter` + `TransferEngine` replay when touching GPU 1..N-1 buffers!)
+- [x] Upgrade `test_layer_e2e` to execute a real 2-layer SPIR-V compute workload using **only standard unmodified Vulkan API calls** across GPU 0 and GPU 1 and verify exact floating-point output
+
+### Phase 4 — Opt-In Llamero Integration Toggle (Zero Coupling) *(Completed)*
+- [x] Inspect Llamero's backend/server launch path (`server/lifecycle.ts`, `shared/types.ts`, `server/configStore.ts`)
+- [x] Add optional `vulkanGpuPool` toggle (`models.yaml` / Settings UI / `LLAMERO_USE_VKPOOL=1`) that injects `VK_LAYER_PATH` + `VK_INSTANCE_LAYERS=VK_LAYER_VKPOOL_unified_vram` when launching `llama-server` if `packages/vkpool/build/VkLayer_vkpool.json` is built
+- [x] Keep `packages/vkpool/` 100% independent of Llamero (zero references or imports back to Llamero)
+
+### Phase 5 — Real Hardware Validation Checklist (Dual `gfx803` Linux Box)
+- [ ] Run `./packages/vkpool/build/vkpool-cli info` on the dual 16 GiB `gfx803` host and confirm both cards + 32 GiB combined VRAM
+- [ ] Run `./packages/vkpool/build/vkpool-cli bench 64` to measure PCIe cross-GPU staging vs `dma-buf` P2P bandwidth
+- [ ] Run `./packages/vkpool/build/vkpool-cli run -- llama-server -m <24B-32B-Q4.gguf> -ngl 99` and verify full-layer offload across both 16 GiB cards without OOM
+
+---
+
+## Verification Commands
+
+```bash
+cmake -S packages/vkpool -B packages/vkpool/build -DCMAKE_BUILD_TYPE=Release
+cmake --build packages/vkpool/build -j
+ctest --test-dir packages/vkpool/build --timeout 15 --output-on-failure -V
+VKPOOL_SIMULATE_MULTI_GPU=2 ./packages/vkpool/build/vkpool-cli info
+VKPOOL_SIMULATE_MULTI_GPU=2 ./packages/vkpool/build/vkpool-cli run -- vulkaninfo --summary
+```

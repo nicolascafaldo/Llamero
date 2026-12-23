@@ -460,6 +460,25 @@ export function SettingsView({
               </div>
             </div>
 
+            <div className="pt-3 border-t border-border-subtle flex items-center justify-between gap-4">
+              <div>
+                <div className="text-xs font-medium text-ink">
+                  Vulkan Multi-GPU Unified VRAM Pool (vkpool)
+                </div>
+                <div className="text-[11px] text-ink-muted mt-0.5">
+                  Pool multiple Linux Vulkan GPUs (e.g. 2x16 GiB → 32 GiB) via the standalone{' '}
+                  <code className="font-mono">VK_LAYER_VKPOOL_unified_vram</code> layer.
+                </div>
+              </div>
+              <PillSwitch
+                checked={Boolean(config.vulkanGpuPool)}
+                onChange={(next) => {
+                  void onUpdateSettings({ vulkanGpuPool: next });
+                }}
+                ariaLabel="Enable Vulkan Multi-GPU Unified VRAM Pool"
+              />
+            </div>
+
             {backendBuild?.restartRequired && (
               <div className="rounded-sm border border-status-ok/40 bg-status-ok/10 px-3 py-2 text-xs text-status-ok flex items-center justify-between gap-3">
                 <span>

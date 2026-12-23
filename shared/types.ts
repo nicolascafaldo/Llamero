@@ -115,6 +115,7 @@ export interface DaemonConfig {
   gracefulStopTimeoutMs: number;
   executionMode: ExecutionMode;
   ggufSecurityScan: boolean;
+  vulkanGpuPool?: boolean;
   models: Record<string, ModelEntry>;
 }
 

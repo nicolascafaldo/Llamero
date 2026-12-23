@@ -89,6 +89,7 @@ export function createDefaultConfig(): DaemonConfig {
     gracefulStopTimeoutMs: 5000,
     executionMode: 'auto',
     ggufSecurityScan: false,
+    vulkanGpuPool: process.env.LLAMERO_USE_VKPOOL === '1',
     models: {},
   };
 }
@@ -337,6 +338,10 @@ export function normalizeConfig(parsed: Partial<DaemonConfig>): DaemonConfig {
         : defaults.gracefulStopTimeoutMs,
     executionMode,
     ggufSecurityScan: Boolean(parsed.ggufSecurityScan),
+    vulkanGpuPool:
+      typeof parsed.vulkanGpuPool === 'boolean'
+        ? parsed.vulkanGpuPool
+        : Boolean(defaults.vulkanGpuPool),
     models,
   };
 }

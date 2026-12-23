@@ -1,0 +1,20 @@
+{
+    "file_format_version": "1.1.2",
+    "layer": {
+        "name": "VK_LAYER_VKPOOL_unified_vram",
+        "type": "GLOBAL",
+        "library_path": "@VKPOOL_LAYER_LIB_PATH@",
+        "api_version": "1.3.275",
+        "implementation_version": "1",
+        "description": "vkpool transparent multi-GPU unified VRAM pooling layer for Linux Vulkan compute",
+        "functions": {
+            "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+        },
+        "enable_environment": {
+            "VKPOOL_ENABLE": "1"
+        },
+        "disable_environment": {
+            "VKPOOL_DISABLE": "1"
+        }
+    }
+}

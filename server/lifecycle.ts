@@ -718,10 +718,39 @@ export class LlamaLifecycleManager extends EventEmitter {
 
     let child: ChildProcess;
     if (mode === 'live') {
+      const childEnv: NodeJS.ProcessEnv = { ...getEnrichedEnv() };
+      const useVkPool = Boolean(this.config.vulkanGpuPool) || process.env.LLAMERO_USE_VKPOOL === '1';
+      if (useVkPool && process.platform === 'linux') {
+        const candidateDir =
+          process.env.VKPOOL_LAYER_DIR?.trim() ||
+          path.resolve(process.cwd(), 'packages/vkpool/build');
+        const manifestPath = path.join(candidateDir, 'VkLayer_vkpool.json');
+        if (fs.existsSync(manifestPath)) {
+          childEnv.VK_LAYER_PATH = childEnv.VK_LAYER_PATH
+            ? `${candidateDir}:${childEnv.VK_LAYER_PATH}`
+            : candidateDir;
+          const layerName = 'VK_LAYER_VKPOOL_unified_vram';
+          childEnv.VK_INSTANCE_LAYERS = childEnv.VK_INSTANCE_LAYERS
+            ? `${layerName}:${childEnv.VK_INSTANCE_LAYERS}`
+            : layerName;
+          childEnv.VKPOOL_ENABLE = '1';
+          this.addLog(
+            'lifecycle',
+            'info',
+            `Vulkan Multi-GPU Pool enabled via standalone layer (${manifestPath}).`
+          );
+        } else {
+          this.addLog(
+            'lifecycle',
+            'warn',
+            `Vulkan Multi-GPU Pool is enabled, but ${manifestPath} was not found. Build packages/vkpool first.`
+          );
+        }
+      }
       child = spawn(built.bin, built.args, {
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: getEnrichedEnv(),
+        env: childEnv,
       });
     } else {
       // Spawn the real local HTTP harness process with the exact llama-server flags
