@@ -105,40 +105,10 @@ export const BUNDLED_MCP_SERVERS = [
     summary: 'Deterministic engineering and CAD-adjacent manufacturing computation engine.',
   },
   {
-    id: 'plugin-validators',
-    transport: 'local · python3',
-    scope: 'Assurance',
-    summary: 'Validates SKILL.md frontmatter, plugin manifests, and extension structure.',
-  },
-  {
     id: 'private-mcp-tunnel',
     transport: 'local · python3',
     scope: 'Utilities',
     summary: 'Tunnel preflight checks and user-confirmed private MCP bridge management.',
-  },
-  {
-    id: 'swarm',
-    transport: 'local · node',
-    scope: 'Orchestration',
-    summary: 'Multi-agent swarm runtime bridge for coordinated parallel workspace sessions.',
-  },
-  {
-    id: 'system-skills',
-    transport: 'local · python3',
-    scope: 'Core',
-    summary: 'Cleanroom codex utilities and structured skill lookup runtime.',
-  },
-  {
-    id: 'comfyui',
-    transport: 'local · python3',
-    scope: 'Media',
-    summary: 'Local ComfyUI workflow dispatch for on-device image generation pipelines.',
-  },
-  {
-    id: 'firebase',
-    transport: 'local · cli',
-    scope: 'Utilities',
-    summary: 'Local Firebase CLI MCP bridge with extended catalog and execution timeouts.',
   },
   {
     id: 'github',

@@ -1,0 +1,1090 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Downloads — Llamero</title>
+    <meta
+      name="description"
+      content="Download Llamero standalone releases, the Fedora 45 / Linux GPU setup script, and starter YAML/JSONC manifests with SHA-256 verification."
+    />
+    <meta property="og:title" content="Downloads — Llamero" />
+    <meta
+      property="og:description"
+      content="Self-contained Llamero release archive, GPU build script, and SHA-256 verification manifests."
+    />
+    <meta property="og:type" content="website" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg-canvas: #101215;
+        --bg-surface: #171a1f;
+        --bg-elevated: #20242b;
+        --bg-code: #0b0d10;
+        --border-subtle: #272c35;
+        --border-strong: #3b4250;
+        --text-primary: #f8fafc;
+        --text-secondary: #cbd5e1;
+        --text-muted: #8b95a5;
+        --accent: #e63946;
+        --accent-hover: #cf2e3b;
+        --accent-ink: #ffffff;
+        --accent-secondary: #3b82f6;
+        --status-ok: #4ade80;
+        --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+        --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+        --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+        background: var(--bg-canvas);
+        color: var(--text-primary);
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        font-family: var(--font-sans);
+        font-size: 15px;
+        line-height: 1.65;
+        letter-spacing: 0.01em;
+        background: var(--bg-canvas);
+        color: var(--text-primary);
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+
+      button,
+      input {
+        font: inherit;
+        color: inherit;
+      }
+
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      .container {
+        width: 100%;
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 0 24px;
+      }
+
+      /* Top Bar Contract: Single Row, 3 Zones */
+      header.topbar {
+        position: sticky;
+        top: 0;
+        z-index: 40;
+        background: rgba(16, 18, 21, 0.94);
+        backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--border-subtle);
+      }
+
+      .topbar-inner {
+        height: 60px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 32px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: 18px;
+        letter-spacing: -0.02em;
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 28px;
+        font-size: 14px;
+        font-weight: 500;
+      }
+
+      .nav-links a {
+        color: var(--text-muted);
+        white-space: nowrap;
+        flex-shrink: 0;
+        padding: 4px 0;
+        border-bottom: 2px solid transparent;
+        transition: color 160ms ease, border-color 160ms ease;
+      }
+
+      .nav-links a:hover,
+      .nav-links a.active {
+        color: var(--text-primary);
+      }
+
+      .nav-links a.active {
+        border-bottom-color: var(--accent);
+      }
+
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        padding: 10px 20px;
+        min-height: 40px;
+        background: var(--accent);
+        color: var(--accent-ink);
+        border: 1px solid var(--accent);
+        font-size: 14px;
+        font-weight: 600;
+        white-space: nowrap;
+        flex-shrink: 0;
+        cursor: pointer;
+        transition: background 160ms ease, transform 160ms ease;
+      }
+
+      .btn-primary:hover {
+        background: var(--accent-hover);
+      }
+
+      .btn-secondary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        padding: 9px 18px;
+        min-height: 40px;
+        background: transparent;
+        color: var(--text-primary);
+        border: 1px solid var(--border-strong);
+        font-size: 13px;
+        font-weight: 500;
+        white-space: nowrap;
+        flex-shrink: 0;
+        cursor: pointer;
+        transition: border-color 160ms ease, color 160ms ease;
+      }
+
+      .btn-secondary:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+
+      main {
+        padding: 64px 0 96px;
+      }
+
+      .section + .section {
+        margin-top: 72px;
+      }
+
+      .meta-line {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--text-muted);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        font-variant-numeric: tabular-nums;
+      }
+
+      h1,
+      h2,
+      h3 {
+        font-family: var(--font-display);
+        margin: 0;
+        letter-spacing: -0.025em;
+        text-wrap: balance;
+      }
+
+      h1 {
+        font-size: clamp(2.25rem, 4vw, 3.5rem);
+        line-height: 1.08;
+        max-width: 22ch;
+        margin-top: 14px;
+      }
+
+      h2 {
+        font-size: clamp(1.5rem, 2.4vw, 2rem);
+        line-height: 1.2;
+      }
+
+      h3 {
+        font-size: 18px;
+        line-height: 1.3;
+      }
+
+      .lead {
+        margin-top: 16px;
+        max-width: 68ch;
+        font-size: 16px;
+        color: var(--text-secondary);
+      }
+
+      .grid-12 {
+        display: grid;
+        grid-template-columns: repeat(12, minmax(0, 1fr));
+        gap: 24px;
+      }
+
+      .col-7 {
+        grid-column: span 7;
+      }
+
+      .col-5 {
+        grid-column: span 5;
+      }
+
+      .col-6 {
+        grid-column: span 6;
+      }
+
+      .card {
+        background: var(--bg-surface);
+        border: 1px solid var(--border-subtle);
+        padding: 28px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 24px;
+      }
+
+      .card-footer {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        padding-top: 18px;
+        border-top: 1px solid var(--border-subtle);
+      }
+
+      .hash-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 14px;
+        background: var(--bg-code);
+        border: 1px solid var(--border-subtle);
+      }
+
+      .hash-label {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--text-muted);
+      }
+
+      .hash-value {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--text-primary);
+        word-break: break-all;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .copy-btn {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        padding: 7px 12px;
+        min-height: 36px;
+        background: transparent;
+        border: 1px solid var(--border-subtle);
+        color: var(--text-secondary);
+        white-space: nowrap;
+        flex-shrink: 0;
+        cursor: pointer;
+        transition: border-color 150ms ease, color 150ms ease;
+      }
+
+      .copy-btn:hover {
+        border-color: var(--border-strong);
+        color: var(--text-primary);
+      }
+
+      .copy-btn.copied {
+        border-color: var(--status-ok);
+        color: var(--status-ok);
+      }
+
+      .section-header {
+        padding-bottom: 18px;
+        border-bottom: 1px solid var(--border-subtle);
+        margin-bottom: 28px;
+      }
+
+      .backend-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+        margin-top: 10px;
+      }
+
+      .backend-btn {
+        text-align: left;
+        padding: 10px 14px;
+        min-height: 40px;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-subtle);
+        color: var(--text-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        cursor: pointer;
+        transition: border-color 150ms ease, color 150ms ease, background 150ms ease;
+      }
+
+      .backend-btn:hover {
+        border-color: var(--border-strong);
+        color: var(--text-primary);
+      }
+
+      .backend-btn.active {
+        background: var(--bg-elevated);
+        border-color: var(--accent);
+        color: var(--text-primary);
+        font-weight: 600;
+      }
+
+      .option-group {
+        margin-top: 22px;
+        padding-top: 18px;
+        border-top: 1px solid var(--border-subtle);
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .check-label {
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+        font-size: 13px;
+        color: var(--text-secondary);
+        cursor: pointer;
+      }
+
+      .check-label input {
+        margin-top: 3px;
+        accent-color: var(--accent);
+      }
+
+      .check-label strong {
+        display: block;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--text-primary);
+      }
+
+      .field-label {
+        display: block;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--text-muted);
+        margin-bottom: 6px;
+      }
+
+      .text-input {
+        width: 100%;
+        padding: 9px 12px;
+        min-height: 40px;
+        background: var(--bg-code);
+        border: 1px solid var(--border-subtle);
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--text-primary);
+      }
+
+      .text-input:focus {
+        border-color: var(--accent);
+        outline: none;
+      }
+
+      .code-box {
+        background: var(--bg-code);
+        border: 1px solid var(--border-subtle);
+      }
+
+      .code-box-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--border-subtle);
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+
+      .code-box pre {
+        margin: 0;
+        padding: 16px;
+        overflow-x: auto;
+        font-family: var(--font-mono);
+        font-size: 13px;
+        line-height: 1.6;
+        color: var(--text-primary);
+      }
+
+      .manifest-list {
+        background: var(--bg-surface);
+        border: 1px solid var(--border-subtle);
+      }
+
+      .manifest-item {
+        padding: 18px 20px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      .manifest-item + .manifest-item {
+        border-top: 1px solid var(--border-subtle);
+      }
+
+      .manifest-name {
+        font-family: var(--font-mono);
+        font-size: 14px;
+        font-weight: 600;
+      }
+
+      .manifest-desc {
+        font-size: 13px;
+        color: var(--text-muted);
+        margin-top: 2px;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .shots-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 24px;
+      }
+
+      figure.shot-card {
+        margin: 0;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-subtle);
+        overflow: hidden;
+      }
+
+      .shot-media {
+        aspect-ratio: 16 / 9;
+        background: var(--bg-code);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border-bottom: 1px solid var(--border-subtle);
+      }
+
+      .shot-media img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+      }
+
+      figure.shot-card figcaption {
+        padding: 16px 20px;
+      }
+
+      figure.shot-card figcaption strong {
+        display: block;
+        font-size: 14px;
+        color: var(--text-primary);
+      }
+
+      figure.shot-card figcaption span {
+        display: block;
+        margin-top: 4px;
+        font-size: 13px;
+        color: var(--text-muted);
+      }
+
+      footer {
+        border-top: 1px solid var(--border-subtle);
+        padding: 32px 0;
+        color: var(--text-muted);
+        font-size: 13px;
+      }
+
+      .footer-inner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      .footer-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 20px;
+      }
+
+      .footer-links a:hover {
+        color: var(--text-primary);
+      }
+
+      @media (max-width: 920px) {
+        .col-7,
+        .col-5,
+        .col-6 {
+          grid-column: span 12;
+        }
+        .shots-grid {
+          grid-template-columns: 1fr;
+        }
+        .nav-links {
+          display: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="container topbar-inner">
+        <a class="brand" href="./index.html">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="20" height="20" stroke="#E63946" stroke-width="2" />
+            <path d="M7 17V7h3v7h7v3H7Z" fill="#F8FAFC" />
+          </svg>
+          <span>Llamero</span>
+        </a>
+
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="./index.html">Overview</a>
+          <a href="./downloads.html" class="active">Downloads</a>
+          <a href="https://github.com/nicolascafaldo/llamero#documentation--legal">Docs</a>
+          <a href="./license.html">License</a>
+          <a href="./tos.html">Terms</a>
+        </nav>
+
+        <a
+          class="btn-primary"
+          href="https://github.com/nicolascafaldo/llamero/raw/main/releases/llamero.zip"
+          download="llamero.zip"
+        >
+          Download llamero.zip
+        </a>
+      </div>
+    </header>
+
+    <main>
+      <section class="section">
+        <div class="container">
+          <div class="meta-line">
+            <span>Downloads &amp; Releases</span>
+            <span aria-hidden="true">/</span>
+            <span>Linux · macOS · Source</span>
+            <span aria-hidden="true">/</span>
+            <span>Apache 2.0 · SHA-256 Verified</span>
+          </div>
+          <h1>Download Llamero and build directly on your workstation.</h1>
+          <p class="lead">
+            Every release ships as a self-contained archive with the local llama.cpp daemon,
+            Electron desktop shell, coding-agent studio, verified extensions suite, and an auditable
+            Bash installer for Linux GPU workstations. Zero telemetry and no mandatory accounts.
+          </p>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="container grid-12">
+          <article class="card col-7">
+            <div>
+              <div class="meta-line">
+                <span>Primary Release Bundle</span>
+                <span aria-hidden="true">·</span>
+                <span>2.25 MB</span>
+                <span aria-hidden="true">·</span>
+                <span>v1.0.0</span>
+              </div>
+              <h2 style="margin-top: 12px">llamero.zip</h2>
+              <p style="margin-top: 10px; color: var(--text-secondary)">
+                Complete standalone archive containing the Llamero daemon, coding-agent workspace
+                with live browser preview and shadow git checkpoints, hardware-aware Auto-Tune
+                offloader, Electron desktop launcher, 17 specialist personas, pre-load GGUF security
+                scanner, starter <code>models.yaml</code> and <code>llamero.jsonc</code>,
+                <code>setup-fedora45.sh</code>, and the verified extensions suite (8 MCP servers, 22
+                <code>SKILL.md</code> plugins, and 7 custom tools).
+              </p>
+              <div class="hash-row" style="margin-top: 18px">
+                <div style="min-width: 0">
+                  <div class="hash-label">SHA-256</div>
+                  <div class="hash-value" id="sha-zip">
+                    a8ee8e760bfde1dae19b0831031c98ffaf713ea7e222f4e10a967bfc864889fe
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="copy-btn"
+                  data-copy="a8ee8e760bfde1dae19b0831031c98ffaf713ea7e222f4e10a967bfc864889fe  llamero.zip"
+                >
+                  Copy Hash
+                </button>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a
+                class="btn-primary"
+                href="https://github.com/nicolascafaldo/llamero/raw/main/releases/llamero.zip"
+                download="llamero.zip"
+              >
+                Download llamero.zip
+              </a>
+              <span class="meta-line">Node.js 20+ · Apache License 2.0</span>
+            </div>
+          </article>
+
+          <article class="card col-5">
+            <div>
+              <div class="meta-line">
+                <span>Workstation Installer</span>
+                <span aria-hidden="true">·</span>
+                <span>39.2 KB</span>
+                <span aria-hidden="true">·</span>
+                <span>Fedora 45 / Linux</span>
+              </div>
+              <h2 style="margin-top: 12px">setup-fedora45.sh</h2>
+              <p style="margin-top: 10px; color: var(--text-secondary)">
+                Auditable Bash script that detects NVIDIA CUDA, Vulkan (Mesa RADV / ANV), AMD
+                ROCm/HIP, Intel SYCL, or CPU OpenBLAS, compiles <code>llama.cpp</code> with clean
+                RPATH isolation, pins <code>modelsDir</code> in <code>models.yaml</code>, and
+                installs the desktop launcher.
+              </p>
+              <div class="hash-row" style="margin-top: 18px">
+                <div style="min-width: 0">
+                  <div class="hash-label">SHA-256</div>
+                  <div class="hash-value" id="sha-script">
+                    a3f9e4356163ad7bf8adfbb11728d8e5254ea048e3ea04e46868eaaedc5edbfb
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="copy-btn"
+                  data-copy="a3f9e4356163ad7bf8adfbb11728d8e5254ea048e3ea04e46868eaaedc5edbfb  setup-fedora45.sh"
+                >
+                  Copy Hash
+                </button>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a
+                class="btn-secondary"
+                href="https://github.com/nicolascafaldo/llamero/raw/main/scripts/setup-fedora45.sh"
+                download="setup-fedora45.sh"
+              >
+                Download Script
+              </a>
+              <span class="meta-line">DNF5 · bash</span>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="container">
+          <div class="section-header">
+            <div class="meta-line">01. Interactive Setup Generator</div>
+            <h2 style="margin-top: 6px">Configure your compute backend and installer flags.</h2>
+          </div>
+
+          <div class="grid-12">
+            <div class="col-5">
+              <div class="meta-line">Target Compute Backend</div>
+              <div class="backend-grid" id="backend-buttons" role="group" aria-label="Compute backend">
+                <button type="button" class="backend-btn active" data-backend="auto">Auto</button>
+                <button type="button" class="backend-btn" data-backend="vulkan">Vulkan</button>
+                <button type="button" class="backend-btn" data-backend="cuda">CUDA</button>
+                <button type="button" class="backend-btn" data-backend="rocm">ROCm</button>
+                <button type="button" class="backend-btn" data-backend="sycl">SYCL</button>
+                <button type="button" class="backend-btn" data-backend="metal">Metal (macOS)</button>
+                <button type="button" class="backend-btn" data-backend="cpu">CPU + OpenBLAS</button>
+              </div>
+
+              <div class="option-group" id="linux-options">
+                <label class="check-label">
+                  <input type="checkbox" id="opt-systemd" />
+                  <span>
+                    <strong>--with-systemd</strong>
+                    Install and enable persistent <code>llamero.service</code> user daemon.
+                  </span>
+                </label>
+                <label class="check-label">
+                  <input type="checkbox" id="opt-skip-llama" />
+                  <span>
+                    <strong>--skip-llama</strong>
+                    Reuse an existing <code>llama-server</code> already on your PATH.
+                  </span>
+                </label>
+                <label class="check-label">
+                  <input type="checkbox" id="opt-detect-only" />
+                  <span>
+                    <strong>--detect-only</strong>
+                    Print detected GPU/driver summary and exit without installing.
+                  </span>
+                </label>
+
+                <div style="margin-top: 6px">
+                  <label class="field-label" for="input-models-dir">Custom --models-dir (optional)</label>
+                  <input
+                    id="input-models-dir"
+                    class="text-input"
+                    type="text"
+                    placeholder="/mnt/nvme/gguf-models"
+                  />
+                </div>
+
+                <div id="rocm-path-wrap" style="display: none">
+                  <label class="field-label" for="input-rocm-path">Custom --rocm-path (optional)</label>
+                  <input
+                    id="input-rocm-path"
+                    class="text-input"
+                    type="text"
+                    placeholder="/opt/rocm-5.7"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div class="col-7" style="display: flex; flex-direction: column; gap: 20px">
+              <div class="card" style="padding: 22px; gap: 12px">
+                <div style="display: flex; justify-content: space-between; gap: 12px; align-items: baseline">
+                  <h3 id="backend-title">Auto-Detect Workstation Hardware</h3>
+                  <span class="meta-line" id="backend-short" style="color: var(--accent)">Auto</span>
+                </div>
+                <p id="backend-notes" style="margin: 0; font-size: 14px; color: var(--text-secondary)">
+                  Inspects PCI GPUs, Vulkan ICDs, nvcc, /dev/kfd, and oneAPI toolchains to choose
+                  the fastest verified backend automatically.
+                </p>
+                <div
+                  class="meta-line"
+                  style="padding-top: 12px; border-top: 1px solid var(--border-subtle)"
+                >
+                  <span>CMake:</span>
+                  <span id="backend-cmake" style="color: var(--text-primary)">
+                    Probes CUDA -&gt; Vulkan -&gt; ROCm -&gt; SYCL -&gt; OpenBLAS
+                  </span>
+                </div>
+              </div>
+
+              <div class="code-box">
+                <div class="code-box-head">
+                  <span id="cmd-filename">install-command.sh</span>
+                  <button type="button" class="copy-btn" id="copy-cmd-btn">Copy Command</button>
+                </div>
+                <pre><code id="install-cmd">unzip -o llamero.zip -d ~
+cd ~/llamero
+chmod +x setup-fedora45.sh
+./setup-fedora45.sh</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="container grid-12">
+          <div class="col-6">
+            <div class="meta-line" style="margin-bottom: 12px">02. Starter Plain-Text Manifests</div>
+            <div class="manifest-list">
+              <div class="manifest-item">
+                <div>
+                  <div class="manifest-name">models.yaml</div>
+                  <div class="manifest-desc">
+                    Daemon port, llamaServerBin, idle keep-alive &amp; model registry · 406 B
+                  </div>
+                </div>
+                <a
+                  class="btn-secondary"
+                  href="https://github.com/nicolascafaldo/llamero/raw/main/models.yaml"
+                  download="models.yaml"
+                >
+                  Download
+                </a>
+              </div>
+              <div class="manifest-item">
+                <div>
+                  <div class="manifest-name">llamero.jsonc</div>
+                  <div class="manifest-desc">
+                    Pre-wired 8 MCP servers (5 local stdio, 3 remote HTTP) · 2.1 KB
+                  </div>
+                </div>
+                <a
+                  class="btn-secondary"
+                  href="https://github.com/nicolascafaldo/llamero/raw/main/llamero.jsonc"
+                  download="llamero.jsonc"
+                >
+                  Download
+                </a>
+              </div>
+            </div>
+          </div>
+
+          <div class="col-6">
+            <div class="meta-line" style="margin-bottom: 12px">03. Cryptographic Verification</div>
+            <div class="code-box">
+              <div class="code-box-head">
+                <span>verify-sha256.sh</span>
+                <button
+                  type="button"
+                  class="copy-btn"
+                  id="copy-verify-btn"
+                  data-copy="echo &quot;a8ee8e760bfde1dae19b0831031c98ffaf713ea7e222f4e10a967bfc864889fe  llamero.zip&quot; | sha256sum -c -&#10;echo &quot;a3f9e4356163ad7bf8adfbb11728d8e5254ea048e3ea04e46868eaaedc5edbfb  setup-fedora45.sh&quot; | sha256sum -c -"
+                >
+                  Copy Script
+                </button>
+              </div>
+              <pre><code># Verify downloaded artifacts before executing
+echo "a8ee8e760bfde1dae19b0831031c98ffaf713ea7e222f4e10a967bfc864889fe  llamero.zip" | sha256sum -c -
+echo "a3f9e4356163ad7bf8adfbb11728d8e5254ea048e3ea04e46868eaaedc5edbfb  setup-fedora45.sh" | sha256sum -c -</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="container">
+          <div class="section-header">
+            <div class="meta-line">04. Application Preview</div>
+            <h2 style="margin-top: 6px">Inside the standalone Llamero desktop studio.</h2>
+          </div>
+
+          <div class="shots-grid">
+            <figure class="shot-card">
+              <div class="shot-media">
+                <img
+                  src="./screenshots/workspace-studio.jpg"
+                  alt="Llamero Coding-Agent Workspace Studio with reasoning, tool timeline, checkpoint rewind, and Git Diff workbench"
+                  referrerpolicy="no-referrer"
+                  loading="lazy"
+                />
+              </div>
+              <figcaption>
+                <strong>Coding-Agent Workspace Studio</strong>
+                <span>Plan &amp; Build modes, shadow git checkpoint rewind, and resizable diff workbench.</span>
+              </figcaption>
+            </figure>
+
+            <figure class="shot-card">
+              <div class="shot-media">
+                <img
+                  src="./screenshots/models-dashboard.jpg"
+                  alt="Llamero Model Daemon and GPU Telemetry Dashboard with Auto-Tune VRAM offloading"
+                  referrerpolicy="no-referrer"
+                  loading="lazy"
+                />
+              </div>
+              <figcaption>
+                <strong>Model Daemon &amp; Auto-Tune Telemetry</strong>
+                <span>Hardware-aware GPU layer/MoE offloading, live VRAM gauges, and Hugging Face GGUF pulls.</span>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="container footer-inner">
+        <div>Copyright 2026 Llamero Contributors · Licensed under Apache License 2.0</div>
+        <div class="footer-links">
+          <a href="./index.html">Overview</a>
+          <a href="./downloads.html">Downloads</a>
+          <a href="./license.html">License</a>
+          <a href="./tos.html">Terms of Service</a>
+          <a href="https://github.com/nicolascafaldo/llamero">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script>
+      (function () {
+        var BACKENDS = {
+          auto: {
+            title: 'Auto-Detect Workstation Hardware',
+            shortLabel: 'Auto',
+            flag: '',
+            cmake: 'Probes NVIDIA CUDA -> Vulkan (RADV/ANV) -> ROCm HIP -> SYCL -> OpenBLAS',
+            notes:
+              'Inspects PCI GPUs, Vulkan ICDs, nvcc, /dev/kfd, and oneAPI toolchains to choose the fastest verified backend automatically.',
+          },
+          vulkan: {
+            title: 'Vulkan (AMD Mesa RADV · Intel ANV · NVIDIA)',
+            shortLabel: 'Vulkan',
+            flag: '--vulkan',
+            cmake: '-DGGML_VULKAN=ON',
+            notes:
+              'Default GPU path on Fedora Linux. Compiles cleanly against distro Mesa Vulkan drivers with broad GPU architecture support.',
+          },
+          cuda: {
+            title: 'NVIDIA CUDA',
+            shortLabel: 'CUDA',
+            flag: '--cuda',
+            cmake: '-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native',
+            notes:
+              'Targets native SM architecture via nvcc for maximum prompt evaluation throughput and quantized KV-cache performance.',
+          },
+          rocm: {
+            title: 'AMD ROCm / HIP',
+            shortLabel: 'ROCm',
+            flag: '--rocm',
+            cmake: '-DGGML_HIP=ON -DAMDGPU_TARGETS=<gfx>',
+            notes:
+              'Supports both Fedora system ROCm packages and isolated custom ROCm stacks (e.g. /opt/rocm-5.7) linked cleanly via RPATH.',
+          },
+          sycl: {
+            title: 'Intel oneAPI SYCL',
+            shortLabel: 'SYCL',
+            flag: '--backend sycl',
+            cmake: '-DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx',
+            notes:
+              'Sources /opt/intel/oneapi/setvars.sh and compiles ggml SYCL kernels with Intel icx/icpx toolchains.',
+          },
+          metal: {
+            title: 'Apple Silicon Metal',
+            shortLabel: 'Metal',
+            flag: '',
+            cmake: '-DGGML_METAL=ON',
+            notes:
+              'Build llama.cpp natively on macOS and point models.yaml llamaServerBin to the compiled binary.',
+          },
+          cpu: {
+            title: 'Native CPU + OpenBLAS',
+            shortLabel: 'CPU',
+            flag: '--cpu',
+            cmake: '-DGGML_BLAS=ON -DGGML_BLAS_VENDOR=OpenBLAS -DGGML_NATIVE=ON',
+            notes:
+              'Pairs with numactl --interleave=all or taskset core pinning configured per model alias in models.yaml.',
+          },
+        };
+
+        var currentBackend = 'auto';
+        var buttons = document.querySelectorAll('.backend-btn');
+        var linuxOptions = document.getElementById('linux-options');
+        var rocmPathWrap = document.getElementById('rocm-path-wrap');
+        var optSystemd = document.getElementById('opt-systemd');
+        var optSkipLlama = document.getElementById('opt-skip-llama');
+        var optDetectOnly = document.getElementById('opt-detect-only');
+        var inputModelsDir = document.getElementById('input-models-dir');
+        var inputRocmPath = document.getElementById('input-rocm-path');
+        var titleEl = document.getElementById('backend-title');
+        var shortEl = document.getElementById('backend-short');
+        var notesEl = document.getElementById('backend-notes');
+        var cmakeEl = document.getElementById('backend-cmake');
+        var cmdFilenameEl = document.getElementById('cmd-filename');
+        var installCmdEl = document.getElementById('install-cmd');
+        var copyCmdBtn = document.getElementById('copy-cmd-btn');
+
+        function renderCommand() {
+          var spec = BACKENDS[currentBackend] || BACKENDS.auto;
+          titleEl.textContent = spec.title;
+          shortEl.textContent = spec.shortLabel;
+          notesEl.textContent = spec.notes;
+          cmakeEl.textContent = spec.cmake;
+
+          linuxOptions.style.display = currentBackend === 'metal' ? 'none' : 'flex';
+          rocmPathWrap.style.display = currentBackend === 'rocm' ? 'block' : 'none';
+
+          var code = '';
+          if (currentBackend === 'metal') {
+            cmdFilenameEl.textContent = 'macos-metal-build.sh';
+            code = [
+              '# macOS Apple Silicon (Metal) setup',
+              'git clone --depth 1 https://github.com/ggml-org/llama.cpp.git ~/.local/src/llama.cpp',
+              'cmake -S ~/.local/src/llama.cpp -B ~/.local/src/llama.cpp/build -DGGML_METAL=ON -DLLAMA_BUILD_SERVER=ON',
+              'cmake --build ~/.local/src/llama.cpp/build --config Release --target llama-server -j',
+              '',
+              '# Extract Llamero into ~/llamero and launch',
+              'unzip -o llamero.zip -d ~ && cd ~/llamero',
+              'npm install --omit=dev && npm install --no-save electron',
+              'npm run desktop',
+            ].join('\n');
+          } else {
+            cmdFilenameEl.textContent = 'install-command.sh';
+            var flags = [];
+            if (spec.flag) flags.push(spec.flag);
+            if (currentBackend === 'rocm' && inputRocmPath.value.trim()) {
+              flags.push('--rocm-path ' + inputRocmPath.value.trim());
+            }
+            if (optSystemd.checked) flags.push('--with-systemd');
+            if (optSkipLlama.checked) flags.push('--skip-llama');
+            if (optDetectOnly.checked) flags.push('--detect-only');
+            if (inputModelsDir.value.trim()) {
+              flags.push('--models-dir ' + inputModelsDir.value.trim());
+            }
+            var suffix = flags.length ? ' ' + flags.join(' ') : '';
+            code = [
+              'unzip -o llamero.zip -d ~',
+              'cd ~/llamero',
+              'chmod +x setup-fedora45.sh',
+              './setup-fedora45.sh' + suffix,
+            ].join('\n');
+          }
+
+          installCmdEl.textContent = code;
+          copyCmdBtn.setAttribute('data-copy', code);
+        }
+
+        buttons.forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            currentBackend = btn.getAttribute('data-backend') || 'auto';
+            buttons.forEach(function (b) {
+              b.classList.toggle('active', b === btn);
+            });
+            renderCommand();
+          });
+        });
+
+        [optSystemd, optSkipLlama, optDetectOnly].forEach(function (el) {
+          el.addEventListener('change', renderCommand);
+        });
+        [inputModelsDir, inputRocmPath].forEach(function (el) {
+          el.addEventListener('input', renderCommand);
+        });
+
+        document.querySelectorAll('[data-copy], #copy-cmd-btn').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var text = btn.getAttribute('data-copy') || '';
+            if (!text || !navigator.clipboard) return;
+            var orig = btn.textContent;
+            navigator.clipboard.writeText(text).then(function () {
+              btn.textContent = 'Copied';
+              btn.classList.add('copied');
+              setTimeout(function () {
+                btn.textContent = orig;
+                btn.classList.remove('copied');
+              }, 1600);
+            });
+          });
+        });
+
+        renderCommand();
+      })();
+    </script>
+  </body>
+</html>

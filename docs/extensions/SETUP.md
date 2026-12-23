@@ -1,69 +1,54 @@
-# Setup — installing the built pieces into OpenCode
+# Bundled Extensions Setup
 
-Replace `$WS` below with this workspace's absolute path
-(`/home/anon/.opencode_mcps/cleanroom_claude_plugins` on the build machine).
-Nothing below is enabled automatically; you choose what goes live.
+Llamero ships with a curated, verified extensions suite stored under `./extensions/` and registered in `./llamero.jsonc`.
 
-## 1. Skills (24)
+---
 
-```sh
-mkdir -p ~/.config/opencode/skills
-cp -r .opencode/skills/*/ ~/.config/opencode/skills/
+## 1. Bundled Local Stdio MCP Servers (5)
+
+These local Python 3 MCP servers are pre-configured in `llamero.jsonc` and load automatically:
+
+| Server ID | Entrypoint | Governance Scope | Purpose |
+| --- | --- | --- | --- |
+| `code-safety-scan` | `extensions/mcps/code-safety-scan/mcp_server.py` | Assurance | Deterministic static safety and crypto pattern scanning |
+| `device-onboarding` | `extensions/mcps/device-onboarding/mcp_server.py` | Cleanroom | Hardware discovery & flashing preflight planning (writes stay user-confirmed) |
+| `legacy-modernization` | `extensions/mcps/legacy-modernization/mcp_server.py` | Engineering | Structured audit and incremental migration helpers |
+| `manufacturing` | `extensions/mcps/manufacturing-computes/mcp_server.py` | Utilities | Deterministic engineering and CAD-adjacent manufacturing calculations |
+| `private-mcp-tunnel` | `extensions/mcps/private-mcp-tunnel/mcp_server.py` | Utilities | Tunnel preflight checks and user-confirmed private MCP bridge helpers |
+
+---
+
+## 2. Remote HTTP MCP Servers (3)
+
+Configured in `llamero.jsonc` and authenticated through **Tooling → MCP Servers**:
+
+| Server ID | Endpoint | Authentication |
+| --- | --- | --- |
+| `github` | `https://api.githubcopilot.com/mcp/` | Bearer token via `GITHUB_PERSONAL_ACCESS_TOKEN` in `.env` |
+| `gitlab` | `https://gitlab.com/api/v4/mcp` | Browser-bound OAuth 2.1 PKCE (`Sign in` in Tooling UI) |
+| `onshape` | `https://fs-mcp.labs.onshape.app/mcp` | Browser-bound OAuth 2.1 PKCE (`Sign in` in Tooling UI) |
+
+---
+
+## 3. Slash-Command Plugins / Skills (22)
+
+Drop-in folders under `extensions/plugins/<plugin-name>/SKILL.md` are discovered automatically and exposed as `/<plugin-name>` commands in the Workspace Studio.
+
+To add your own plugin, create a new directory containing a `SKILL.md` file with YAML frontmatter (`name`, `description`) and instructions:
+
+```text
+extensions/plugins/my-skill/
+└── SKILL.md
 ```
 
-Project-local instead? Copy into `<project>/.opencode/skills/`.
-Each `standalone-tools/<tool>/` folder also has a root `SKILL.md`, so a tool
-folder can be copied into skills the same way (`cp -r standalone-tools/usage-report ~/.config/opencode/skills/usage-report`).
+---
 
-## 2. Mode system (recommended first)
+## 4. Executable Custom Tools (7)
 
-Copy `AGENTS.md` to your global instructions location
-(`~/.config/opencode/AGENTS.md`) or a project's root, keeping a copy of
-`MODES.md` reachable from there. The `mode-router` skill (section 1 above)
-does the asking; AGENTS.md makes the rule unconditional.
+Executable scripts in `extensions/tools/` (`apt.mjs`, `dnf.mjs`, `finish.mjs`, `homebrew.mjs`, `pacman.mjs`, `pip.mjs`, `rpm.mjs`) are auto-discovered and registered as callable tools subject to Llamero's permission policies and `PreToolUse` hooks.
 
-## 3. Local MCP servers (built here)
+---
 
-Merge entries like these into `opencode.jsonc` under `mcp.servers`
-(or `opencode mcp add <name> --global -- <command…>`):
+## 5. Installing More Extensions
 
-```jsonc
-{
-  "mcp": { "servers": {
-    "usage-report":        { "type": "local", "command": ["node",   "$WS/standalone-tools/usage-report/mcp-server.mjs"] },
-    "code-safety-scan":    { "type": "local", "command": ["python3","$WS/standalone-tools/code-safety-scan/mcp_server.py"] },
-    "guardrails":          { "type": "local", "command": ["python3","$WS/standalone-tools/guardrails/mcp_server.py"] },
-    "manufacturing":       { "type": "local", "command": ["python3","$WS/standalone-tools/manufacturing-computes/mcp_server.py"] },
-    "legacy-modernization":{ "type": "local", "command": ["python3","$WS/standalone-tools/legacy-modernization/mcp_server.py"] },
-    "security-audit":      { "type": "local", "command": ["python3","$WS/standalone-tools/security-audit/mcp_server.py"] },
-    "skill-development":   { "type": "local", "command": ["python3","$WS/standalone-tools/skill-development/mcp_server.py"] },
-    "plugin-validators":   { "type": "local", "command": ["python3","$WS/standalone-tools/plugin-validators/mcp_server.py"] },
-    "device-onboarding":   { "type": "local", "command": ["python3","$WS/standalone-tools/device-onboarding/mcp_server.py"] },
-    "private-mcp-tunnel":  { "type": "local", "command": ["python3","$WS/standalone-tools/private-mcp-tunnel/mcp_server.py"] }
-  } }
-}
-```
-
-Only enable the servers you’ll actually use — every connected MCP costs
-context. Check with `opencode mcp list`.
-
-## 4. Vendor MCPs
-
-`mcp-servers/<name>/server.json` holds a merge-ready snippet per server
-(github = PAT env var, gitlab = OAuth via `/mcps`, firebase = local npx,
-onshape = Labs subscription first). Merge the `mcp.servers.<name>` object.
-
-## 5. Plugins
-
-Copy a `plugin/` folder into `.opencode/plugins/<name>/` (project) or add
-its path under `plugins` in config:
-
-- `guardrails` — load-tested. Rules: put `*.md` rules in `.opencode/guardrails/`
-  (samples in the tool's `examples/`), or set `options.rulesDir` / `options.enginePath`.
-- `code-safety-scan` — load-tested. Post-edit warnings; set `options.scanPath` if relocated.
-- `output-explainer`, `output-learning` — context-hook style injectors (syntax-checked; explainer load-tested without errors).
-
-## 6. LSP
-
-See `config/lsp-checklist.md`: `"lsp": true` covers all 12 SAMPLE languages
-where prerequisites (SDKs/binaries) exist.
+Open **Tooling → Store** inside Llamero to browse, audit (SHA-256 + static security scan), and install community packages from `llamero-store` (see [`README-STORE.md`](../../README-STORE.md)).

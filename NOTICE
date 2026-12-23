@@ -1,0 +1,30 @@
+Llamero
+Copyright 2026 Llamero Contributors
+
+This product includes software developed by the Llamero project and is licensed
+under the Apache License, Version 2.0. See the LICENSE file for full terms.
+
+Third-Party Components & Runtime Integrations
+---------------------------------------------
+Llamero interacts with or bundles metadata/dependencies for open-source projects
+governed by their own respective licenses, including:
+
+- llama.cpp (MIT License) — https://github.com/ggml-org/llama.cpp
+- Electron (MIT License) — https://www.electronjs.org/
+- React (MIT License) — https://react.dev/
+- Express (MIT License) — https://expressjs.com/
+- Vite (MIT License) — https://vite.dev/
+- Tailwind CSS (MIT License) — https://tailwindcss.com/
+- Lucide Icons (ISC License) — https://lucide.dev/
+- yaml (ISC License) — https://eemeli.org/yaml/
+- dotenv (BSD-2-Clause License) — https://github.com/motdotla/dotenv
+- qrcode (MIT License) — https://github.com/soldair/node-qrcode
+- Bricolage Grotesque, Plus Jakarta Sans, and JetBrains Mono (SIL OFL 1.1)
+
+Bundled extensions under extensions/ are subject to the Apache License 2.0
+(see docs/extensions/LICENSE-SUITE) unless a specific extension directory
+specifies its own license file.
+
+Machine-learning model weights (GGUF files) downloaded from Hugging Face or
+loaded from local storage are governed solely by their respective model
+publishers' licenses and acceptable-use policies.

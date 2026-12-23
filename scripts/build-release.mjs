@@ -209,7 +209,7 @@ function syncGitCheckout(repoUrl, ref) {
   };
 }
 
-function copyDirFiltered(src, dest) {
+function copyDirFiltered(src, dest, shouldSkip = null) {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
     if (
@@ -220,10 +220,13 @@ function copyDirFiltered(src, dest) {
     ) {
       continue;
     }
+    if (shouldSkip && shouldSkip(entry)) {
+      continue;
+    }
     const srcPath = path.join(src, entry.name);
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
-      copyDirFiltered(srcPath, destPath);
+      copyDirFiltered(srcPath, destPath, shouldSkip);
     } else if (entry.isFile()) {
       fs.copyFileSync(srcPath, destPath);
       fs.chmodSync(destPath, fs.statSync(srcPath).mode);
@@ -330,7 +333,12 @@ try {
   console.log('==> Staging standalone application files...');
   copyDirFiltered(path.join(sourceDir, 'desktop'), path.join(stageRoot, 'desktop'));
   copyDirFiltered(path.join(sourceDir, 'extensions'), path.join(stageRoot, 'extensions'));
-  copyDirFiltered(path.join(sourceDir, 'docs'), path.join(stageRoot, 'docs'));
+  // Exclude GitHub Pages static HTML pages & marketing screenshots from the standalone app archive
+  copyDirFiltered(path.join(sourceDir, 'docs'), path.join(stageRoot, 'docs'), (entry) => {
+    if (entry.isDirectory() && entry.name === 'screenshots') return true;
+    if (entry.isFile() && entry.name.endsWith('.html')) return true;
+    return false;
+  });
 
   fs.copyFileSync(
     path.join(sourceDir, 'server', 'mockLlamaChild.mjs'),
@@ -340,8 +348,12 @@ try {
   const rootFiles = [
     '.env.example',
     'AGENTS.md',
+    'LICENSE',
+    'NOTICE',
     'README.md',
     'README-STORE.md',
+    'SECURITY.md',
+    'TERMS_OF_SERVICE.md',
     'llamero.jsonc',
     'models.yaml',
   ];

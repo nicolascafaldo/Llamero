@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Llamero — Bare-Metal llama.cpp Daemon &amp; Local Coding-Agent Studio</title>
+    <meta
+      name="description"
+      content="Local-first llama.cpp model daemon, OpenAI-compatible API proxy, Electron desktop studio, and autonomous coding-agent harness."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg-canvas: #101215;
+        --bg-surface: #171a1f;
+        --bg-code: #0b0d10;
+        --border-subtle: #272c35;
+        --border-strong: #3b4250;
+        --text-primary: #f8fafc;
+        --text-secondary: #cbd5e1;
+        --text-muted: #8b95a5;
+        --accent: #e63946;
+        --accent-hover: #cf2e3b;
+        --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+        --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+        --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        background: var(--bg-canvas);
+        color: var(--text-primary);
+        font-family: var(--font-sans);
+        font-size: 15px;
+        line-height: 1.65;
+        letter-spacing: 0.01em;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+
+      .container {
+        width: 100%;
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 0 24px;
+      }
+
+      header.topbar {
+        position: sticky;
+        top: 0;
+        z-index: 40;
+        background: rgba(16, 18, 21, 0.94);
+        backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--border-subtle);
+      }
+
+      .topbar-inner {
+        height: 60px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 32px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: 18px;
+        letter-spacing: -0.02em;
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 28px;
+        font-size: 14px;
+        font-weight: 500;
+      }
+
+      .nav-links a {
+        color: var(--text-muted);
+        white-space: nowrap;
+        flex-shrink: 0;
+        padding: 4px 0;
+        border-bottom: 2px solid transparent;
+        transition: color 160ms ease, border-color 160ms ease;
+      }
+
+      .nav-links a:hover,
+      .nav-links a.active {
+        color: var(--text-primary);
+      }
+
+      .nav-links a.active {
+        border-bottom-color: var(--accent);
+      }
+
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 10px 20px;
+        min-height: 40px;
+        background: var(--accent);
+        color: #ffffff;
+        font-size: 14px;
+        font-weight: 600;
+        white-space: nowrap;
+        flex-shrink: 0;
+        transition: background 160ms ease;
+      }
+
+      .btn-primary:hover {
+        background: var(--accent-hover);
+      }
+
+      .btn-secondary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 10px 20px;
+        min-height: 40px;
+        border: 1px solid var(--border-strong);
+        color: var(--text-primary);
+        font-size: 14px;
+        font-weight: 500;
+        white-space: nowrap;
+        flex-shrink: 0;
+        transition: border-color 160ms ease, color 160ms ease;
+      }
+
+      .btn-secondary:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+
+      main {
+        padding: 72px 0 96px;
+      }
+
+      .section + .section {
+        margin-top: 84px;
+      }
+
+      .meta-line {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--text-muted);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+
+      h1,
+      h2,
+      h3 {
+        font-family: var(--font-display);
+        margin: 0;
+        letter-spacing: -0.025em;
+        text-wrap: balance;
+      }
+
+      h1 {
+        font-size: clamp(2.4rem, 4.2vw, 3.75rem);
+        line-height: 1.06;
+        max-width: 22ch;
+        margin-top: 14px;
+      }
+
+      h2 {
+        font-size: clamp(1.6rem, 2.5vw, 2.15rem);
+        line-height: 1.18;
+      }
+
+      .lead {
+        margin-top: 18px;
+        max-width: 66ch;
+        font-size: 16px;
+        color: var(--text-secondary);
+      }
+
+      .cta-row {
+        margin-top: 28px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 14px;
+      }
+
+      .hero-shot {
+        margin-top: 40px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-subtle);
+        overflow: hidden;
+      }
+
+      .hero-shot img {
+        width: 100%;
+        display: block;
+        aspect-ratio: 16 / 9;
+        object-fit: cover;
+      }
+
+      .cap-grid {
+        display: grid;
+        grid-template-columns: repeat(12, minmax(0, 1fr));
+        gap: 20px;
+        margin-top: 28px;
+      }
+
+      .cap-card {
+        background: var(--bg-surface);
+        border: 1px solid var(--border-subtle);
+        padding: 24px;
+      }
+
+      .cap-card h3 {
+        font-size: 18px;
+        margin-top: 8px;
+      }
+
+      .cap-card p {
+        margin: 10px 0 0;
+        font-size: 14px;
+        color: var(--text-secondary);
+      }
+
+      .span-7 {
+        grid-column: span 7;
+      }
+
+      .span-5 {
+        grid-column: span 5;
+      }
+
+      .span-6 {
+        grid-column: span 6;
+      }
+
+      .shots-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 24px;
+        margin-top: 28px;
+      }
+
+      figure.shot-card {
+        margin: 0;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-subtle);
+        overflow: hidden;
+      }
+
+      figure.shot-card img {
+        width: 100%;
+        aspect-ratio: 16 / 9;
+        object-fit: cover;
+        display: block;
+        border-bottom: 1px solid var(--border-subtle);
+      }
+
+      figure.shot-card figcaption {
+        padding: 18px 20px;
+      }
+
+      figure.shot-card figcaption strong {
+        display: block;
+        font-size: 15px;
+      }
+
+      figure.shot-card figcaption span {
+        display: block;
+        margin-top: 4px;
+        font-size: 13px;
+        color: var(--text-muted);
+      }
+
+      footer {
+        border-top: 1px solid var(--border-subtle);
+        padding: 32px 0;
+        color: var(--text-muted);
+        font-size: 13px;
+      }
+
+      .footer-inner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      .footer-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 20px;
+      }
+
+      .footer-links a:hover {
+        color: var(--text-primary);
+      }
+
+      @media (max-width: 920px) {
+        .span-7,
+        .span-5,
+        .span-6 {
+          grid-column: span 12;
+        }
+        .shots-grid {
+          grid-template-columns: 1fr;
+        }
+        .nav-links {
+          display: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="container topbar-inner">
+        <a class="brand" href="./index.html">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="20" height="20" stroke="#E63946" stroke-width="2" />
+            <path d="M7 17V7h3v7h7v3H7Z" fill="#F8FAFC" />
+          </svg>
+          <span>Llamero</span>
+        </a>
+
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="./index.html" class="active">Overview</a>
+          <a href="./downloads.html">Downloads</a>
+          <a href="https://github.com/nicolascafaldo/llamero#documentation--legal">Docs</a>
+          <a href="./license.html">License</a>
+          <a href="./tos.html">Terms</a>
+        </nav>
+
+        <a class="btn-primary" href="./downloads.html">Download Release</a>
+      </div>
+    </header>
+
+    <main>
+      <section class="section">
+        <div class="container">
+          <div class="meta-line">
+            <span>Local-First AI Engineering</span>
+            <span aria-hidden="true">·</span>
+            <span>llama.cpp Daemon + Coding-Agent Studio</span>
+            <span aria-hidden="true">·</span>
+            <span>Apache License 2.0</span>
+          </div>
+          <h1>Bare-metal local models and autonomous coding under your full control.</h1>
+          <p class="lead">
+            Llamero pairs a config-driven <code>llama.cpp</code> model daemon and OpenAI-compatible
+            proxy with an offline Electron desktop studio featuring hardware-aware VRAM Auto-Tune,
+            shadow git checkpoint rewind, multi-agent git worktree swarms, and a security-audited
+            extension marketplace.
+          </p>
+          <div class="cta-row">
+            <a class="btn-primary" href="./downloads.html">Open Downloads Portal</a>
+            <a class="btn-secondary" href="https://github.com/nicolascafaldo/llamero">View Source on GitHub</a>
+          </div>
+
+          <div class="hero-shot">
+            <img
+              src="./screenshots/workspace-studio.jpg"
+              alt="Llamero Coding-Agent Workspace Studio with streaming reasoning, checkpoint rewind, and Git Diff workbench"
+              referrerpolicy="no-referrer"
+            />
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="container">
+          <div class="meta-line">Core Architecture</div>
+          <h2 style="margin-top: 8px">Built for private, predictable local workstations.</h2>
+
+          <div class="cap-grid">
+            <article class="cap-card span-7">
+              <div class="meta-line">01. Model Runtime &amp; Auto-Tune</div>
+              <h3>Exact VRAM packing with on-demand model swapping</h3>
+              <p>
+                Parses GGUF architectural headers (layer count, MoE expert byte fractions, per-layer
+                KV heads, multi-shard splits) and discrete GPU VRAM to maximize GPU utilization
+                before spilling remaining experts to RAM. Unloads idle models automatically to free
+                memory.
+              </p>
+            </article>
+
+            <article class="cap-card span-5">
+              <div class="meta-line">02. Safety &amp; Rewind</div>
+              <h3>Zero-side-effect shadow git checkpoints</h3>
+              <p>
+                Snapshots your workspace before every prompt using an isolated temporary git index
+                without touching real commits, branches, or stash. Rewind Chat + Files in one click.
+              </p>
+            </article>
+
+            <article class="cap-card span-5">
+              <div class="meta-line">03. Parallel Execution</div>
+              <h3>Git worktree multi-agent swarms</h3>
+              <p>
+                Run specialist workers concurrently in isolated worktrees coordinated by a GPU slot
+                semaphore, per-slot context budgeting, and conflict-safe worktree merges.
+              </p>
+            </article>
+
+            <article class="cap-card span-7">
+              <div class="meta-line">04. Governance &amp; Extensions</div>
+              <h3>Lifecycle hooks, 8 MCP servers, and audited community packages</h3>
+              <p>
+                Enforce deterministic <code>PreToolUse</code> shell hooks in
+                <code>llamero.jsonc</code>, connect 5 local stdio and 3 remote OAuth/PAT MCP
+                servers, and install community plugins from <code>llamero-store</code> with SHA-256
+                and static security checks.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="container">
+          <div class="meta-line">Application Screenshots</div>
+          <h2 style="margin-top: 8px">Every subsystem in one offline desktop shell.</h2>
+
+          <div class="shots-grid">
+            <figure class="shot-card">
+              <img
+                src="./screenshots/models-dashboard.jpg"
+                alt="Llamero Model Daemon, Auto-Tune, and GPU Telemetry Dashboard"
+                referrerpolicy="no-referrer"
+                loading="lazy"
+              />
+              <figcaption>
+                <strong>Model Daemon &amp; GPU Telemetry</strong>
+                <span>Live VRAM, RAM, and KV-cache metrics alongside Hugging Face GGUF pulls.</span>
+              </figcaption>
+            </figure>
+
+            <figure class="shot-card">
+              <img
+                src="./screenshots/swarm-board.jpg"
+                alt="Llamero Multi-Agent Swarm Orchestration Board"
+                referrerpolicy="no-referrer"
+                loading="lazy"
+              />
+              <figcaption>
+                <strong>Multi-Agent Swarm Board</strong>
+                <span>Isolated git worktree workers, GPU semaphore states, and chronological agent board.</span>
+              </figcaption>
+            </figure>
+
+            <figure class="shot-card">
+              <img
+                src="./screenshots/tooling-store.jpg"
+                alt="Llamero Tooling and Extension Store Security Review"
+                referrerpolicy="no-referrer"
+                loading="lazy"
+              />
+              <figcaption>
+                <strong>Tooling &amp; Extension Store Audit</strong>
+                <span>SHA-256 verification, zip-slip checks, and static security review before install.</span>
+              </figcaption>
+            </figure>
+
+            <figure class="shot-card">
+              <img
+                src="./screenshots/workspace-studio.jpg"
+                alt="Llamero Coding-Agent Workspace Studio"
+                referrerpolicy="no-referrer"
+                loading="lazy"
+              />
+              <figcaption>
+                <strong>Coding-Agent Workspace Studio</strong>
+                <span>17 specialist personas, symbol maps, live diagnostics, and instant checkpoint rewind.</span>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="container footer-inner">
+        <div>Copyright 2026 Llamero Contributors · Licensed under Apache License 2.0</div>
+        <div class="footer-links">
+          <a href="./index.html">Overview</a>
+          <a href="./downloads.html">Downloads</a>
+          <a href="./license.html">License</a>
+          <a href="./tos.html">Terms of Service</a>
+          <a href="https://github.com/nicolascafaldo/llamero">GitHub</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
