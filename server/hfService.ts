@@ -14,7 +14,6 @@ import { detectModelCapabilities } from '../shared/modelCapabilities.ts';
 import { createDefaultLlamaArgs, sanitizeAlias } from './configStore.ts';
 import { readGgufCapabilityHints, scanGgufFile } from './ggufSecurityScanner.ts';
 import { LLAMERO_APP_ROOT, resolveAppPath, resolveModelsDir } from './appRoot.ts';
-import { LLAMERO_APP_ROOT, resolveAppPath, resolveModelsDir } from './appRoot.ts';
 
 const REPO_ID_PATTERN = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
 const ALLOWED_HF_HOSTS = new Set([

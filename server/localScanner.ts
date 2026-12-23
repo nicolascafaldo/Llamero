@@ -6,8 +6,6 @@ import { estimateVramGb, extractQuantization } from './hfService.ts';
 import { getCachedGgufScan, readGgufCapabilityHints, scanGgufFile } from './ggufSecurityScanner.ts';
 import { LLAMERO_APP_ROOT, resolveModelsDir } from './appRoot.ts';
 import { resolveLocalModelPath } from './configStore.ts';
-import { LLAMERO_APP_ROOT, resolveModelsDir } from './appRoot.ts';
-import { resolveLocalModelPath } from './configStore.ts';
 
 const MAX_SCAN_DEPTH = 3;
 const MAX_FILES = 200;
