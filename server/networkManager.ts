@@ -27,8 +27,9 @@ import type {
   WireGuardPeerClientBundle,
   WireGuardRuntime,
 } from '../shared/networkTypes.ts';
+import { resolveAppPath } from './appRoot.ts';
 
-const NETWORK_ROOT = path.resolve(process.cwd(), '.llamad', 'network');
+const NETWORK_ROOT = resolveAppPath('.llamad', 'network');
 const STATE_FILE = path.join(NETWORK_ROOT, 'network-state.json');
 const WG_DIR = path.join(NETWORK_ROOT, 'wireguard');
 const TOR_DIR = path.join(NETWORK_ROOT, 'tor');

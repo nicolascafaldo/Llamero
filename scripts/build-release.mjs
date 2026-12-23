@@ -407,14 +407,16 @@ try {
   console.log('==> Compressing releases/llamero.zip...');
   const pyZipScript = `
 import os, sys, zipfile
-src_base, out_zip = sys.argv[1], sys.argv[2]
+src_base, stage_root, out_zip = sys.argv[1], sys.argv[2], sys.argv[3]
 with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-    for root, dirs, files in os.walk(src_base):
+    for root, dirs, files in os.walk(stage_root):
         dirs.sort()
         files.sort()
         for fname in files:
             full = os.path.join(root, fname)
-            rel = os.path.relpath(full, src_base)
+            rel = os.path.relpath(full, src_base).replace(os.sep, '/')
+            if not rel.startswith('llamero/'):
+                raise RuntimeError(f'Refusing to package stray root entry outside llamero/: {rel}')
             st = os.stat(full)
             zi = zipfile.ZipInfo.from_file(full, rel)
             zi.compress_type = zipfile.ZIP_DEFLATED
@@ -422,7 +424,7 @@ with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslev
             with open(full, 'rb') as fh:
                 zf.writestr(zi, fh.read())
 `;
-  execFileSync('python3', ['-c', pyZipScript, tmpBase, tmpZip], { stdio: 'inherit' });
+  execFileSync('python3', ['-c', pyZipScript, tmpBase, stageRoot, tmpZip], { stdio: 'inherit' });
   fs.renameSync(tmpZip, OUTPUT_ZIP);
 
   // When built from a remote git repo, also mirror standalone starter artifacts so /downloads/* stays in sync

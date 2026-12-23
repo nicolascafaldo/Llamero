@@ -13,6 +13,8 @@ import type {
 import { detectModelCapabilities } from '../shared/modelCapabilities.ts';
 import { createDefaultLlamaArgs, sanitizeAlias } from './configStore.ts';
 import { readGgufCapabilityHints, scanGgufFile } from './ggufSecurityScanner.ts';
+import { LLAMERO_APP_ROOT, resolveAppPath, resolveModelsDir } from './appRoot.ts';
+import { LLAMERO_APP_ROOT, resolveAppPath, resolveModelsDir } from './appRoot.ts';
 
 const REPO_ID_PATTERN = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
 const ALLOWED_HF_HOSTS = new Set([
@@ -188,7 +190,7 @@ export async function listHfRepoGgufFiles(repoId: string): Promise<HfGgufFile[]>
 }
 
 function resolveConfinedModelPath(modelsDir: string, filename: string): string {
-  const baseDir = path.resolve(process.cwd(), modelsDir || './models');
+  const baseDir = resolveModelsDir(modelsDir);
   fs.mkdirSync(baseDir, { recursive: true });
   const safeBaseName = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_');
   if (!safeBaseName || safeBaseName === '.' || safeBaseName === '..' || !safeBaseName.toLowerCase().endsWith('.gguf')) {
@@ -333,7 +335,11 @@ export class HfPullManager {
     }
 
     const targetPath = resolveConfinedModelPath(params.config.modelsDir, filename);
-    const relativeDisplayPath = path.relative(process.cwd(), targetPath);
+    const relativeDisplayPath = path.relative(LLAMERO_APP_ROOT, targetPath);
+    const displayTargetPath =
+      !relativeDisplayPath.startsWith('..') && !path.isAbsolute(relativeDisplayPath)
+        ? `./${relativeDisplayPath.split(path.sep).join('/')}`
+        : targetPath;
 
     const job: PullJob = {
       id,
@@ -346,7 +352,7 @@ export class HfPullManager {
       bytesDownloaded: 0,
       totalBytes: params.sizeBytes,
       speedBytesPerSec: 0,
-      targetPath: relativeDisplayPath.startsWith('.') ? relativeDisplayPath : `./${relativeDisplayPath}`,
+      targetPath: displayTargetPath,
       startedAt: Date.now(),
       completedAt: null,
       error: null,
@@ -389,7 +395,7 @@ export class HfPullManager {
   }
 
   private registerLocalPulledModel(job: PullJob, config: DaemonConfig, isEmbed: boolean): void {
-    const absPath = path.resolve(process.cwd(), job.targetPath);
+    const absPath = path.isAbsolute(job.targetPath) ? job.targetPath : resolveAppPath(job.targetPath);
     const hints = readGgufCapabilityHints(absPath);
     const detected = detectModelCapabilities({
       alias: job.alias,

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveAppPath } from './appRoot.ts';
 
 export interface KvCacheSnapshotMeta {
   sessionId: string;
@@ -17,7 +18,7 @@ export interface KvCacheStatus {
   meta: KvCacheSnapshotMeta | null;
 }
 
-const KV_CACHE_DIR = path.resolve(process.cwd(), '.llamad', 'kv-cache');
+const KV_CACHE_DIR = resolveAppPath('.llamad', 'kv-cache');
 
 export function getKvCacheDir(): string {
   fs.mkdirSync(KV_CACHE_DIR, { recursive: true });

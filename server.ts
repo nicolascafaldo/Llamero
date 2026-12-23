@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import './server/loadEnv.ts';
 import express, { type Request, type Response } from 'express';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { LLAMERO_APP_ROOT, resolveAppPath, resolveModelsDir } from './server/appRoot.ts';
 import type { DaemonConfig, ModelEntry, PullMethod } from './shared/types.ts';
 import {
   buildLlamaServerCommand,
@@ -27,7 +28,7 @@ import {
   searchHfGgufModels,
   suggestAlias,
 } from './server/hfService.ts';
-import { TelemetryCollector } from './server/telemetry.ts';
+import { TelemetryCollector, probeLlamaServerDevices } from './server/telemetry.ts';
 import { scanLocalGgufFiles } from './server/localScanner.ts';
 import {
   clearGgufScanCache,
@@ -90,7 +91,7 @@ function logServerCrash(kind: string, err: unknown): void {
   const detail = err instanceof Error ? err.stack || err.message : String(err);
   console.error(`[llamero:${kind}] ${detail}`);
   try {
-    const dir = path.resolve(process.cwd(), '.llamad');
+    const dir = resolveAppPath('.llamad');
     fs.mkdirSync(dir, { recursive: true });
     fs.appendFileSync(path.join(dir, 'server-crash.log'), `[${new Date().toISOString()}] [${kind}] ${detail}\n`);
   } catch {
@@ -140,6 +141,7 @@ async function startServer() {
   const initialConfig = loadConfigFromDisk();
   const lifecycle = new LlamaLifecycleManager(initialConfig);
   const telemetry = new TelemetryCollector();
+  telemetry.setLlamaServerBin(initialConfig.llamaServerBin);
   let latestTelemetry = telemetry.sample(lifecycle.getStatus().pid);
 
   const sseClients = new Set<Response>();
@@ -184,6 +186,7 @@ async function startServer() {
   lifecycle.on('log', (entry) => broadcastSse('log', entry));
   lifecycle.on('logs-cleared', () => broadcastSse('logs-cleared', {}));
   lifecycle.on('config', (cfg) => {
+    telemetry.setLlamaServerBin(cfg.llamaServerBin);
     broadcastSse('config', { config: cfg, rawYaml: loadRawYamlFromDisk() });
     backendBuilder.refresh(cfg.llamaServerBin, orchestrator.getConfig().computeBackend);
     orchestrator.refreshAllSessionBudgets();
@@ -669,7 +672,7 @@ async function startServer() {
       if (model.source !== 'local' || !model.ggufPath) continue;
       try {
         const resolved = resolveLocalModelPath(model.ggufPath, cfg.modelsDir);
-        const abs = path.isAbsolute(resolved) ? resolved : path.resolve(process.cwd(), resolved);
+        const abs = path.isAbsolute(resolved) ? resolved : resolveAppPath(resolved);
         if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
         const real = fs.realpathSync(abs);
         if (seenRealPaths.has(real)) continue;
@@ -715,7 +718,7 @@ async function startServer() {
           return;
         }
         const resolved = resolveLocalModelPath(model.ggufPath, cfg.modelsDir);
-        const abs = path.isAbsolute(resolved) ? resolved : path.resolve(process.cwd(), resolved);
+        const abs = path.isAbsolute(resolved) ? resolved : resolveAppPath(resolved);
         if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
           res.status(404).json({ error: `GGUF file for "${alias}" does not exist on disk: ${abs}` });
           return;
@@ -732,7 +735,7 @@ async function startServer() {
 
       if (typeof body.filePath === 'string' && body.filePath.trim()) {
         const rawTarget = body.filePath.trim();
-        const baseDir = path.resolve(process.cwd(), cfg.modelsDir || './models');
+        const baseDir = resolveModelsDir(cfg.modelsDir);
         if (!fs.existsSync(baseDir)) {
           res.status(404).json({ error: `Configured models directory does not exist: ${cfg.modelsDir}` });
           return;
@@ -740,7 +743,7 @@ async function startServer() {
         const realBaseDir = fs.realpathSync(baseDir);
         const candidateAbs = path.isAbsolute(rawTarget)
           ? path.resolve(rawTarget)
-          : path.resolve(process.cwd(), rawTarget);
+          : resolveAppPath(rawTarget);
 
         if (!candidateAbs.toLowerCase().endsWith('.gguf') || !fs.existsSync(candidateAbs)) {
           res.status(404).json({ error: 'Target .gguf file not found.' });
@@ -757,10 +760,10 @@ async function startServer() {
           return;
         }
 
-        const relToCwd = path.relative(process.cwd(), realTarget);
+        const relToApp = path.relative(LLAMERO_APP_ROOT, realTarget);
         const displayPath =
-          !relToCwd.startsWith('..') && !path.isAbsolute(relToCwd)
-            ? `./${relToCwd.split(path.sep).join('/')}`
+          !relToApp.startsWith('..') && !path.isAbsolute(relToApp)
+            ? `./${relToApp.split(path.sep).join('/')}`
             : realTarget;
         const report = scanGgufFile(realTarget, { force: true, displayPath });
         lifecycle.addLog(
@@ -1097,7 +1100,7 @@ async function startServer() {
         await lifecycle.unloadActive('app_restart');
         httpServer.close(() => {
           const child = spawn(process.execPath, process.argv.slice(1), {
-            cwd: process.cwd(),
+            cwd: LLAMERO_APP_ROOT,
             env: process.env,
             detached: true,
             stdio: 'ignore',
@@ -1627,11 +1630,33 @@ async function startServer() {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
       const daemonCfg = lifecycle.getConfig();
+      const status = lifecycle.getStatus();
       const alias = typeof body.alias === 'string' ? body.alias.trim() : '';
       const existing = alias ? daemonCfg.models[alias] : undefined;
+
+      // Always sample fresh GPU/VRAM telemetry (with NVIDIA retry enabled) and probe llama-server --list-devices
+      telemetry.setLlamaServerBin(daemonCfg.llamaServerBin);
+      latestTelemetry = telemetry.sample(status.pid, { forceGpuRetry: true });
+      const llamaDeviceProbe =
+        status.effectiveMode === 'live' && status.hostInfo.llamaServerFound
+          ? probeLlamaServerDevices(status.hostInfo.llamaServerPath || daemonCfg.llamaServerBin, {
+              force: true,
+            })
+          : null;
+
+      const sizeBytes =
+        typeof body.sizeBytes === 'number' && Number.isFinite(body.sizeBytes) && body.sizeBytes > 0
+          ? body.sizeBytes
+          : undefined;
+      const source =
+        body.source === 'local' || body.source === 'huggingface'
+          ? body.source
+          : existing?.source;
+
       const recommendation = computeAutoTuneRecommendation(
         {
           alias: alias || existing?.alias || 'model',
+          source,
           ggufPath:
             typeof body.ggufPath === 'string' ? body.ggufPath : existing?.ggufPath || '',
           hfRepo:
@@ -1642,10 +1667,15 @@ async function startServer() {
             typeof body.parallel === 'number' && body.parallel > 0
               ? body.parallel
               : existing?.llamaArgs.parallel || 1,
+          sizeBytes,
         },
         daemonCfg,
         latestTelemetry,
-        lifecycle.getStatus().hostInfo
+        status.hostInfo,
+        {
+          llamaDeviceProbe,
+          hasActiveLoadedModel: Boolean(status.activeAlias && status.state === 'running'),
+        }
       );
       res.json(recommendation);
     } catch (err) {
@@ -2475,19 +2505,19 @@ async function startServer() {
   // =========================================================================
 
   const moduleDir = path.dirname(fileURLToPath(import.meta.url));
-  const cwdDistDir = path.resolve(process.cwd(), 'dist');
+  const appDistDir = resolveAppPath('dist');
   const moduleDistDir = path.resolve(moduleDir, 'dist');
-  const distDir = fs.existsSync(path.join(cwdDistDir, 'index.html'))
-    ? cwdDistDir
+  const distDir = fs.existsSync(path.join(appDistDir, 'index.html'))
+    ? appDistDir
     : fs.existsSync(path.join(moduleDistDir, 'index.html'))
       ? moduleDistDir
-      : cwdDistDir;
+      : appDistDir;
 
   const isStandaloneApp = process.env.LLAMERO_STANDALONE_APP === 'true';
   const useStaticDist =
     IS_PROD ||
     isStandaloneApp ||
-    (!fs.existsSync(path.resolve(process.cwd(), 'vite.config.ts')) &&
+    (!fs.existsSync(resolveAppPath('vite.config.ts')) &&
       fs.existsSync(path.join(distDir, 'index.html')));
 
   const httpServer = http.createServer(app);

@@ -188,6 +188,31 @@ function normalizeFlashAttnUi(val: boolean | FlashAttnMode | undefined): FlashAt
   return 'auto';
 }
 
+const BOOLEAN_TUNE_FLAGS = new Set(['-cmoe', '--cpu-moe', '-nkvo', '--no-kv-offload']);
+
+function stripConflictingCliFlags(tokens: string[], flagsToStrip: string[]): string[] {
+  if (!flagsToStrip.length) return tokens;
+  const stripSet = new Set(flagsToStrip.map((f) => f.toLowerCase()));
+  const kept: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const lower = tok.toLowerCase();
+    const eqIdx = lower.indexOf('=');
+    const baseFlag = eqIdx > 0 ? lower.slice(0, eqIdx) : lower;
+    if (stripSet.has(baseFlag)) {
+      if (eqIdx === -1 && !BOOLEAN_TUNE_FLAGS.has(baseFlag)) {
+        const next = tokens[i + 1];
+        if (next !== undefined && (!next.startsWith('-') || /^-\d/.test(next))) {
+          i++;
+        }
+      }
+      continue;
+    }
+    kept.push(tok);
+  }
+  return kept;
+}
+
 function createBlankModel(defaultKeepAliveSec: number): ModelEntry {
   return {
     alias: '',
@@ -384,8 +409,17 @@ export function ModelEditorDrawer({
     estimatedModelGb: number;
     estimatedKvGb: number;
     estimatedTotalGb: number;
+    estimatedVramUsageGb?: number;
+    estimatedRamSpillGb?: number;
+    totalLayers?: number | null;
+    offloadedLayers?: number | null;
+    isMoe?: boolean;
+    nCpuMoe?: number | null;
+    recommendedThreads?: number | null;
     fitStatus: 'full-gpu' | 'partial-gpu' | 'cpu-only';
     llamaArgsPatch: Partial<LlamaServerArgs>;
+    recommendedExtraArgs?: string[];
+    stripExtraFlags?: string[];
     draftCandidates: Array<{
       alias: string;
       ggufPath: string;
@@ -962,15 +996,22 @@ export function ModelEditorDrawer({
                       setAutoTuning(true);
                       setError(null);
                       try {
+                        const matchedLocal = localFiles.find(
+                          (f) =>
+                            f.relativePath === draft.ggufPath ||
+                            f.absolutePath === draft.ggufPath
+                        );
                         const res = await fetch('/api/models/auto-tune', {
                           method: 'POST',
                           headers: { 'Content-Type': 'application/json' },
                           body: JSON.stringify({
                             alias: draft.alias,
+                            source: draft.source,
                             ggufPath: draft.ggufPath,
                             hfRepo: draft.hfRepo,
                             hfQuant: draft.hfQuant,
                             parallel: draft.llamaArgs.parallel,
+                            sizeBytes: matchedLocal?.sizeBytes,
                           }),
                         });
                         const data = await res.json();
@@ -991,7 +1032,7 @@ export function ModelEditorDrawer({
                 {autoTuneResult && (
                   <div className="rounded-sm border border-accent/45 bg-canvas/80 p-3.5 space-y-2.5 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 font-mono">
+                      <div className="flex flex-wrap items-center gap-2 font-mono">
                         <span
                           className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
                             autoTuneResult.fitStatus === 'full-gpu'
@@ -1009,7 +1050,26 @@ export function ModelEditorDrawer({
                             : `CPU (${autoTuneResult.totalRamGb} GB RAM)`}
                         </span>
                         <span className="text-ink-muted">
-                          · est {autoTuneResult.estimatedTotalGb} GB total ({autoTuneResult.estimatedModelGb} GB weights + {autoTuneResult.estimatedKvGb} GB KV)
+                          · {autoTuneResult.estimatedModelGb} GB weights + {autoTuneResult.estimatedKvGb} GB KV
+                          {typeof autoTuneResult.estimatedVramUsageGb === 'number' &&
+                            autoTuneResult.totalVramGb > 0 && (
+                              <>
+                                {' '}
+                                · est.{' '}
+                                <span className="text-ink">
+                                  {autoTuneResult.estimatedVramUsageGb}/{autoTuneResult.totalVramGb} GB VRAM
+                                </span>
+                                {autoTuneResult.estimatedRamSpillGb &&
+                                autoTuneResult.estimatedRamSpillGb > 0
+                                  ? ` + ${autoTuneResult.estimatedRamSpillGb} GB RAM`
+                                  : ''}
+                              </>
+                            )}
+                          {autoTuneResult.isMoe && autoTuneResult.nCpuMoe
+                            ? ` · MoE --n-cpu-moe ${autoTuneResult.nCpuMoe}`
+                            : autoTuneResult.totalLayers && autoTuneResult.offloadedLayers !== null && autoTuneResult.offloadedLayers !== undefined
+                              ? ` · ${autoTuneResult.offloadedLayers}/${autoTuneResult.totalLayers} layers`
+                              : ''}
                         </span>
                       </div>
                       <button
@@ -1022,6 +1082,18 @@ export function ModelEditorDrawer({
                               ...autoTuneResult.llamaArgsPatch,
                             },
                           }));
+                          setArgsInput((prevInput) => {
+                            const existingTokens = tokenizeCliArgs(prevInput);
+                            const cleaned = stripConflictingCliFlags(
+                              existingTokens,
+                              autoTuneResult.stripExtraFlags || []
+                            );
+                            const nextTokens = [
+                              ...cleaned,
+                              ...(autoTuneResult.recommendedExtraArgs || []),
+                            ];
+                            return formatCliArgv(nextTokens);
+                          });
                         }}
                         className="px-2.5 py-1 rounded-sm bg-accent text-accent-ink text-[11px] font-semibold hover:bg-accent-hover cursor-pointer"
                       >

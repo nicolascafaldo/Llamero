@@ -1256,9 +1256,13 @@ export function clearGgufScanCache(filePath?: string): void {
     const abs = path.resolve(filePath);
     reportCache.delete(abs);
     contextLengthCache.delete(abs);
+    capabilityHintsCache.delete(abs);
+    modelMetadataCache.delete(abs);
   } else {
     reportCache.clear();
     contextLengthCache.clear();
+    capabilityHintsCache.clear();
+    modelMetadataCache.clear();
   }
 }
 
@@ -1460,3 +1464,342 @@ export function readGgufCapabilityHints(filePath: string): GgufCapabilityHints |
     return null;
   }
 }
+
+export interface GgufModelMetadata {
+  architecture: string | null;
+  modelName: string | null;
+  contextLength: number | null;
+  blockCount: number | null;
+  embeddingLength: number | null;
+  headCount: number | null;
+  headCountKv: number | null;
+  /** Number of layers that actually hold KV cache (differs from blockCount on hybrid SSM/DeltaNet models). */
+  kvLayerCount: number | null;
+  keyLength: number | null;
+  valueLength: number | null;
+  expertCount: number | null;
+  expertUsedCount: number | null;
+  leadingDenseBlockCount: number | null;
+  splitCount: number | null;
+  splitNo: number | null;
+  fileType: number | null;
+  /** Exact fraction (0..1) of weight bytes belonging to routed MoE expert tensors, when tensor table fits in header window. */
+  expertWeightFraction: number | null;
+  /** Exact fraction (0..1) of weight bytes belonging to non-repeating tensors (embeddings, output head, final norm). */
+  nonLayerWeightFraction: number | null;
+}
+
+const modelMetadataCache = new Map<
+  string,
+  { mtimeMs: number; size: number; meta: GgufModelMetadata }
+>();
+
+/**
+ * Fast, cached reader that extracts architectural parameters (layer count, KV heads,
+ * attention head dimensions, MoE expert counts, split count, and tensor byte breakdown)
+ * directly from a local GGUF file header for accurate VRAM & layer offload auto-tuning.
+ */
+export function readGgufModelMetadata(filePath: string): GgufModelMetadata | null {
+  try {
+    const absPath = path.resolve(filePath);
+    if (!fs.existsSync(absPath)) return null;
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile() || stat.size < 24) return null;
+
+    const cached = modelMetadataCache.get(absPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.meta;
+    }
+
+    const fd = fs.openSync(absPath, 'r');
+    try {
+      const headLen = Math.min(stat.size, HEAD_READ_WINDOW);
+      const headBuf = readSliceFromFd(fd, 0, headLen);
+      if (headBuf.length < 24 || !headBuf.subarray(0, 4).equals(GGUF_MAGIC)) {
+        return null;
+      }
+
+      const reader = new BoundedReader(headBuf);
+      reader.offset = 4;
+      const version = reader.readUInt32();
+      const tensorCount = reader.readUInt64AsSafeNumber();
+      const kvCount = reader.readUInt64AsSafeNumber();
+      if (
+        version === null ||
+        version < 1 ||
+        version > 3 ||
+        tensorCount === null ||
+        kvCount === null ||
+        kvCount > MAX_KV_COUNT ||
+        tensorCount > MAX_TENSOR_COUNT
+      ) {
+        return null;
+      }
+
+      let architecture: string | null = null;
+      let modelName: string | null = null;
+      let contextLength: number | null = null;
+      let blockCount: number | null = null;
+      let embeddingLength: number | null = null;
+      let headCount: number | null = null;
+      let headCountKv: number | null = null;
+      let kvLayerCount: number | null = null;
+      let keyLength: number | null = null;
+      let valueLength: number | null = null;
+      let expertCount: number | null = null;
+      let expertUsedCount: number | null = null;
+      let leadingDenseBlockCount: number | null = null;
+      let splitCount: number | null = null;
+      let splitNo: number | null = null;
+      let fileType: number | null = null;
+
+      const dummyFindings: GgufSecurityFinding[] = [];
+      let headerWalkComplete = true;
+
+      for (let i = 0; i < kvCount; i++) {
+        const keyRes = reader.readString(4096);
+        if (!keyRes || keyRes.value === null) {
+          headerWalkComplete = false;
+          break;
+        }
+        const key = keyRes.value;
+        const valueType = reader.readUInt32();
+        if (valueType === null) {
+          headerWalkComplete = false;
+          break;
+        }
+
+        // Special-case per-layer head_count_kv arrays (used by hybrid Mamba/DeltaNet/Gemma models)
+        if (
+          valueType === GGUF_TYPE_ARRAY &&
+          key.endsWith('.attention.head_count_kv')
+        ) {
+          const elemType = reader.readUInt32();
+          const elemCount = reader.readUInt64AsSafeNumber();
+          if (elemType === null || elemCount === null) {
+            headerWalkComplete = false;
+            break;
+          }
+          if (elemType in SCALAR_SIZES && elemCount > 0 && elemCount <= 1024) {
+            let sumNonZero = 0;
+            let nonZeroLayers = 0;
+            let readOk = true;
+            for (let idx = 0; idx < elemCount; idx++) {
+              const v = reader.readScalarNumber(elemType);
+              if (v === null) {
+                readOk = false;
+                break;
+              }
+              if (v > 0) {
+                sumNonZero += v;
+                nonZeroLayers++;
+              }
+            }
+            if (!readOk) {
+              headerWalkComplete = false;
+              break;
+            }
+            if (nonZeroLayers > 0) {
+              kvLayerCount = nonZeroLayers;
+              headCountKv = Number((sumNonZero / nonZeroLayers).toFixed(2));
+            }
+            continue;
+          }
+          // Fall back to skipping if unexpected type/size
+          if (elemType in SCALAR_SIZES) {
+            const byteSpan = elemCount * SCALAR_SIZES[elemType];
+            if (!Number.isFinite(byteSpan) || byteSpan < 0 || !reader.skip(byteSpan)) {
+              headerWalkComplete = false;
+              break;
+            }
+            continue;
+          }
+          headerWalkComplete = false;
+          break;
+        }
+
+        const ok = skipOrInspectMetadataValue(reader, key, valueType, dummyFindings, (captured) => {
+          if (key === 'general.architecture' && typeof captured === 'string') {
+            architecture = captured;
+          } else if (key === 'general.name' && typeof captured === 'string') {
+            modelName = captured;
+          } else if (key === 'general.file_type' && typeof captured === 'number') {
+            fileType = Math.round(captured);
+          } else if (key === 'split.count' && typeof captured === 'number' && captured >= 1) {
+            splitCount = Math.round(captured);
+          } else if (key === 'split.no' && typeof captured === 'number' && captured >= 0) {
+            splitNo = Math.round(captured);
+          } else if (
+            (key === 'context_length' || key.endsWith('.context_length')) &&
+            typeof captured === 'number' &&
+            Number.isFinite(captured) &&
+            captured >= 256 &&
+            captured <= 16_777_216
+          ) {
+            contextLength = Math.round(captured);
+          } else if (
+            key.endsWith('.block_count') &&
+            typeof captured === 'number' &&
+            captured >= 1 &&
+            captured <= 1024
+          ) {
+            blockCount = Math.round(captured);
+          } else if (
+            key.endsWith('.embedding_length') &&
+            typeof captured === 'number' &&
+            captured >= 64
+          ) {
+            embeddingLength = Math.round(captured);
+          } else if (
+            key.endsWith('.attention.head_count') &&
+            typeof captured === 'number' &&
+            captured >= 1
+          ) {
+            headCount = Math.round(captured);
+          } else if (
+            key.endsWith('.attention.head_count_kv') &&
+            typeof captured === 'number' &&
+            captured >= 1
+          ) {
+            headCountKv = Math.round(captured);
+          } else if (
+            key.endsWith('.attention.key_length') &&
+            typeof captured === 'number' &&
+            captured >= 16
+          ) {
+            keyLength = Math.round(captured);
+          } else if (
+            key.endsWith('.attention.value_length') &&
+            typeof captured === 'number' &&
+            captured >= 16
+          ) {
+            valueLength = Math.round(captured);
+          } else if (
+            key.endsWith('.expert_count') &&
+            typeof captured === 'number' &&
+            captured >= 1
+          ) {
+            expertCount = Math.round(captured);
+          } else if (
+            key.endsWith('.expert_used_count') &&
+            typeof captured === 'number' &&
+            captured >= 1
+          ) {
+            expertUsedCount = Math.round(captured);
+          } else if (
+            key.endsWith('.leading_dense_block_count') &&
+            typeof captured === 'number' &&
+            captured >= 0
+          ) {
+            leadingDenseBlockCount = Math.round(captured);
+          }
+        });
+        if (!ok) {
+          headerWalkComplete = false;
+          break;
+        }
+      }
+
+      // If the full header fit inside HEAD_READ_WINDOW (and isn't a partial shard), inspect tensor sizes
+      // to compute exact MoE routed-expert vs non-layer byte fractions.
+      let expertWeightFraction: number | null = null;
+      let nonLayerWeightFraction: number | null = null;
+
+      if (headerWalkComplete && tensorCount > 0 && (splitCount === null || splitCount <= 1)) {
+        let totalTensorBytes = 0;
+        let expertBytes = 0;
+        let nonLayerBytes = 0;
+        let parsedAny = true;
+
+        for (let t = 0; t < tensorCount; t++) {
+          const nameRes = reader.readString(512);
+          if (!nameRes || nameRes.value === null) {
+            parsedAny = false;
+            break;
+          }
+          const nDims = reader.readUInt32();
+          if (nDims === null || nDims > 16) {
+            parsedAny = false;
+            break;
+          }
+          let elemCount = 1;
+          for (let d = 0; d < nDims; d++) {
+            const dim = reader.readUInt64AsSafeNumber();
+            if (dim === null) {
+              parsedAny = false;
+              break;
+            }
+            elemCount *= dim;
+          }
+          if (!parsedAny) break;
+
+          const ggmlType = reader.readUInt32();
+          const tensorOffset = reader.readUInt64AsSafeNumber();
+          if (ggmlType === null || tensorOffset === null) {
+            parsedAny = false;
+            break;
+          }
+
+          const typeInfo = GGML_TYPE_INFO[ggmlType];
+          const byteSize = typeInfo
+            ? Math.ceil(elemCount / typeInfo.blockSize) * typeInfo.typeSize
+            : elemCount * 0.6; // safe approximate fallback for newer quant types
+
+          totalTensorBytes += byteSize;
+          const tName = nameRes.value;
+          if (!tName.startsWith('blk.')) {
+            nonLayerBytes += byteSize;
+          } else if (
+            /\.ffn_(?:gate|up|down|gate_up)_exps\b/i.test(tName) ||
+            /\.ffn_(?:gate|up|down)\.\d+\./i.test(tName)
+          ) {
+            expertBytes += byteSize;
+          }
+        }
+
+        if (parsedAny && totalTensorBytes > 0) {
+          if (expertBytes > 0) {
+            expertWeightFraction = Number((expertBytes / totalTensorBytes).toFixed(4));
+          }
+          nonLayerWeightFraction = Number((nonLayerBytes / totalTensorBytes).toFixed(4));
+        }
+      }
+
+      if (kvLayerCount === null && blockCount !== null) {
+        kvLayerCount = blockCount;
+      }
+
+      const meta: GgufModelMetadata = {
+        architecture,
+        modelName,
+        contextLength,
+        blockCount,
+        embeddingLength,
+        headCount,
+        headCountKv,
+        kvLayerCount,
+        keyLength,
+        valueLength,
+        expertCount,
+        expertUsedCount,
+        leadingDenseBlockCount,
+        splitCount,
+        splitNo,
+        fileType,
+        expertWeightFraction,
+        nonLayerWeightFraction,
+      };
+      modelMetadataCache.set(absPath, {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        meta,
+      });
+      return meta;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+

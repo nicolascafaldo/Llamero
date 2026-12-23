@@ -28,8 +28,9 @@ import {
   writeLlameroJsonc,
 } from './extensionsStore.ts';
 import { loadHarnessConfig, saveHarnessConfig } from './harnessStore.ts';
+import { resolveAppPath } from './appRoot.ts';
 
-const LLAMAD_DIR = path.resolve(process.cwd(), '.llamad');
+const LLAMAD_DIR = resolveAppPath('.llamad');
 const STORE_CACHE_FILE = path.join(LLAMAD_DIR, 'store-cache.json');
 const STORE_INSTALLED_FILE = path.join(LLAMAD_DIR, 'store-installed.json');
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes

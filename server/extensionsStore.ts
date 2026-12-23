@@ -16,6 +16,7 @@ import {
 } from '../shared/harnessTypes.ts';
 import type { StoreRegistryConfig } from '../shared/storeTypes.ts';
 import { getEnrichedEnv } from './hostEnvironment.ts';
+import { resolveAppPath } from './appRoot.ts';
 
 const BUILTIN_TOOL_NAMES = new Set(BUILTIN_TOOL_CATALOG.map((t) => t.name));
 
@@ -25,8 +26,8 @@ export function getExtensionsPaths(): ExtensionsPaths {
     ? path.resolve(
         rawRoot.startsWith('~/') ? path.join(os.homedir(), rawRoot.slice(2)) : rawRoot
       )
-    : path.resolve(process.cwd(), 'extensions');
-  const configFile = path.resolve(process.cwd(), 'llamero.jsonc');
+    : resolveAppPath('extensions');
+  const configFile = resolveAppPath('llamero.jsonc');
   return {
     configFile,
     rootDir,

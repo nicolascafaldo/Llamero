@@ -4,6 +4,10 @@ import type { DaemonConfig, GgufSecurityReport, LocalGgufFile } from '../shared/
 import { detectModelCapabilities } from '../shared/modelCapabilities.ts';
 import { estimateVramGb, extractQuantization } from './hfService.ts';
 import { getCachedGgufScan, readGgufCapabilityHints, scanGgufFile } from './ggufSecurityScanner.ts';
+import { LLAMERO_APP_ROOT, resolveModelsDir } from './appRoot.ts';
+import { resolveLocalModelPath } from './configStore.ts';
+import { LLAMERO_APP_ROOT, resolveModelsDir } from './appRoot.ts';
+import { resolveLocalModelPath } from './configStore.ts';
 
 const MAX_SCAN_DEPTH = 3;
 const MAX_FILES = 200;
@@ -26,7 +30,7 @@ export function scanLocalGgufFiles(config: DaemonConfig): {
   files: LocalGgufFile[];
 } {
   const configuredDir = config.modelsDir || './models';
-  const resolvedDir = path.resolve(process.cwd(), configuredDir);
+  const resolvedDir = resolveModelsDir(configuredDir);
 
   if (!fs.existsSync(resolvedDir)) {
     return {
@@ -54,7 +58,7 @@ export function scanLocalGgufFiles(config: DaemonConfig): {
   const aliasByFilename = new Map<string, string[]>();
   for (const model of Object.values(config.models)) {
     if (model.ggufPath) {
-      const abs = path.resolve(process.cwd(), model.ggufPath);
+      const abs = resolveLocalModelPath(model.ggufPath, config.modelsDir);
       const list = aliasByPath.get(abs) || [];
       list.push(model.alias);
       aliasByPath.set(abs, list);
@@ -89,10 +93,10 @@ export function scanLocalGgufFiles(config: DaemonConfig): {
           const realFile = fs.realpathSync(fullPath);
           if (!realFile.startsWith(realBaseDir + path.sep)) continue;
           const stat = fs.statSync(fullPath);
-          const relToCwd = path.relative(process.cwd(), fullPath);
+          const relToApp = path.relative(LLAMERO_APP_ROOT, fullPath);
           const relativePath =
-            !relToCwd.startsWith('..') && !path.isAbsolute(relToCwd)
-              ? `./${relToCwd.split(path.sep).join('/')}`
+            !relToApp.startsWith('..') && !path.isAbsolute(relToApp)
+              ? `./${relToApp.split(path.sep).join('/')}`
               : fullPath;
 
           const matched = new Set<string>([

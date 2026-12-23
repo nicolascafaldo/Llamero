@@ -11,21 +11,10 @@
         "command": ["python3", "./extensions/mcps/code-safety-scan/mcp_server.py"],
         "enabled": true
       },
-      "comfyui": {
-        "type": "local",
-        "command": ["python3", "./extensions/mcps/comfyui_mcp/server.py"],
-        "enabled": true
-      },
       "device-onboarding": {
         "type": "local",
         // Cleanroom: detects and plans only; flashing requires explicit user confirmation.
         "command": ["python3", "./extensions/mcps/device-onboarding/mcp_server.py"],
-        "enabled": true
-      },
-      "firebase": {
-        "type": "local",
-        "command": ["firebase", "mcp"],
-        "timeout": { "startup": 60000, "catalog": 120000, "execution": 600000 },
         "enabled": true
       },
       "github": {
@@ -57,20 +46,10 @@
         // Sign in via Tooling -> MCP Servers -> Sign in (OAuth 2.1)
         "enabled": true
       },
-      "plugin-validators": {
-        "type": "local",
-        "command": ["python3", "./extensions/mcps/plugin-validators/mcp_server.py"],
-        "enabled": true
-      },
       "private-mcp-tunnel": {
         "type": "local",
         // Preflight checks only; starting/stopping tunnels stays user-confirmed.
         "command": ["python3", "./extensions/mcps/private-mcp-tunnel/mcp_server.py"],
-        "enabled": true
-      },
-      "system-skills": {
-        "type": "local",
-        "command": ["python3", "./extensions/mcps/cleanroom_codex_tools/codex-tools-mcp/server.py"],
         "enabled": true
       }
     }

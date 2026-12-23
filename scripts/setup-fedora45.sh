@@ -36,10 +36,14 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -f "${SCRIPT_DIR}/package.json" || -f "${SCRIPT_DIR}/server.mjs" ]]; then
+if [[ -f "${SCRIPT_DIR}/server.mjs" || -f "${SCRIPT_DIR}/server.ts" ]]; then
   APP_DIR="${SCRIPT_DIR}"
-elif [[ -f "${SCRIPT_DIR}/../package.json" || -f "${SCRIPT_DIR}/../server.mjs" ]]; then
+elif [[ -f "${SCRIPT_DIR}/../server.mjs" || -f "${SCRIPT_DIR}/../server.ts" ]]; then
   APP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+elif [[ -f "${SCRIPT_DIR}/llamero/server.mjs" || -f "${SCRIPT_DIR}/llamero/server.ts" ]]; then
+  APP_DIR="${SCRIPT_DIR}/llamero"
+elif [[ -f "${HOME}/llamero/server.mjs" || -f "${HOME}/llamero/server.ts" ]]; then
+  APP_DIR="${HOME}/llamero"
 else
   APP_DIR="${SCRIPT_DIR}"
 fi
@@ -983,9 +987,20 @@ else
   unset_env_var "HSA_OVERRIDE_GFX_VERSION"
 fi
 
-if [[ -f "${APP_DIR}/models.yaml" && "${LLAMA_SERVER_PATH}" == /* ]]; then
-  sed -i "s|^llamaServerBin:.*|llamaServerBin: ${LLAMA_SERVER_PATH}|" "${APP_DIR}/models.yaml"
-  log_ok "Updated llamaServerBin in ${APP_DIR}/models.yaml"
+if [[ -f "${APP_DIR}/models.yaml" ]]; then
+  if [[ "${LLAMA_SERVER_PATH}" == /* ]]; then
+    sed -i "s|^llamaServerBin:.*|llamaServerBin: ${LLAMA_SERVER_PATH}|" "${APP_DIR}/models.yaml"
+  fi
+  if grep -q '^modelsDir:' "${APP_DIR}/models.yaml"; then
+    sed -i "s|^modelsDir:.*|modelsDir: ${MODELS_DIR}|" "${APP_DIR}/models.yaml"
+  else
+    echo "modelsDir: ${MODELS_DIR}" >> "${APP_DIR}/models.yaml"
+  fi
+  log_ok "Updated llamaServerBin and modelsDir (${MODELS_DIR}) in ${APP_DIR}/models.yaml"
+fi
+
+if [[ "${APP_DIR}" != "${HOME}" && -f "${HOME}/models.yaml" ]]; then
+  log_warn "Detected a stray ${HOME}/models.yaml outside ${APP_DIR}. Llamero uses ${APP_DIR}/models.yaml; you can remove or merge the stray file in \$HOME."
 fi
 
 # ------------------------------------------------------------------------------

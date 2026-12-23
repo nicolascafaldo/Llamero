@@ -10,8 +10,9 @@ import type {
   OAuthStateSnapshot,
   ProviderModelOption,
 } from '../shared/oauthTypes.ts';
+import { resolveAppPath } from './appRoot.ts';
 
-const STATE_DIR = path.resolve(process.cwd(), '.llamad');
+const STATE_DIR = resolveAppPath('.llamad');
 const TOKENS_FILE = path.join(STATE_DIR, 'oauth-tokens.json');
 
 export const OAUTH_STATE_COOKIE = 'oauth_state_nonce';

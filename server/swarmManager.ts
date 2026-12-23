@@ -18,8 +18,9 @@ import type {
 import type { AgentOrchestrator, SwarmToolDelegate } from './agentOrchestrator.ts';
 import type { LlamaLifecycleManager } from './lifecycle.ts';
 import { resolveWorkspaceRoot } from './workspaceService.ts';
+import { resolveAppPath } from './appRoot.ts';
 
-const SWARMS_STORE_DIR = path.resolve(process.cwd(), '.llamad', 'swarms');
+const SWARMS_STORE_DIR = resolveAppPath('.llamad', 'swarms');
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const MAX_BOARD_MESSAGES_IN_MEMORY = 400;
 const MAX_SWARM_MD_CHARS = 4000;

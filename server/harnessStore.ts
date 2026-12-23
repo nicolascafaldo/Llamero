@@ -21,7 +21,9 @@ import {
   writeLlameroJsonc,
 } from './extensionsStore.ts';
 
-const LLAMAD_STATE_DIR = path.resolve(process.cwd(), '.llamad');
+import { resolveAppPath } from './appRoot.ts';
+
+const LLAMAD_STATE_DIR = resolveAppPath('.llamad');
 const HARNESS_CONFIG_PATH = path.join(LLAMAD_STATE_DIR, 'harness.json');
 const SESSIONS_DIR = path.join(LLAMAD_STATE_DIR, 'sessions');
 const ARTIFACTS_DIR = path.join(LLAMAD_STATE_DIR, 'artifacts');

@@ -15,9 +15,10 @@ import type {
 import { buildLlamaServerCommand, formatShellPreview, resolveLocalModelPath } from './configStore.ts';
 import { readGgufBaseContextLength, scanGgufFile } from './ggufSecurityScanner.ts';
 import { findBinaryInPath, getEnrichedEnv } from './hostEnvironment.ts';
+import { resolveAppPath } from './appRoot.ts';
 
 const MAX_LOG_ENTRIES = 400;
-const MOCK_CHILD_SCRIPT = path.resolve(process.cwd(), 'server', 'mockLlamaChild.mjs');
+const MOCK_CHILD_SCRIPT = resolveAppPath('server', 'mockLlamaChild.mjs');
 
 function findBinary(binName: string): string | null {
   const cleaned = binName.trim();
@@ -251,7 +252,7 @@ export class LlamaLifecycleManager extends EventEmitter {
       const model = this.config.models[alias];
       if (model && model.source === 'local' && model.ggufPath) {
         const resolved = resolveLocalModelPath(model.ggufPath, this.config.modelsDir);
-        const abs = path.isAbsolute(resolved) ? resolved : path.resolve(process.cwd(), resolved);
+        const abs = path.isAbsolute(resolved) ? resolved : resolveAppPath(resolved);
         const parsed = readGgufBaseContextLength(abs);
         if (parsed?.contextLength) {
           baseModelCtxSize = parsed.contextLength;
@@ -379,7 +380,7 @@ export class LlamaLifecycleManager extends EventEmitter {
       const model = this.config.models[alias];
       if (model && model.source === 'local' && model.ggufPath) {
         const resolved = resolveLocalModelPath(model.ggufPath, this.config.modelsDir);
-        const abs = path.isAbsolute(resolved) ? resolved : path.resolve(process.cwd(), resolved);
+        const abs = path.isAbsolute(resolved) ? resolved : resolveAppPath(resolved);
         const parsed = readGgufBaseContextLength(abs);
         if (parsed?.contextLength) {
           baseCtx = parsed.contextLength;
@@ -644,7 +645,7 @@ export class LlamaLifecycleManager extends EventEmitter {
     // Pre-validate local GGUF paths; run head/metadata/tail security scan only when user has enabled ggufSecurityScan
     const verifyLocalGguf = (label: string, rawPath: string, missingError: (absPath: string) => string) => {
       const resolved = resolveLocalModelPath(rawPath, this.config.modelsDir);
-      const absCheck = path.isAbsolute(resolved) ? resolved : path.resolve(process.cwd(), resolved);
+      const absCheck = path.isAbsolute(resolved) ? resolved : resolveAppPath(resolved);
       if (!fs.existsSync(absCheck)) {
         if (mode === 'live') {
           this.state = 'error';

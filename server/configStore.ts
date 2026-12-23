@@ -28,7 +28,9 @@ import {
   serializeExtraFlagMap,
 } from '../shared/llamaFlags.ts';
 
-export const CONFIG_FILE_PATH = path.resolve(process.cwd(), 'models.yaml');
+import { resolveAppPath, resolveModelsDir } from './appRoot.ts';
+
+export const CONFIG_FILE_PATH = resolveAppPath('models.yaml');
 
 const ALIAS_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,79}$/;
 const SAFE_CORES_PATTERN = /^[0-9,-]{1,32}$/;
@@ -385,8 +387,8 @@ export function parseAndSaveRawYaml(rawYaml: string): { config: DaemonConfig; ya
 }
 
 /**
- * Resolves a local GGUF path cleanly: supports ~/ expansion, paths relative to cwd,
- * paths relative to $HOME (e.g. `.llm/Base_Models/model.gguf`), and paths relative to modelsDir.
+ * Resolves a local GGUF path cleanly: supports ~/ expansion, paths relative to the Llamero
+ * app root (where models.yaml lives), paths relative to modelsDir, and $HOME fallbacks.
  */
 export function resolveLocalModelPath(rawPath: string, modelsDir?: string): string {
   const trimmed = rawPath.trim();
@@ -403,15 +405,21 @@ export function resolveLocalModelPath(rawPath: string, modelsDir?: string): stri
     return expanded;
   }
 
-  const candidates = [
-    path.resolve(process.cwd(), expanded),
-    path.resolve(os.homedir(), expanded),
-  ];
+  const candidates: string[] = [resolveAppPath(expanded)];
   if (modelsDir) {
-    const resolvedModelsDir = modelsDir.startsWith('~/')
-      ? path.join(os.homedir(), modelsDir.slice(2))
-      : path.resolve(process.cwd(), modelsDir);
-    candidates.push(path.resolve(resolvedModelsDir, expanded));
+    const resolvedModelsDir = resolveModelsDir(modelsDir);
+    const fromModelsDir = path.resolve(resolvedModelsDir, expanded);
+    if (!candidates.includes(fromModelsDir)) {
+      candidates.push(fromModelsDir);
+    }
+  }
+  const cwdCandidate = path.resolve(process.cwd(), expanded);
+  if (!candidates.includes(cwdCandidate)) {
+    candidates.push(cwdCandidate);
+  }
+  const homeCandidate = path.resolve(os.homedir(), expanded);
+  if (!candidates.includes(homeCandidate)) {
+    candidates.push(homeCandidate);
   }
 
   for (const candidate of candidates) {
@@ -420,7 +428,7 @@ export function resolveLocalModelPath(rawPath: string, modelsDir?: string): stri
     }
   }
 
-  return expanded;
+  return resolveAppPath(expanded);
 }
 
 /**

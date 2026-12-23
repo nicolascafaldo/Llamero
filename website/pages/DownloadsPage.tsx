@@ -172,8 +172,8 @@ chmod +x setup-fedora45.sh
                   Complete standalone archive containing the Llamero daemon, web studio with live
                   browser preview, Electron desktop launcher, 17 built-in specialist personas,
                   pre-load GGUF security scanner, WireGuard/Tor tunnel manager, starter models.yaml
-                  and llamero.jsonc, setup-fedora45.sh, and the bundled extensions suite (13 MCP
-                  servers + 49 SKILL.md plugins).
+                  and llamero.jsonc, setup-fedora45.sh, and the bundled extensions suite (8 MCP
+                  servers, 22 SKILL.md plugins, and 7 custom tools).
                 </p>
               </div>
 
@@ -470,7 +470,7 @@ chmod +x setup-fedora45.sh
               <div className="min-w-0">
                 <div className="font-mono text-sm font-medium text-ink">llamero.jsonc</div>
                 <div className="text-xs text-ink-muted mt-0.5">
-                  Pre-wired 13 MCP server definitions (local stdio &amp; OAuth 2.1 remote) ·{' '}
+                  Pre-wired 8 MCP server definitions (5 local stdio &amp; 3 OAuth 2.1 / Bearer remote) ·{' '}
                   <span className="tabular-nums">{formatBytes(jsoncArt?.sizeBytes || 3164)}</span>
                 </div>
               </div>
