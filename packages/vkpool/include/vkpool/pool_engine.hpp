@@ -69,12 +69,25 @@ public:
     PlacementPlanner* planner() { return planner_.get(); }
 
 private:
-    struct ShadowBuffer {
+    struct CachedPipeline {
         uint32_t device_idx = 0;
-        VkBuffer buffer = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        size_t size_bytes = 0;
+        VkShaderModule shader_mod = VK_NULL_HANDLE;
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
     };
+
+    VkResult get_or_create_pipeline(
+        uint32_t device_idx,
+        const uint32_t* spirv_code,
+        size_t spirv_byte_size,
+        const char* entry_point,
+        uint32_t buffer_count,
+        uint32_t push_constant_bytes,
+        CachedPipeline* out_cached
+    );
+
+    VkBuffer get_buffer_on_device_locked(VirtualBuffer& vb, uint32_t dev_idx);
 
     VkResult create_device_buffer(
         uint32_t device_idx,
@@ -97,6 +110,9 @@ private:
     mutable std::mutex buffers_mutex_;
     std::unordered_map<vkpool_buffer_id_t, VirtualBuffer> buffers_;
     std::atomic<vkpool_buffer_id_t> next_buffer_id_{1};
+
+    std::mutex pipeline_cache_mutex_;
+    std::unordered_map<uint64_t, CachedPipeline> pipeline_cache_;
 
     std::atomic<uint64_t> total_dispatches_{0};
     std::atomic<uint64_t> local_dispatches_{0};

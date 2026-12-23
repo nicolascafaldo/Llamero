@@ -28,7 +28,16 @@ VkResult TransferEngine::initialize(
     }
 
     const size_t n = devices_->device_count();
-    pair_p2p_disabled_.assign(n * n, 0);
+    p2p_channels_.clear();
+    p2p_channels_.resize(n * n);
+    for (uint32_t s = 0; s < n; ++s) {
+        for (uint32_t d = 0; d < n; ++d) {
+            auto& ch = p2p_channels_[static_cast<size_t>(s) * n + d];
+            ch.src_device = s;
+            ch.dst_device = d;
+            ch.mutex = std::make_unique<std::mutex>();
+        }
+    }
 
     rings_.resize(n);
     for (uint32_t i = 0; i < devices_->device_count(); ++i) {
@@ -127,6 +136,24 @@ VkResult TransferEngine::create_staging_ring(uint32_t device_idx) {
 
 void TransferEngine::shutdown() {
     if (!devices_) return;
+    for (auto& ch : p2p_channels_) {
+        if (ch.src_device < devices_->device_count()) {
+            VkDevice sdev = devices_->device(ch.src_device).device;
+            if (sdev != VK_NULL_HANDLE) {
+                if (ch.src_buf != VK_NULL_HANDLE) vkDestroyBuffer(sdev, ch.src_buf, nullptr);
+                if (ch.src_mem != VK_NULL_HANDLE) vkFreeMemory(sdev, ch.src_mem, nullptr);
+            }
+        }
+        if (ch.dst_device < devices_->device_count()) {
+            VkDevice ddev = devices_->device(ch.dst_device).device;
+            if (ddev != VK_NULL_HANDLE) {
+                if (ch.dst_buf != VK_NULL_HANDLE) vkDestroyBuffer(ddev, ch.dst_buf, nullptr);
+                if (ch.dst_mem != VK_NULL_HANDLE) vkFreeMemory(ddev, ch.dst_mem, nullptr);
+            }
+        }
+    }
+    p2p_channels_.clear();
+
     for (auto& ring : rings_) {
         if (ring.device_index >= devices_->device_count()) continue;
         auto& dev = devices_->device(ring.device_index);
@@ -311,6 +338,125 @@ VkResult TransferEngine::copy_same_device(
     return vkWaitForFences(dev.device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
 }
 
+bool TransferEngine::ensure_dmabuf_channel_locked(DmabufPeerChannel& ch) {
+    if (ch.attempted) return ch.supported;
+    ch.attempted = true;
+    ch.supported = false;
+
+    auto& sdev = devices_->device(ch.src_device);
+    auto& ddev = devices_->device(ch.dst_device);
+    if (!sdev.supports_dmabuf_p2p || !ddev.supports_dmabuf_p2p || !sdev.pfn_get_memory_fd) {
+        return false;
+    }
+
+    constexpr VkExternalMemoryHandleTypeFlagBits kHandleType =
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+    const size_t cap = chunk_bytes_;
+    VkExternalMemoryBufferCreateInfo ext_bci{};
+    ext_bci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    ext_bci.handleTypes = kHandleType;
+
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.pNext = &ext_bci;
+    bci.size = cap;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    int dmabuf_fd = -1;
+    bool fd_transferred = false;
+
+    auto abort_init = [&]() {
+        if (ch.dst_buf != VK_NULL_HANDLE) {
+            vkDestroyBuffer(ddev.device, ch.dst_buf, nullptr);
+            ch.dst_buf = VK_NULL_HANDLE;
+        }
+        if (ch.dst_mem != VK_NULL_HANDLE) {
+            vkFreeMemory(ddev.device, ch.dst_mem, nullptr);
+            ch.dst_mem = VK_NULL_HANDLE;
+        }
+        if (dmabuf_fd >= 0 && !fd_transferred) close(dmabuf_fd);
+        if (ch.src_buf != VK_NULL_HANDLE) {
+            vkDestroyBuffer(sdev.device, ch.src_buf, nullptr);
+            ch.src_buf = VK_NULL_HANDLE;
+        }
+        if (ch.src_mem != VK_NULL_HANDLE) {
+            vkFreeMemory(sdev.device, ch.src_mem, nullptr);
+            ch.src_mem = VK_NULL_HANDLE;
+        }
+        return false;
+    };
+
+    if (vkCreateBuffer(sdev.device, &bci, nullptr, &ch.src_buf) != VK_SUCCESS) return abort_init();
+
+    VkMemoryRequirements src_req{};
+    vkGetBufferMemoryRequirements(sdev.device, ch.src_buf, &src_req);
+    uint32_t src_mem_type = DeviceManager::find_memory_type(
+        sdev.memory_properties, src_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0
+    );
+    if (src_mem_type == UINT32_MAX) return abort_init();
+
+    VkExportMemoryAllocateInfo export_ai{};
+    export_ai.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+    export_ai.handleTypes = kHandleType;
+
+    VkMemoryAllocateInfo src_mai{};
+    src_mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    src_mai.pNext = &export_ai;
+    src_mai.allocationSize = src_req.size;
+    src_mai.memoryTypeIndex = src_mem_type;
+
+    if (vkAllocateMemory(sdev.device, &src_mai, nullptr, &ch.src_mem) != VK_SUCCESS ||
+        vkBindBufferMemory(sdev.device, ch.src_buf, ch.src_mem, 0) != VK_SUCCESS) {
+        return abort_init();
+    }
+
+    VkMemoryGetFdInfoKHR get_fd{};
+    get_fd.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+    get_fd.memory = ch.src_mem;
+    get_fd.handleType = kHandleType;
+    if (sdev.pfn_get_memory_fd(sdev.device, &get_fd, &dmabuf_fd) != VK_SUCCESS || dmabuf_fd < 0) {
+        return abort_init();
+    }
+
+    if (vkCreateBuffer(ddev.device, &bci, nullptr, &ch.dst_buf) != VK_SUCCESS) return abort_init();
+
+    VkMemoryRequirements dst_req{};
+    vkGetBufferMemoryRequirements(ddev.device, ch.dst_buf, &dst_req);
+    uint32_t dst_mem_type = DeviceManager::find_memory_type(
+        ddev.memory_properties, dst_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0
+    );
+    if (dst_mem_type == UINT32_MAX) {
+        dst_mem_type = DeviceManager::find_memory_type(ddev.memory_properties, dst_req.memoryTypeBits, 0, 0);
+    }
+    if (dst_mem_type == UINT32_MAX) return abort_init();
+
+    VkImportMemoryFdInfoKHR import_fd{};
+    import_fd.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+    import_fd.handleType = kHandleType;
+    import_fd.fd = dmabuf_fd;
+
+    VkMemoryAllocateInfo dst_mai{};
+    dst_mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    dst_mai.pNext = &import_fd;
+    dst_mai.allocationSize = std::max(src_req.size, dst_req.size);
+    dst_mai.memoryTypeIndex = dst_mem_type;
+
+    if (vkAllocateMemory(ddev.device, &dst_mai, nullptr, &ch.dst_mem) != VK_SUCCESS) {
+        return abort_init();
+    }
+    fd_transferred = true;
+
+    if (vkBindBufferMemory(ddev.device, ch.dst_buf, ch.dst_mem, 0) != VK_SUCCESS) {
+        return abort_init();
+    }
+
+    ch.capacity_bytes = cap;
+    ch.supported = true;
+    return true;
+}
+
 bool TransferEngine::try_copy_dmabuf_p2p(
     uint32_t src_device,
     VkBuffer src_buffer,
@@ -325,164 +471,25 @@ bool TransferEngine::try_copy_dmabuf_p2p(
     if (src_device >= n || dst_device >= n || src_device == dst_device) return false;
 
     const size_t pair_idx = static_cast<size_t>(src_device) * n + dst_device;
-    {
-        std::lock_guard<std::mutex> lock(p2p_cache_mutex_);
-        if (pair_idx >= pair_p2p_disabled_.size() || pair_p2p_disabled_[pair_idx] != 0) {
-            return false;
-        }
-    }
+    if (pair_idx >= p2p_channels_.size()) return false;
 
-    auto& sdev = devices_->device(src_device);
-    auto& ddev = devices_->device(dst_device);
-    if (!sdev.supports_dmabuf_p2p || !ddev.supports_dmabuf_p2p || !sdev.pfn_get_memory_fd) {
-        std::lock_guard<std::mutex> lock(p2p_cache_mutex_);
-        pair_p2p_disabled_[pair_idx] = 1;
+    auto& ch = p2p_channels_[pair_idx];
+    std::lock_guard<std::mutex> lock(*ch.mutex);
+    if (!ensure_dmabuf_channel_locked(ch)) {
         return false;
     }
 
     const auto t0 = std::chrono::steady_clock::now();
-    constexpr VkExternalMemoryHandleTypeFlagBits kHandleType =
-        VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-
-    auto disable_pair = [&]() {
-        std::lock_guard<std::mutex> lock(p2p_cache_mutex_);
-        pair_p2p_disabled_[pair_idx] = 1;
-    };
-
-    // 1. Create exportable peer buffer on src_device
-    VkExternalMemoryBufferCreateInfo ext_bci{};
-    ext_bci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
-    ext_bci.handleTypes = kHandleType;
-
-    VkBufferCreateInfo src_bci{};
-    src_bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    src_bci.pNext = &ext_bci;
-    src_bci.size = size_bytes;
-    src_bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    src_bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-    VkBuffer exp_buf = VK_NULL_HANDLE;
-    VkDeviceMemory exp_mem = VK_NULL_HANDLE;
-    VkBuffer imp_buf = VK_NULL_HANDLE;
-    VkDeviceMemory imp_mem = VK_NULL_HANDLE;
-    int dmabuf_fd = -1;
-    bool fd_transferred = false;
-
-    auto cleanup = [&]() {
-        if (imp_buf != VK_NULL_HANDLE) vkDestroyBuffer(ddev.device, imp_buf, nullptr);
-        if (imp_mem != VK_NULL_HANDLE) vkFreeMemory(ddev.device, imp_mem, nullptr);
-        if (dmabuf_fd >= 0 && !fd_transferred) close(dmabuf_fd);
-        if (exp_buf != VK_NULL_HANDLE) vkDestroyBuffer(sdev.device, exp_buf, nullptr);
-        if (exp_mem != VK_NULL_HANDLE) vkFreeMemory(sdev.device, exp_mem, nullptr);
-    };
-
-    if (vkCreateBuffer(sdev.device, &src_bci, nullptr, &exp_buf) != VK_SUCCESS) {
-        disable_pair();
-        cleanup();
-        return false;
+    size_t copied = 0;
+    while (copied < size_bytes) {
+        const size_t chunk = std::min(size_bytes - copied, ch.capacity_bytes);
+        if (copy_same_device(src_device, src_buffer, src_offset + copied, ch.src_buf, 0, chunk) != VK_SUCCESS ||
+            copy_same_device(dst_device, ch.dst_buf, 0, dst_buffer, dst_offset + copied, chunk) != VK_SUCCESS) {
+            ch.supported = false;
+            return false;
+        }
+        copied += chunk;
     }
-
-    VkMemoryRequirements src_req{};
-    vkGetBufferMemoryRequirements(sdev.device, exp_buf, &src_req);
-    uint32_t src_mem_type = DeviceManager::find_memory_type(
-        sdev.memory_properties, src_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0
-    );
-    if (src_mem_type == UINT32_MAX) {
-        disable_pair();
-        cleanup();
-        return false;
-    }
-
-    VkExportMemoryAllocateInfo export_ai{};
-    export_ai.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
-    export_ai.handleTypes = kHandleType;
-
-    VkMemoryAllocateInfo src_mai{};
-    src_mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    src_mai.pNext = &export_ai;
-    src_mai.allocationSize = src_req.size;
-    src_mai.memoryTypeIndex = src_mem_type;
-
-    if (vkAllocateMemory(sdev.device, &src_mai, nullptr, &exp_mem) != VK_SUCCESS ||
-        vkBindBufferMemory(sdev.device, exp_buf, exp_mem, 0) != VK_SUCCESS) {
-        disable_pair();
-        cleanup();
-        return false;
-    }
-
-    // 2. Copy src_buffer -> exp_buf on src_device
-    if (copy_same_device(src_device, src_buffer, src_offset, exp_buf, 0, size_bytes) != VK_SUCCESS) {
-        disable_pair();
-        cleanup();
-        return false;
-    }
-
-    // 3. Export Linux dma-buf fd
-    VkMemoryGetFdInfoKHR get_fd{};
-    get_fd.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
-    get_fd.memory = exp_mem;
-    get_fd.handleType = kHandleType;
-    if (sdev.pfn_get_memory_fd(sdev.device, &get_fd, &dmabuf_fd) != VK_SUCCESS || dmabuf_fd < 0) {
-        disable_pair();
-        cleanup();
-        return false;
-    }
-
-    // 4. Import dma-buf fd directly into dst_device
-    VkBufferCreateInfo dst_bci = src_bci;
-    if (vkCreateBuffer(ddev.device, &dst_bci, nullptr, &imp_buf) != VK_SUCCESS) {
-        disable_pair();
-        cleanup();
-        return false;
-    }
-
-    VkMemoryRequirements dst_req{};
-    vkGetBufferMemoryRequirements(ddev.device, imp_buf, &dst_req);
-    uint32_t dst_mem_type = DeviceManager::find_memory_type(
-        ddev.memory_properties, dst_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0
-    );
-    if (dst_mem_type == UINT32_MAX) {
-        dst_mem_type = DeviceManager::find_memory_type(ddev.memory_properties, dst_req.memoryTypeBits, 0, 0);
-    }
-    if (dst_mem_type == UINT32_MAX) {
-        disable_pair();
-        cleanup();
-        return false;
-    }
-
-    VkImportMemoryFdInfoKHR import_fd{};
-    import_fd.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
-    import_fd.handleType = kHandleType;
-    import_fd.fd = dmabuf_fd;
-
-    VkMemoryAllocateInfo dst_mai{};
-    dst_mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    dst_mai.pNext = &import_fd;
-    dst_mai.allocationSize = std::max(src_req.size, dst_req.size);
-    dst_mai.memoryTypeIndex = dst_mem_type;
-
-    if (vkAllocateMemory(ddev.device, &dst_mai, nullptr, &imp_mem) != VK_SUCCESS) {
-        disable_pair();
-        cleanup();
-        return false;
-    }
-    // Vulkan spec: successful import takes ownership of dmabuf_fd
-    fd_transferred = true;
-
-    if (vkBindBufferMemory(ddev.device, imp_buf, imp_mem, 0) != VK_SUCCESS) {
-        disable_pair();
-        cleanup();
-        return false;
-    }
-
-    // 5. Single-hop peer DMA copy imp_buf -> dst_buffer on dst_device
-    if (copy_same_device(dst_device, imp_buf, 0, dst_buffer, dst_offset, size_bytes) != VK_SUCCESS) {
-        disable_pair();
-        cleanup();
-        return false;
-    }
-
-    cleanup();
 
     const auto t1 = std::chrono::steady_clock::now();
     const uint64_t elapsed_ns = static_cast<uint64_t>(

@@ -108,12 +108,25 @@ private:
         uint32_t cursor = 0;
     };
 
+    struct DmabufPeerChannel {
+        uint32_t src_device = 0;
+        uint32_t dst_device = 0;
+        bool attempted = false;
+        bool supported = false;
+        size_t capacity_bytes = 0;
+        VkBuffer src_buf = VK_NULL_HANDLE;
+        VkDeviceMemory src_mem = VK_NULL_HANDLE;
+        VkBuffer dst_buf = VK_NULL_HANDLE;
+        VkDeviceMemory dst_mem = VK_NULL_HANDLE;
+        std::unique_ptr<std::mutex> mutex;
+    };
+
     VkResult create_staging_ring(uint32_t device_idx);
+    bool ensure_dmabuf_channel_locked(DmabufPeerChannel& ch);
 
     /**
-     * Attempt zero-copy Linux dma-buf P2P transfer between src_device and dst_device.
-     * Returns true if transfer succeeded via dma-buf P2P, or false to fall back to
-     * the pipelined pinned host-RAM staging ring.
+     * Attempt zero-copy Linux dma-buf P2P transfer using a persistent pre-exported
+     * peer ring buffer (zero per-transfer GEM allocations or fd imports).
      */
     bool try_copy_dmabuf_p2p(
         uint32_t src_device,
@@ -130,8 +143,7 @@ private:
     uint32_t ring_depth_ = 4;
     bool enable_dmabuf_p2p_ = true;
     std::vector<DeviceStagingRing> rings_;
-    std::mutex p2p_cache_mutex_;
-    std::vector<uint8_t> pair_p2p_disabled_;
+    std::vector<DmabufPeerChannel> p2p_channels_;
 
     std::atomic<uint64_t> cross_gpu_transfers_{0};
     std::atomic<uint64_t> cross_gpu_bytes_{0};

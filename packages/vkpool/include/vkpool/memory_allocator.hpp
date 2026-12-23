@@ -68,6 +68,11 @@ private:
  * on its home GPU (or pinned host-visible memory if spilled to host overflow).
  */
 struct VirtualBuffer {
+    struct ShadowCopy {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+    };
+
     vkpool_buffer_id_t id = 0;
     size_t size_bytes = 0;
     vkpool_buffer_hint_t hint = VKPOOL_HINT_AUTO;
@@ -75,11 +80,21 @@ struct VirtualBuffer {
     /** Home GPU index [0..N-1], or -1 if living in host-RAM overflow. */
     int32_t home_device = -1;
 
+    /**
+     * Lazy write-back coherency: GPU index currently holding the freshest data.
+     * Avoids copying intermediate activations back to home_device between
+     * consecutive layers executing on the same secondary GPU.
+     */
+    int32_t latest_valid_device = -1;
+
     /** Real Vulkan backing on `home_device` (or device 0 for host-overflow). */
     VkBuffer vk_buffer = VK_NULL_HANDLE;
     VkDeviceMemory vk_memory = VK_NULL_HANDLE;
     void* host_mapped_ptr = nullptr;
     bool is_pinned_weight = false;
+
+    /** Persistent shadow buffers cached per peer GPU index. */
+    std::unordered_map<uint32_t, ShadowCopy> shadows;
 
     /** Optional exported dma-buf fd when P2P sharing is enabled. */
     int dmabuf_fd = -1;

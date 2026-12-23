@@ -6,6 +6,35 @@
 
 namespace vkpool {
 
+namespace {
+
+uint64_t hash_pipeline_key(
+    uint32_t device_idx,
+    const uint32_t* spirv_code,
+    size_t spirv_byte_size,
+    const char* entry_point,
+    uint32_t buffer_count,
+    uint32_t push_constant_bytes
+) {
+    // 64-bit FNV-1a hash
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_bytes = [&](const void* ptr, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(ptr);
+        for (size_t i = 0; i < len; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+    };
+    mix_bytes(&device_idx, sizeof(device_idx));
+    mix_bytes(&buffer_count, sizeof(buffer_count));
+    mix_bytes(&push_constant_bytes, sizeof(push_constant_bytes));
+    if (entry_point) mix_bytes(entry_point, std::strlen(entry_point));
+    mix_bytes(spirv_code, spirv_byte_size);
+    return h;
+}
+
+} // namespace
+
 PoolEngine::~PoolEngine() {
     shutdown();
 }
@@ -64,8 +93,31 @@ void PoolEngine::shutdown() {
     if (!initialized_ && devices_.device_count() == 0) return;
 
     {
+        std::lock_guard<std::mutex> lock(pipeline_cache_mutex_);
+        for (auto& [key, cp] : pipeline_cache_) {
+            if (cp.device_idx < devices_.device_count()) {
+                VkDevice dev = devices_.device(cp.device_idx).device;
+                if (dev != VK_NULL_HANDLE) {
+                    if (cp.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(dev, cp.pipeline, nullptr);
+                    if (cp.pipe_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, cp.pipe_layout, nullptr);
+                    if (cp.dsl != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev, cp.dsl, nullptr);
+                    if (cp.shader_mod != VK_NULL_HANDLE) vkDestroyShaderModule(dev, cp.shader_mod, nullptr);
+                }
+            }
+        }
+        pipeline_cache_.clear();
+    }
+
+    {
         std::lock_guard<std::mutex> lock(buffers_mutex_);
         for (auto& [id, vb] : buffers_) {
+            for (auto& [sdev, sh] : vb.shadows) {
+                if (sdev < devices_.device_count()) {
+                    destroy_device_buffer(sdev, sh.buffer, sh.memory);
+                }
+            }
+            vb.shadows.clear();
+
             const uint32_t dev_idx = vb.home_device >= 0 ? static_cast<uint32_t>(vb.home_device) : 0u;
             if (dev_idx < devices_.device_count()) {
                 if (vb.host_mapped_ptr && vb.vk_memory != VK_NULL_HANDLE) {
@@ -148,6 +200,120 @@ void PoolEngine::destroy_device_buffer(uint32_t device_idx, VkBuffer buf, VkDevi
     if (mem != VK_NULL_HANDLE) vkFreeMemory(dev.device, mem, nullptr);
 }
 
+VkBuffer PoolEngine::get_buffer_on_device_locked(VirtualBuffer& vb, uint32_t dev_idx) {
+    const uint32_t home_vk = vb.home_device >= 0 ? static_cast<uint32_t>(vb.home_device) : 0u;
+    if (dev_idx == home_vk) {
+        return vb.vk_buffer;
+    }
+    auto it = vb.shadows.find(dev_idx);
+    if (it != vb.shadows.end()) {
+        return it->second.buffer;
+    }
+    VirtualBuffer::ShadowCopy sh{};
+    VkResult res = create_device_buffer(
+        dev_idx,
+        vb.size_bytes,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        &sh.buffer,
+        &sh.memory
+    );
+    if (res != VK_SUCCESS) return VK_NULL_HANDLE;
+    vb.shadows[dev_idx] = sh;
+    return sh.buffer;
+}
+
+VkResult PoolEngine::get_or_create_pipeline(
+    uint32_t device_idx,
+    const uint32_t* spirv_code,
+    size_t spirv_byte_size,
+    const char* entry_point,
+    uint32_t buffer_count,
+    uint32_t push_constant_bytes,
+    CachedPipeline* out_cached
+) {
+    const uint64_t key = hash_pipeline_key(
+        device_idx, spirv_code, spirv_byte_size, entry_point, buffer_count, push_constant_bytes
+    );
+    {
+        std::lock_guard<std::mutex> lock(pipeline_cache_mutex_);
+        auto it = pipeline_cache_.find(key);
+        if (it != pipeline_cache_.end()) {
+            *out_cached = it->second;
+            return VK_SUCCESS;
+        }
+    }
+
+    auto& dev = devices_.device(device_idx);
+    CachedPipeline cp{};
+    cp.device_idx = device_idx;
+
+    VkShaderModuleCreateInfo smci{};
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = spirv_byte_size;
+    smci.pCode = spirv_code;
+
+    VkResult res = vkCreateShaderModule(dev.device, &smci, nullptr, &cp.shader_mod);
+    if (res != VK_SUCCESS) return res;
+
+    std::vector<VkDescriptorSetLayoutBinding> bindings(buffer_count);
+    for (uint32_t i = 0; i < buffer_count; ++i) {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorCount = 1;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+
+    VkDescriptorSetLayoutCreateInfo dslci{};
+    dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslci.bindingCount = buffer_count;
+    dslci.pBindings = bindings.data();
+    res = vkCreateDescriptorSetLayout(dev.device, &dslci, nullptr, &cp.dsl);
+
+    VkPushConstantRange pcr{};
+    pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pcr.offset = 0;
+    pcr.size = push_constant_bytes;
+
+    VkPipelineLayoutCreateInfo plci{};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &cp.dsl;
+    if (push_constant_bytes > 0) {
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+    }
+    if (res == VK_SUCCESS) {
+        res = vkCreatePipelineLayout(dev.device, &plci, nullptr, &cp.pipe_layout);
+    }
+
+    VkComputePipelineCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = cp.shader_mod;
+    cpci.stage.pName = entry_point;
+    cpci.layout = cp.pipe_layout;
+    if (res == VK_SUCCESS) {
+        res = vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &cpci, nullptr, &cp.pipeline);
+    }
+
+    if (res != VK_SUCCESS) {
+        if (cp.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(dev.device, cp.pipeline, nullptr);
+        if (cp.pipe_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev.device, cp.pipe_layout, nullptr);
+        if (cp.dsl != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev.device, cp.dsl, nullptr);
+        if (cp.shader_mod != VK_NULL_HANDLE) vkDestroyShaderModule(dev.device, cp.shader_mod, nullptr);
+        return res;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(pipeline_cache_mutex_);
+        pipeline_cache_[key] = cp;
+    }
+    *out_cached = cp;
+    return VK_SUCCESS;
+}
+
 vkpool_result_t PoolEngine::get_device_info(uint32_t index, vkpool_device_info_t* out_info) const {
     if (!initialized_ || !out_info || index >= devices_.device_count()) {
         return VKPOOL_ERR_INVALID_ARG;
@@ -155,7 +321,7 @@ vkpool_result_t PoolEngine::get_device_info(uint32_t index, vkpool_device_info_t
     const auto& d = devices_.device(index);
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->pool_index = d.pool_index;
-    std::strncpy(out_info->name, d.properties.deviceName, sizeof(out_info->name) - 1);
+    std::snprintf(out_info->name, sizeof(out_info->name), "%.255s", d.properties.deviceName);
     out_info->vendor_id = d.properties.vendorID;
     out_info->device_id = d.properties.deviceID;
     out_info->vram_total_bytes = d.vram_total_bytes;
@@ -214,6 +380,7 @@ vkpool_result_t PoolEngine::alloc_buffer(size_t size_bytes, vkpool_buffer_hint_t
     vb.size_bytes = size_bytes;
     vb.hint = hint;
     vb.home_device = target;
+    vb.latest_valid_device = static_cast<int32_t>(vk_dev_idx);
     vb.is_pinned_weight = (hint == VKPOOL_HINT_WEIGHT_PINNED) ||
                           (hint == VKPOOL_HINT_AUTO && size_bytes >= 16ULL * 1024ULL * 1024ULL);
 
@@ -229,7 +396,7 @@ vkpool_result_t PoolEngine::alloc_buffer(size_t size_bytes, vkpool_buffer_hint_t
 
     {
         std::lock_guard<std::mutex> lock(buffers_mutex_);
-        buffers_[vb.id] = vb;
+        buffers_[vb.id] = std::move(vb);
     }
 
     *out_id = vb.id;
@@ -242,8 +409,14 @@ vkpool_result_t PoolEngine::free_buffer(vkpool_buffer_id_t id) {
         std::lock_guard<std::mutex> lock(buffers_mutex_);
         auto it = buffers_.find(id);
         if (it == buffers_.end()) return VKPOOL_ERR_NOT_FOUND;
-        vb = it->second;
+        vb = std::move(it->second);
         buffers_.erase(it);
+    }
+
+    for (auto& [sdev, sh] : vb.shadows) {
+        if (sdev < devices_.device_count()) {
+            destroy_device_buffer(sdev, sh.buffer, sh.memory);
+        }
     }
 
     const uint32_t vk_dev_idx = vb.home_device >= 0 ? static_cast<uint32_t>(vb.home_device) : 0u;
@@ -269,22 +442,27 @@ vkpool_result_t PoolEngine::upload_buffer(
     size_t dst_offset
 ) {
     if (!src) return VKPOOL_ERR_INVALID_ARG;
-    VirtualBuffer vb{};
+    int32_t home_dev = -1;
+    VkBuffer vk_buf = VK_NULL_HANDLE;
+    void* mapped = nullptr;
     {
         std::lock_guard<std::mutex> lock(buffers_mutex_);
         auto it = buffers_.find(id);
         if (it == buffers_.end()) return VKPOOL_ERR_NOT_FOUND;
-        vb = it->second;
+        if (dst_offset + size_bytes > it->second.size_bytes) return VKPOOL_ERR_INVALID_ARG;
+        home_dev = it->second.home_device;
+        vk_buf = it->second.vk_buffer;
+        mapped = it->second.host_mapped_ptr;
+        it->second.latest_valid_device = home_dev >= 0 ? home_dev : 0;
     }
-    if (dst_offset + size_bytes > vb.size_bytes) return VKPOOL_ERR_INVALID_ARG;
 
-    if (vb.home_device == -1 && vb.host_mapped_ptr) {
-        std::memcpy(static_cast<uint8_t*>(vb.host_mapped_ptr) + dst_offset, src, size_bytes);
+    if (home_dev == -1 && mapped) {
+        std::memcpy(static_cast<uint8_t*>(mapped) + dst_offset, src, size_bytes);
         return VKPOOL_OK;
     }
 
     VkResult res = transfer_.upload_to_buffer(
-        static_cast<uint32_t>(vb.home_device), vb.vk_buffer, dst_offset, src, size_bytes
+        static_cast<uint32_t>(home_dev), vk_buf, dst_offset, src, size_bytes
     );
     return res == VK_SUCCESS ? VKPOOL_OK : VKPOOL_ERR_VULKAN;
 }
@@ -296,23 +474,30 @@ vkpool_result_t PoolEngine::download_buffer(
     size_t src_offset
 ) {
     if (!dst) return VKPOOL_ERR_INVALID_ARG;
-    VirtualBuffer vb{};
+    int32_t home_dev = -1;
+    uint32_t valid_dev = 0;
+    VkBuffer valid_buf = VK_NULL_HANDLE;
+    void* mapped = nullptr;
     {
         std::lock_guard<std::mutex> lock(buffers_mutex_);
         auto it = buffers_.find(id);
         if (it == buffers_.end()) return VKPOOL_ERR_NOT_FOUND;
-        vb = it->second;
+        auto& vb = it->second;
+        if (src_offset + size_bytes > vb.size_bytes) return VKPOOL_ERR_INVALID_ARG;
+        home_dev = vb.home_device;
+        mapped = vb.host_mapped_ptr;
+        valid_dev = vb.latest_valid_device >= 0
+            ? static_cast<uint32_t>(vb.latest_valid_device)
+            : (vb.home_device >= 0 ? static_cast<uint32_t>(vb.home_device) : 0u);
+        valid_buf = get_buffer_on_device_locked(vb, valid_dev);
     }
-    if (src_offset + size_bytes > vb.size_bytes) return VKPOOL_ERR_INVALID_ARG;
 
-    if (vb.home_device == -1 && vb.host_mapped_ptr) {
-        std::memcpy(dst, static_cast<const uint8_t*>(vb.host_mapped_ptr) + src_offset, size_bytes);
+    if (home_dev == -1 && mapped && valid_dev == 0) {
+        std::memcpy(dst, static_cast<const uint8_t*>(mapped) + src_offset, size_bytes);
         return VKPOOL_OK;
     }
 
-    VkResult res = transfer_.download_from_buffer(
-        static_cast<uint32_t>(vb.home_device), vb.vk_buffer, src_offset, dst, size_bytes
-    );
+    VkResult res = transfer_.download_from_buffer(valid_dev, valid_buf, src_offset, dst, size_bytes);
     return res == VK_SUCCESS ? VKPOOL_OK : VKPOOL_ERR_VULKAN;
 }
 
@@ -323,25 +508,28 @@ vkpool_result_t PoolEngine::copy_buffer(
     size_t dst_offset,
     size_t size_bytes
 ) {
-    VirtualBuffer src_vb{}, dst_vb{};
+    uint32_t sdev = 0, ddev = 0;
+    VkBuffer sbuf = VK_NULL_HANDLE, dbuf = VK_NULL_HANDLE;
     {
         std::lock_guard<std::mutex> lock(buffers_mutex_);
         auto sit = buffers_.find(src_id);
         auto dit = buffers_.find(dst_id);
         if (sit == buffers_.end() || dit == buffers_.end()) return VKPOOL_ERR_NOT_FOUND;
-        src_vb = sit->second;
-        dst_vb = dit->second;
-    }
-    if (src_offset + size_bytes > src_vb.size_bytes || dst_offset + size_bytes > dst_vb.size_bytes) {
-        return VKPOOL_ERR_INVALID_ARG;
+        if (src_offset + size_bytes > sit->second.size_bytes ||
+            dst_offset + size_bytes > dit->second.size_bytes) {
+            return VKPOOL_ERR_INVALID_ARG;
+        }
+        sdev = sit->second.latest_valid_device >= 0
+            ? static_cast<uint32_t>(sit->second.latest_valid_device)
+            : (sit->second.home_device >= 0 ? static_cast<uint32_t>(sit->second.home_device) : 0u);
+        sbuf = get_buffer_on_device_locked(sit->second, sdev);
+
+        ddev = dit->second.home_device >= 0 ? static_cast<uint32_t>(dit->second.home_device) : 0u;
+        dbuf = dit->second.vk_buffer;
+        dit->second.latest_valid_device = static_cast<int32_t>(ddev);
     }
 
-    const uint32_t sdev = src_vb.home_device >= 0 ? static_cast<uint32_t>(src_vb.home_device) : 0u;
-    const uint32_t ddev = dst_vb.home_device >= 0 ? static_cast<uint32_t>(dst_vb.home_device) : 0u;
-
-    VkResult res = transfer_.copy_cross_device(
-        sdev, src_vb.vk_buffer, src_offset, ddev, dst_vb.vk_buffer, dst_offset, size_bytes
-    );
+    VkResult res = transfer_.copy_cross_device(sdev, sbuf, src_offset, ddev, dbuf, dst_offset, size_bytes);
     return res == VK_SUCCESS ? VKPOOL_OK : VKPOOL_ERR_VULKAN;
 }
 
@@ -363,21 +551,22 @@ vkpool_result_t PoolEngine::dispatch_spirv(
         return VKPOOL_ERR_INVALID_ARG;
     }
 
-    // 1. Gather operand metadata and plan dispatch routing
-    std::vector<VirtualBuffer> vbs(buffer_count);
+    // 1. Gather operand residency & plan dispatch routing (uses latest_valid_device!)
     std::vector<DispatchOperand> ops(buffer_count);
+    std::vector<size_t> op_sizes(buffer_count);
     {
         std::lock_guard<std::mutex> lock(buffers_mutex_);
         for (uint32_t i = 0; i < buffer_count; ++i) {
             auto it = buffers_.find(buffer_ids[i]);
             if (it == buffers_.end()) return VKPOOL_ERR_NOT_FOUND;
-            vbs[i] = it->second;
-            ops[i].buffer_id = vbs[i].id;
-            ops[i].home_device = vbs[i].home_device;
-            ops[i].size_bytes = vbs[i].size_bytes;
-            ops[i].hint = vbs[i].hint;
+            const auto& vb = it->second;
+            ops[i].buffer_id = vb.id;
+            ops[i].home_device = vb.latest_valid_device >= 0 ? vb.latest_valid_device : vb.home_device;
+            ops[i].size_bytes = vb.size_bytes;
+            ops[i].hint = vb.hint;
             ops[i].is_written = (buffer_is_written && buffer_is_written[i] != 0);
-            ops[i].is_pinned_weight = vbs[i].is_pinned_weight;
+            ops[i].is_pinned_weight = vb.is_pinned_weight;
+            op_sizes[i] = vb.size_bytes;
         }
     }
 
@@ -392,113 +581,48 @@ vkpool_result_t PoolEngine::dispatch_spirv(
         cross_gpu_dispatches_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // 2. Stage any off-device operands into temporary shadow buffers on `target`
+    // 2. Resolve persistent buffers on `target` & stage ONLY operands whose latest_valid_device != target
+    struct StageCopy {
+        uint32_t src_dev;
+        VkBuffer src_buf;
+        VkBuffer dst_buf;
+        size_t size;
+    };
     std::vector<VkBuffer> bound_buffers(buffer_count, VK_NULL_HANDLE);
-    std::vector<ShadowBuffer> shadows(buffer_count);
+    std::vector<StageCopy> stage_copies;
 
-    for (uint32_t i = 0; i < buffer_count; ++i) {
-        if (vbs[i].home_device == static_cast<int32_t>(target)) {
-            bound_buffers[i] = vbs[i].vk_buffer;
-        }
-    }
+    {
+        std::lock_guard<std::mutex> lock(buffers_mutex_);
+        for (uint32_t i = 0; i < buffer_count; ++i) {
+            auto it = buffers_.find(buffer_ids[i]);
+            if (it == buffers_.end()) return VKPOOL_ERR_NOT_FOUND;
+            auto& vb = it->second;
+            VkBuffer target_buf = get_buffer_on_device_locked(vb, target);
+            if (target_buf == VK_NULL_HANDLE) return VKPOOL_ERR_VULKAN;
+            bound_buffers[i] = target_buf;
 
-    auto cleanup_shadows = [&]() {
-        for (auto& sh : shadows) {
-            if (sh.buffer != VK_NULL_HANDLE || sh.memory != VK_NULL_HANDLE) {
-                destroy_device_buffer(sh.device_idx, sh.buffer, sh.memory);
+            const uint32_t cur_dev = vb.latest_valid_device >= 0
+                ? static_cast<uint32_t>(vb.latest_valid_device)
+                : (vb.home_device >= 0 ? static_cast<uint32_t>(vb.home_device) : 0u);
+            const bool is_write_only = ops[i].is_written && !vb.is_pinned_weight;
+            if (cur_dev != target && !is_write_only) {
+                VkBuffer src_buf = get_buffer_on_device_locked(vb, cur_dev);
+                stage_copies.push_back(StageCopy{ cur_dev, src_buf, target_buf, vb.size_bytes });
             }
         }
-    };
-
-    for (uint32_t idx : plan.operands_to_stage_in) {
-        ShadowBuffer sh{};
-        sh.device_idx = target;
-        sh.size_bytes = vbs[idx].size_bytes;
-        VkResult res = create_device_buffer(
-            target,
-            vbs[idx].size_bytes,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            &sh.buffer,
-            &sh.memory
-        );
-        if (res != VK_SUCCESS) {
-            cleanup_shadows();
-            return VKPOOL_ERR_VULKAN;
-        }
-        shadows[idx] = sh;
-        bound_buffers[idx] = sh.buffer;
-
-        const uint32_t src_dev = vbs[idx].home_device >= 0 ? static_cast<uint32_t>(vbs[idx].home_device) : 0u;
-        res = transfer_.copy_cross_device(
-            src_dev, vbs[idx].vk_buffer, 0, target, sh.buffer, 0, vbs[idx].size_bytes
-        );
-        if (res != VK_SUCCESS) {
-            cleanup_shadows();
-            return VKPOOL_ERR_VULKAN;
-        }
     }
 
-    // 3. Build shader module, descriptor set layout, pipeline, and dispatch on `target`
-    VkShaderModuleCreateInfo smci{};
-    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    smci.codeSize = spirv_byte_size;
-    smci.pCode = spirv_code;
-
-    VkShaderModule shader_mod = VK_NULL_HANDLE;
-    VkResult res = vkCreateShaderModule(dev.device, &smci, nullptr, &shader_mod);
-    if (res != VK_SUCCESS) {
-        cleanup_shadows();
-        return VKPOOL_ERR_VULKAN;
+    for (const auto& sc : stage_copies) {
+        VkResult xres = transfer_.copy_cross_device(sc.src_dev, sc.src_buf, 0, target, sc.dst_buf, 0, sc.size);
+        if (xres != VK_SUCCESS) return VKPOOL_ERR_VULKAN;
     }
 
-    std::vector<VkDescriptorSetLayoutBinding> bindings(buffer_count);
-    for (uint32_t i = 0; i < buffer_count; ++i) {
-        bindings[i].binding = i;
-        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        bindings[i].descriptorCount = 1;
-        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    }
-
-    VkDescriptorSetLayoutCreateInfo dslci{};
-    dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = buffer_count;
-    dslci.pBindings = bindings.data();
-
-    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
-    res = vkCreateDescriptorSetLayout(dev.device, &dslci, nullptr, &dsl);
-
-    VkPushConstantRange pcr{};
-    pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    pcr.offset = 0;
-    pcr.size = push_constant_bytes;
-
-    VkPipelineLayoutCreateInfo plci{};
-    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plci.setLayoutCount = 1;
-    plci.pSetLayouts = &dsl;
-    if (push_constant_bytes > 0) {
-        plci.pushConstantRangeCount = 1;
-        plci.pPushConstantRanges = &pcr;
-    }
-
-    VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
-    if (res == VK_SUCCESS) {
-        res = vkCreatePipelineLayout(dev.device, &plci, nullptr, &pipe_layout);
-    }
-
-    VkComputePipelineCreateInfo cpci{};
-    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    cpci.stage.module = shader_mod;
-    cpci.stage.pName = entry_point;
-    cpci.layout = pipe_layout;
-
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    if (res == VK_SUCCESS) {
-        res = vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipeline);
-    }
+    // 3. Look up (or compile & cache) pipeline on `target`
+    CachedPipeline cp{};
+    VkResult res = get_or_create_pipeline(
+        target, spirv_code, spirv_byte_size, entry_point, buffer_count, push_constant_bytes, &cp
+    );
+    if (res != VK_SUCCESS) return VKPOOL_ERR_VULKAN;
 
     VkDescriptorPoolSize dps{};
     dps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -512,15 +636,13 @@ vkpool_result_t PoolEngine::dispatch_spirv(
 
     VkDescriptorPool dpool = VK_NULL_HANDLE;
     VkDescriptorSet dset = VK_NULL_HANDLE;
-    if (res == VK_SUCCESS) {
-        res = vkCreateDescriptorPool(dev.device, &dpci, nullptr, &dpool);
-    }
+    res = vkCreateDescriptorPool(dev.device, &dpci, nullptr, &dpool);
     if (res == VK_SUCCESS) {
         VkDescriptorSetAllocateInfo dsai{};
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         dsai.descriptorPool = dpool;
         dsai.descriptorSetCount = 1;
-        dsai.pSetLayouts = &dsl;
+        dsai.pSetLayouts = &cp.dsl;
         res = vkAllocateDescriptorSets(dev.device, &dsai, &dset);
     }
 
@@ -530,7 +652,7 @@ vkpool_result_t PoolEngine::dispatch_spirv(
         for (uint32_t i = 0; i < buffer_count; ++i) {
             dbi[i].buffer = bound_buffers[i];
             dbi[i].offset = 0;
-            dbi[i].range = vbs[i].size_bytes;
+            dbi[i].range = op_sizes[i];
 
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = dset;
@@ -557,10 +679,10 @@ vkpool_result_t PoolEngine::dispatch_spirv(
                 bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
                 bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
                 vkBeginCommandBuffer(cmd, &bi);
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dset, 0, nullptr);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp.pipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp.pipe_layout, 0, 1, &dset, 0, nullptr);
                 if (push_constants && push_constant_bytes > 0) {
-                    vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_constant_bytes, push_constants);
+                    vkCmdPushConstants(cmd, cp.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_constant_bytes, push_constants);
                 }
                 vkCmdDispatch(cmd, group_x, group_y, group_z);
                 vkEndCommandBuffer(cmd);
@@ -584,23 +706,20 @@ vkpool_result_t PoolEngine::dispatch_spirv(
     }
 
     if (dpool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev.device, dpool, nullptr);
-    if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(dev.device, pipeline, nullptr);
-    if (pipe_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev.device, pipe_layout, nullptr);
-    if (dsl != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev.device, dsl, nullptr);
-    if (shader_mod != VK_NULL_HANDLE) vkDestroyShaderModule(dev.device, shader_mod, nullptr);
 
-    // 4. Sync any modified shadow buffers back to their home GPU
+    // 4. Lazy write-back: mark written buffers as latest-valid on `target` WITHOUT copying back to home_device!
     if (res == VK_SUCCESS) {
-        for (uint32_t idx : plan.operands_to_sync_out) {
-            const uint32_t dst_dev = vbs[idx].home_device >= 0 ? static_cast<uint32_t>(vbs[idx].home_device) : 0u;
-            res = transfer_.copy_cross_device(
-                target, shadows[idx].buffer, 0, dst_dev, vbs[idx].vk_buffer, 0, vbs[idx].size_bytes
-            );
-            if (res != VK_SUCCESS) break;
+        std::lock_guard<std::mutex> lock(buffers_mutex_);
+        for (uint32_t i = 0; i < buffer_count; ++i) {
+            if (ops[i].is_written) {
+                auto it = buffers_.find(buffer_ids[i]);
+                if (it != buffers_.end()) {
+                    it->second.latest_valid_device = static_cast<int32_t>(target);
+                }
+            }
         }
     }
 
-    cleanup_shadows();
     return res == VK_SUCCESS ? VKPOOL_OK : VKPOOL_ERR_VULKAN;
 }
 

@@ -167,6 +167,17 @@ if(VKPOOL_BUILD_TESTS)
     endif()
     add_test(NAME core_vulkan_multi_gpu COMMAND test_core_vulkan)
 
+    add_executable(test_perf_residency
+        tests/test_perf_residency.cpp
+    )
+    target_link_libraries(test_perf_residency PRIVATE vkpool_core Vulkan::Vulkan Threads::Threads)
+    target_compile_definitions(test_perf_residency PRIVATE VKPOOL_TEST_SPV_PATH="${VKPOOL_TEST_SPV}")
+    target_compile_options(test_perf_residency PRIVATE -Wall -Wextra)
+    if(TARGET vkpool_shaders)
+        add_dependencies(test_perf_residency vkpool_shaders)
+    endif()
+    add_test(NAME perf_residency_and_cache COMMAND test_perf_residency)
+
     if(VKPOOL_BUILD_LAYER)
         add_executable(test_layer_e2e
             tests/test_layer_e2e.cpp
