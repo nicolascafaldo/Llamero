@@ -162,6 +162,9 @@ VkResult DeviceManager::initialize(
 
         vkGetPhysicalDeviceProperties(dev.physical_device, &dev.properties);
         vkGetPhysicalDeviceMemoryProperties(dev.physical_device, &dev.memory_properties);
+        VkPhysicalDeviceFeatures feats{};
+        vkGetPhysicalDeviceFeatures(dev.physical_device, &feats);
+        dev.supports_sparse_binding = (feats.sparseBinding == VK_TRUE);
 
         dev.is_amd_gfx803 = is_amd_gfx803_device(dev.properties.vendorID, dev.properties.deviceID);
 

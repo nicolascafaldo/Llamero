@@ -46,11 +46,21 @@ struct PooledDevice {
     bool supports_dmabuf_p2p = false;
     bool supports_external_memory_fd = false;
     bool supports_timeline_semaphore = false;
+    bool supports_sparse_binding = false;
     bool is_amd_gfx803 = false;
     bool is_simulated_slice = false;
     PFN_vkGetMemoryFdKHR pfn_get_memory_fd = nullptr;
 
     std::string display_name() const { return std::string(properties.deviceName); }
+    const char* vendor_name() const {
+        switch (properties.vendorID) {
+            case 0x1002: return "AMD";
+            case 0x10DE: return "NVIDIA";
+            case 0x8086: return "Intel";
+            case 0x10005: return "Mesa/Lavapipe";
+            default: return "Other";
+        }
+    }
 };
 
 /**

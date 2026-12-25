@@ -26,6 +26,11 @@ add_library(vkpool_core SHARED
     src/core/transfer_engine.cpp
     src/core/dispatch_router.cpp
     src/core/pool_engine.cpp
+    src/core/pipeline_scheduler.cpp
+    src/core/tensor_parallel.cpp
+    src/core/tiered_prefetcher.cpp
+    src/core/sparse_buffer.cpp
+    src/core/net_transport.cpp
     src/core/vkpool_c_api.cpp
 )
 add_library(vkpool::core ALIAS vkpool_core)
@@ -177,6 +182,39 @@ if(VKPOOL_BUILD_TESTS)
         add_dependencies(test_perf_residency vkpool_shaders)
     endif()
     add_test(NAME perf_residency_and_cache COMMAND test_perf_residency)
+
+    add_executable(test_tier2_pipeline_and_tp
+        tests/test_tier2_pipeline_and_tp.cpp
+    )
+    target_link_libraries(test_tier2_pipeline_and_tp PRIVATE vkpool_core Vulkan::Vulkan Threads::Threads)
+    target_compile_definitions(test_tier2_pipeline_and_tp PRIVATE VKPOOL_TEST_SPV_PATH="${VKPOOL_TEST_SPV}")
+    target_compile_options(test_tier2_pipeline_and_tp PRIVATE -Wall -Wextra)
+    if(TARGET vkpool_shaders)
+        add_dependencies(test_tier2_pipeline_and_tp vkpool_shaders)
+    endif()
+    add_test(NAME tier2_pipeline_and_tp COMMAND test_tier2_pipeline_and_tp)
+
+    add_executable(test_tier3_prefetcher
+        tests/test_tier3_prefetcher.cpp
+    )
+    target_link_libraries(test_tier3_prefetcher PRIVATE vkpool_core Vulkan::Vulkan Threads::Threads)
+    target_compile_definitions(test_tier3_prefetcher PRIVATE VKPOOL_TEST_SPV_PATH="${VKPOOL_TEST_SPV}")
+    target_compile_options(test_tier3_prefetcher PRIVATE -Wall -Wextra)
+    if(TARGET vkpool_shaders)
+        add_dependencies(test_tier3_prefetcher vkpool_shaders)
+    endif()
+    add_test(NAME tier3_prefetcher COMMAND test_tier3_prefetcher)
+
+    add_executable(test_tier4_sparse_and_net
+        tests/test_tier4_sparse_and_net.cpp
+    )
+    target_link_libraries(test_tier4_sparse_and_net PRIVATE vkpool_core Vulkan::Vulkan Threads::Threads)
+    target_compile_definitions(test_tier4_sparse_and_net PRIVATE VKPOOL_TEST_SPV_PATH="${VKPOOL_TEST_SPV}")
+    target_compile_options(test_tier4_sparse_and_net PRIVATE -Wall -Wextra)
+    if(TARGET vkpool_shaders)
+        add_dependencies(test_tier4_sparse_and_net vkpool_shaders)
+    endif()
+    add_test(NAME tier4_sparse_and_net COMMAND test_tier4_sparse_and_net)
 
     if(VKPOOL_BUILD_LAYER)
         add_executable(test_layer_e2e

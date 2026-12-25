@@ -1,16 +1,22 @@
+#include "vkpool/net_transport.hpp"
 #include "vkpool/vkpool.h"
 
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
 namespace {
+
+volatile std::sig_atomic_t g_serve_stop = 0;
+void handle_sig(int) { g_serve_stop = 1; }
 
 void print_usage() {
     std::cout
@@ -18,6 +24,7 @@ void print_usage() {
         << "Usage:\n"
         << "  vkpool-cli info                     Show pooled Vulkan GPUs & combined VRAM\n"
         << "  vkpool-cli bench [size_mb]          Benchmark cross-GPU staging bandwidth (default 64 MiB)\n"
+        << "  vkpool-cli serve [port]             Expose local Vulkan GPU pool over TCP (default 4577)\n"
         << "  vkpool-cli run -- <cmd> [args...]   Run any Vulkan app with VK_LAYER_VKPOOL_unified_vram\n"
         << "\nEnvironment Variables:\n"
         << "  VKPOOL_WATERMARK=0.90               Per-GPU fill watermark before spilling to next card\n"
@@ -168,6 +175,37 @@ int cmd_run(int argc, char** argv) {
     return 127;
 }
 
+int cmd_serve(uint16_t port) {
+    vkpool_config_t cfg{};
+    vkpool_config_default(&cfg);
+
+    vkpool_context_t ctx = nullptr;
+    vkpool_result_t res = vkpool_create(&cfg, &ctx);
+    if (res != VKPOOL_OK) {
+        std::cerr << "vkpool_create failed (code " << res << ")\n";
+        return 1;
+    }
+
+    vkpool::NetPoolServer server(ctx);
+    if (!server.start("0.0.0.0", port)) {
+        std::cerr << "Failed to bind vkpool TCP server on port " << port << "\n";
+        vkpool_destroy(ctx);
+        return 1;
+    }
+
+    std::signal(SIGINT, handle_sig);
+    std::signal(SIGTERM, handle_sig);
+    std::cout << "vkpool-cli serving " << vkpool_get_device_count(ctx)
+              << " GPU(s) on 0.0.0.0:" << server.bound_port() << " (Ctrl+C to stop)\n";
+
+    while (!g_serve_stop) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    server.stop();
+    vkpool_destroy(ctx);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -181,6 +219,11 @@ int main(int argc, char** argv) {
         size_t mb = (argc >= 3) ? static_cast<size_t>(std::strtoull(argv[2], nullptr, 10)) : 64;
         if (mb == 0) mb = 64;
         return cmd_bench(mb);
+    }
+    if (sub == "serve") {
+        uint16_t port = (argc >= 3) ? static_cast<uint16_t>(std::strtoul(argv[2], nullptr, 10)) : 4577;
+        if (port == 0) port = 4577;
+        return cmd_serve(port);
     }
     if (sub == "run") return cmd_run(argc, argv);
 

@@ -64,6 +64,27 @@
 - [x] **Opt 5 — Persistent Pre-Exported `dma-buf` P2P Ring**: pre-export/import peer `dma-buf` ring buffers once at `TransferEngine::initialize()` so P2P transfers execute with zero per-transfer GEM allocations or `ioctl` fd imports
 - [x] **Verification — Multi-Layer Residency & Cache Regression Test**: prove 8+ consecutive layers on GPU 1 trigger only 1 PCIe crossing and hit the cached pipeline
 
+### Phase 7 — Tier 2A: Async Micro-Batch Pipeline Parallelism (`PipelineScheduler`) *(Completed)*
+- [x] Implement `PipelineScheduler` (`include/vkpool/pipeline_scheduler.hpp`, `src/core/pipeline_scheduler.cpp`) executing overlapped micro-batches across GPU 0 and GPU 1 concurrently (GPU 0 computes micro-batch `m+1` while GPU 1 computes micro-batch `m`)
+- [x] Track per-stage overlap telemetry and verify exact numerical results across 8 concurrent micro-batches
+
+### Phase 8 — Tier 2B: Tensor-Parallel Sharded Tensors & Fast Vulkan All-Reduce (`TensorParallelEngine`) *(Completed)*
+- [x] Implement `TensorParallelEngine` (`include/vkpool/tensor_parallel.hpp`, `src/core/tensor_parallel.cpp`) for splitting tensors across all `N` pooled GPUs, dispatching SPIR-V kernels concurrently across every GPU's compute queue, and running a fast pinned-RAM All-Reduce (`SUM` / `MEAN` / `MAX`)
+- [x] Verify parallel 2-GPU compute + exact All-Reduce numerical convergence
+
+### Phase 9 — Tier 3: Async Double-Buffered 256 GiB RAM-to-VRAM Prefetcher (`TieredPrefetcher`) *(Completed)*
+- [x] Implement `TieredPrefetcher` (`include/vkpool/tiered_prefetcher.hpp`, `src/core/tiered_prefetcher.cpp`) with a VRAM hot cache (LRU eviction + pinned shared layers) backed by pinned host RAM and a background async DMA prefetch worker
+- [x] Verify LRU eviction, cache hits, async prefetch overlap, and exact SPIR-V compute on streamed MoE experts / overflow layers
+
+### Phase 10 — Tier 4A/B: Sparse Virtual Buffers & Heterogeneous Multi-Vendor Pooling *(Completed)*
+- [x] Implement `SparseVirtualBuffer` (`include/vkpool/sparse_buffer.hpp`, `src/core/sparse_buffer.cpp`) exposing a single contiguous logical buffer larger than any individual GPU's VRAM via page-table chunking across GPU 0 + GPU 1 (with native `sparseBinding` detection)
+- [x] Support mixed-vendor heterogeneous GPU pooling (AMD + Intel + NVIDIA) with capability intersection & VRAM-proportional budgets
+
+### Phase 11 — Tier 4C: Networked Multi-Machine GPU Pooling Transport (`NetTransport` + `vkpool-cli serve`) *(Completed)*
+- [x] Implement `NetPoolServer` & `NetPoolClient` (`include/vkpool/net_transport.hpp`, `src/core/net_transport.cpp`) over Linux TCP (`TCP_NODELAY` + 16 MiB socket buffers) supporting remote `ALLOC`, `FREE`, `UPLOAD`, `DOWNLOAD`, and `DISPATCH_SPIRV`
+- [x] Add `vkpool-cli serve [port]` subcommand to expose a remote Linux machine's Vulkan GPUs over the network
+- [x] Verify end-to-end remote SPIR-V compute execution over localhost TCP in `test_tier4_sparse_and_net`
+
 ---
 
 ## Verification Commands
