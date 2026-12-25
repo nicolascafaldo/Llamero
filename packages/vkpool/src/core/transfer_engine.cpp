@@ -247,13 +247,22 @@ VkResult TransferEngine::download_from_buffer(
 
     std::lock_guard<std::mutex> ring_lock(*ring.mutex);
     auto* dst_bytes = static_cast<uint8_t*>(dst_host);
-    size_t remaining = size_bytes;
-    size_t offset = 0;
 
-    while (remaining > 0) {
-        const size_t chunk = std::min(remaining, chunk_bytes_);
-        auto& slot = ring.slots[ring.cursor];
+    struct InFlight {
+        uint32_t slot_idx;
+        size_t offset;
+        size_t size;
+    };
+    std::vector<InFlight> inflight;
+    inflight.reserve(ring_depth_);
+
+    size_t launched = 0;
+    size_t completed = 0;
+
+    auto launch_chunk = [&](size_t off, size_t sz) -> VkResult {
+        const uint32_t sidx = ring.cursor;
         ring.cursor = (ring.cursor + 1) % ring_depth_;
+        auto& slot = ring.slots[sidx];
 
         vkWaitForFences(dev.device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
         vkResetFences(dev.device, 1, &slot.fence);
@@ -265,9 +274,9 @@ VkResult TransferEngine::download_from_buffer(
         vkBeginCommandBuffer(slot.cmd, &bi);
 
         VkBufferCopy region{};
-        region.srcOffset = src_offset + offset;
+        region.srcOffset = src_offset + off;
         region.dstOffset = 0;
-        region.size = chunk;
+        region.size = sz;
         vkCmdCopyBuffer(slot.cmd, src_buffer, slot.buffer, 1, &region);
         vkEndCommandBuffer(slot.cmd);
 
@@ -281,12 +290,32 @@ VkResult TransferEngine::download_from_buffer(
             VkResult res = vkQueueSubmit(dev.transfer_queue, 1, &si, slot.fence);
             if (res != VK_SUCCESS) return res;
         }
+        inflight.push_back(InFlight{ sidx, off, sz });
+        return VK_SUCCESS;
+    };
 
+    // Prime pipeline with up to 2 chunks
+    while (launched < size_bytes && inflight.size() < std::min<uint32_t>(2u, ring_depth_)) {
+        const size_t chunk = std::min(size_bytes - launched, chunk_bytes_);
+        VkResult res = launch_chunk(launched, chunk);
+        if (res != VK_SUCCESS) return res;
+        launched += chunk;
+    }
+
+    size_t head = 0;
+    while (completed < size_bytes) {
+        const InFlight cur = inflight[head++];
+        auto& slot = ring.slots[cur.slot_idx];
         vkWaitForFences(dev.device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
-        std::memcpy(dst_bytes + offset, slot.mapped, chunk);
+        std::memcpy(dst_bytes + cur.offset, slot.mapped, cur.size);
+        completed += cur.size;
 
-        offset += chunk;
-        remaining -= chunk;
+        if (launched < size_bytes) {
+            const size_t chunk = std::min(size_bytes - launched, chunk_bytes_);
+            VkResult res = launch_chunk(launched, chunk);
+            if (res != VK_SUCCESS) return res;
+            launched += chunk;
+        }
     }
 
     return VK_SUCCESS;

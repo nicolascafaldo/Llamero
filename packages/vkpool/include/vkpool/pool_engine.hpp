@@ -77,6 +77,16 @@ private:
         VkPipeline pipeline = VK_NULL_HANDLE;
     };
 
+    struct ExecSlot {
+        VkDescriptorPool dpool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        std::unique_ptr<std::mutex> mutex;
+    };
+
+    VkResult init_exec_slots();
+    void destroy_exec_slots();
+
     VkResult get_or_create_pipeline(
         uint32_t device_idx,
         const uint32_t* spirv_code,
@@ -106,6 +116,7 @@ private:
     DeviceManager devices_;
     std::unique_ptr<PlacementPlanner> planner_;
     TransferEngine transfer_;
+    std::vector<ExecSlot> exec_slots_;
 
     mutable std::mutex buffers_mutex_;
     std::unordered_map<vkpool_buffer_id_t, VirtualBuffer> buffers_;

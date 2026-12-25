@@ -4,8 +4,13 @@
 #include "vkpool/transfer_engine.hpp"
 #include "vkpool/vkpool.h"
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace vkpool {
@@ -15,7 +20,8 @@ namespace vkpool {
  *
  * Splits weight/activation tensors across all N pooled GPUs so every card's
  * VRAM bandwidth contributes to single-stream token generation, then performs a
- * fast pinned-RAM All-Reduce over the small hidden-state output vector.
+ * fast zero-malloc All-Reduce over the small hidden-state output vector using
+ * cached pipelines, reusable ExecSlots, and persistent per-GPU worker threads.
  */
 enum class AllReduceOp {
     Sum = 0,
@@ -33,7 +39,7 @@ struct ShardedTensor {
 class TensorParallelEngine {
 public:
     TensorParallelEngine(DeviceManager* devices, TransferEngine* transfer);
-    ~TensorParallelEngine() = default;
+    ~TensorParallelEngine();
 
     TensorParallelEngine(const TensorParallelEngine&) = delete;
     TensorParallelEngine& operator=(const TensorParallelEngine&) = delete;
@@ -66,6 +72,7 @@ public:
     /**
      * Dispatch a SPIR-V compute shader concurrently across all N GPUs, binding
      * each GPU's own local shard from `tensors` at binding `0..tensor_count-1`.
+     * Uses cached pipelines, reusable ExecSlots, and persistent worker threads.
      */
     vkpool_result_t dispatch_parallel_spirv(
         const uint32_t* spirv_code,
@@ -80,8 +87,8 @@ public:
     );
 
     /**
-     * Fast Vulkan All-Reduce over float32 shards across all N GPUs and broadcast
-     * the reduced result back to every shard so the next layer can proceed locally.
+     * Fast zero-malloc Vulkan All-Reduce over float32 shards across all N GPUs
+     * and broadcast the reduced result back to every shard.
      */
     vkpool_result_t all_reduce_f32(
         const ShardedTensor& tensor,
@@ -90,8 +97,51 @@ public:
     );
 
 private:
+    struct CachedPipeline {
+        uint32_t device_idx = 0;
+        VkShaderModule sm = VK_NULL_HANDLE;
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        VkPipelineLayout pl = VK_NULL_HANDLE;
+        VkPipeline pipe = VK_NULL_HANDLE;
+    };
+
+    struct ExecSlot {
+        VkDescriptorPool dpool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+    };
+
+    void run_parallel_on_workers(const std::function<void(uint32_t)>& fn);
+    VkResult get_or_create_pipeline(
+        uint32_t device_idx,
+        const uint32_t* spirv_code,
+        size_t spirv_byte_size,
+        const char* entry_point,
+        uint32_t binding_count,
+        uint32_t push_constant_bytes,
+        CachedPipeline* out_cp
+    );
+
     DeviceManager* devices_ = nullptr;
     TransferEngine* transfer_ = nullptr;
+
+    std::vector<ExecSlot> exec_slots_;
+    std::mutex pipe_cache_mu_;
+    std::unordered_map<uint64_t, CachedPipeline> pipe_cache_;
+
+    // Reusable All-Reduce scratch buffers (avoid per-token malloc)
+    std::vector<std::vector<float>> partials_scratch_;
+    std::vector<float> reduced_scratch_;
+
+    // Persistent per-GPU worker pool
+    std::mutex work_mu_;
+    std::condition_variable work_cv_;
+    std::condition_variable done_cv_;
+    std::function<void(uint32_t)> current_task_;
+    uint64_t task_gen_ = 0;
+    uint32_t workers_remaining_ = 0;
+    bool stop_workers_ = false;
+    std::vector<std::thread> workers_;
 };
 
 } // namespace vkpool

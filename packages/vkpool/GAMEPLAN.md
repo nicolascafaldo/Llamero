@@ -85,6 +85,12 @@
 - [x] Add `vkpool-cli serve [port]` subcommand to expose a remote Linux machine's Vulkan GPUs over the network
 - [x] Verify end-to-end remote SPIR-V compute execution over localhost TCP in `test_tier4_sparse_and_net`
 
+### Phase 12 — Token/sec Hot-Path Throughput Optimizations *(Completed)*
+- [x] **Zero-Churn Reusable `ExecSlot` Pool**: pre-allocate `VkDescriptorPool`, `VkCommandBuffer`, and `VkFence` per device in `PoolEngine` and `TensorParallelEngine` (`vkResetDescriptorPool` + `vkResetCommandBuffer` + `vkResetFences` on hot path)
+- [x] **Persistent Worker Pool & Zero-Malloc All-Reduce**: eliminate per-token `std::thread` spawns and `std::vector` heap allocations in `TensorParallelEngine::all_reduce_f32`
+- [x] **Pipelined `TransferEngine::download_from_buffer`**: overlap GPU DMA read of chunk `k+1` with host RAM `memcpy` of chunk `k`
+- [x] **`vkpool-cli bench-toks [layers]`**: measure 32-layer All-Reduce sync latency (`ms/token`, `µs/layer`, and sync-ceiling `tok/s`)
+
 ---
 
 ## Verification Commands

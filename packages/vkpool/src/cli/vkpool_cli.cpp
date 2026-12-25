@@ -1,4 +1,7 @@
+#include "vkpool/device_manager.hpp"
 #include "vkpool/net_transport.hpp"
+#include "vkpool/tensor_parallel.hpp"
+#include "vkpool/transfer_engine.hpp"
 #include "vkpool/vkpool.h"
 
 #include <chrono>
@@ -24,6 +27,7 @@ void print_usage() {
         << "Usage:\n"
         << "  vkpool-cli info                     Show pooled Vulkan GPUs & combined VRAM\n"
         << "  vkpool-cli bench [size_mb]          Benchmark cross-GPU staging bandwidth (default 64 MiB)\n"
+        << "  vkpool-cli bench-toks [layers]      Benchmark simulated tok/s (pipeline vs tensor-parallel All-Reduce)\n"
         << "  vkpool-cli serve [port]             Expose local Vulkan GPU pool over TCP (default 4577)\n"
         << "  vkpool-cli run -- <cmd> [args...]   Run any Vulkan app with VK_LAYER_VKPOOL_unified_vram\n"
         << "\nEnvironment Variables:\n"
@@ -206,6 +210,61 @@ int cmd_serve(uint16_t port) {
     return 0;
 }
 
+int cmd_bench_toks(uint32_t layers) {
+    vkpool::DeviceManager dm;
+    const uint32_t sim = std::getenv("VKPOOL_SIMULATE_MULTI_GPU")
+        ? static_cast<uint32_t>(std::strtoul(std::getenv("VKPOOL_SIMULATE_MULTI_GPU"), nullptr, 10))
+        : 0u;
+    if (dm.initialize(VK_NULL_HANDLE, sim, true) != VK_SUCCESS || dm.device_count() < 2) {
+        std::cout << "Need >= 2 GPUs (or set VKPOOL_SIMULATE_MULTI_GPU=2) for bench-toks.\n";
+        return 0;
+    }
+
+    vkpool::TransferEngine xfer;
+    if (xfer.initialize(&dm, 1024 * 1024, 4, true) != VK_SUCCESS) {
+        std::cerr << "TransferEngine init failed\n";
+        return 1;
+    }
+    vkpool::TensorParallelEngine tp(&dm, &xfer);
+
+    // Typical 4096-dim hidden state (16 KiB fp32) per layer
+    constexpr size_t HIDDEN_FLOATS = 4096;
+    constexpr size_t HIDDEN_BYTES = HIDDEN_FLOATS * sizeof(float);
+    vkpool::ShardedTensor hidden{};
+    if (tp.alloc_sharded(HIDDEN_BYTES, &hidden) != VKPOOL_OK) {
+        std::cerr << "alloc_sharded failed\n";
+        return 1;
+    }
+    std::vector<float> init_vec(HIDDEN_FLOATS, 1.0f);
+    tp.broadcast_to_shards(hidden, init_vec.data(), HIDDEN_BYTES);
+
+    // Warmup
+    tp.all_reduce_f32(hidden, HIDDEN_FLOATS, vkpool::AllReduceOp::Sum);
+
+    // Measure 5 simulated tokens x `layers` All-Reduces
+    constexpr int TOKENS = 5;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int tok = 0; tok < TOKENS; ++tok) {
+        for (uint32_t l = 0; l < layers; ++l) {
+            tp.all_reduce_f32(hidden, HIDDEN_FLOATS, vkpool::AllReduceOp::Sum);
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double ms_per_tok = ms / TOKENS;
+
+    std::cout << "vkpool Token-Generation All-Reduce Benchmark (" << dm.device_count() << " GPUs, "
+              << layers << " layers, 16 KiB hidden state)\n"
+              << "  All-Reduce Sync: " << ms_per_tok << " ms/token ("
+              << (1000.0 / ms_per_tok) << " max sync-ceiling tok/s)\n"
+              << "  Per-Layer Sync:  " << (ms_per_tok / layers) * 1000.0 << " us\n";
+
+    tp.free_sharded(&hidden);
+    xfer.shutdown();
+    dm.shutdown();
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -219,6 +278,11 @@ int main(int argc, char** argv) {
         size_t mb = (argc >= 3) ? static_cast<size_t>(std::strtoull(argv[2], nullptr, 10)) : 64;
         if (mb == 0) mb = 64;
         return cmd_bench(mb);
+    }
+    if (sub == "bench-toks") {
+        uint32_t layers = (argc >= 3) ? static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 32;
+        if (layers == 0) layers = 32;
+        return cmd_bench_toks(layers);
     }
     if (sub == "serve") {
         uint16_t port = (argc >= 3) ? static_cast<uint16_t>(std::strtoul(argv[2], nullptr, 10)) : 4577;

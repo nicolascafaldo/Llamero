@@ -80,7 +80,7 @@ vkpool_result_t PoolEngine::initialize(const vkpool_config_t& cfg, VkInstance ex
         cfg.staging_ring_depth,
         cfg.enable_dmabuf_p2p != 0
     );
-    if (res != VK_SUCCESS) {
+    if (res != VK_SUCCESS || init_exec_slots() != VK_SUCCESS) {
         shutdown();
         return VKPOOL_ERR_VULKAN;
     }
@@ -91,6 +91,8 @@ vkpool_result_t PoolEngine::initialize(const vkpool_config_t& cfg, VkInstance ex
 
 void PoolEngine::shutdown() {
     if (!initialized_ && devices_.device_count() == 0) return;
+
+    destroy_exec_slots();
 
     {
         std::lock_guard<std::mutex> lock(pipeline_cache_mutex_);
@@ -198,6 +200,58 @@ void PoolEngine::destroy_device_buffer(uint32_t device_idx, VkBuffer buf, VkDevi
     if (dev.device == VK_NULL_HANDLE) return;
     if (buf != VK_NULL_HANDLE) vkDestroyBuffer(dev.device, buf, nullptr);
     if (mem != VK_NULL_HANDLE) vkFreeMemory(dev.device, mem, nullptr);
+}
+
+VkResult PoolEngine::init_exec_slots() {
+    destroy_exec_slots();
+    const uint32_t n = devices_.device_count();
+    exec_slots_.resize(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        auto& dev = devices_.device(i);
+        auto& slot = exec_slots_[i];
+        slot.mutex = std::make_unique<std::mutex>();
+
+        VkDescriptorPoolSize dps{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 };
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = 4;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &dps;
+        VkResult res = vkCreateDescriptorPool(dev.device, &dpci, nullptr, &slot.dpool);
+        if (res != VK_SUCCESS) return res;
+
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = dev.compute_cmd_pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        {
+            std::lock_guard<std::mutex> lock(*dev.compute_mutex);
+            res = vkAllocateCommandBuffers(dev.device, &cbai, &slot.cmd);
+        }
+        if (res != VK_SUCCESS) return res;
+
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        res = vkCreateFence(dev.device, &fci, nullptr, &slot.fence);
+        if (res != VK_SUCCESS) return res;
+    }
+    return VK_SUCCESS;
+}
+
+void PoolEngine::destroy_exec_slots() {
+    for (uint32_t i = 0; i < exec_slots_.size(); ++i) {
+        if (i >= devices_.device_count()) break;
+        auto& dev = devices_.device(i);
+        auto& slot = exec_slots_[i];
+        if (dev.device == VK_NULL_HANDLE) continue;
+        if (slot.fence != VK_NULL_HANDLE) vkDestroyFence(dev.device, slot.fence, nullptr);
+        if (slot.cmd != VK_NULL_HANDLE) {
+            vkFreeCommandBuffers(dev.device, dev.compute_cmd_pool, 1, &slot.cmd);
+        }
+        if (slot.dpool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev.device, slot.dpool, nullptr);
+    }
+    exec_slots_.clear();
 }
 
 VkBuffer PoolEngine::get_buffer_on_device_locked(VirtualBuffer& vb, uint32_t dev_idx) {
@@ -617,95 +671,69 @@ vkpool_result_t PoolEngine::dispatch_spirv(
         if (xres != VK_SUCCESS) return VKPOOL_ERR_VULKAN;
     }
 
-    // 3. Look up (or compile & cache) pipeline on `target`
+    // 3. Look up (or compile & cache) pipeline on `target` and execute on reusable ExecSlot
     CachedPipeline cp{};
     VkResult res = get_or_create_pipeline(
         target, spirv_code, spirv_byte_size, entry_point, buffer_count, push_constant_bytes, &cp
     );
     if (res != VK_SUCCESS) return VKPOOL_ERR_VULKAN;
 
-    VkDescriptorPoolSize dps{};
-    dps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    dps.descriptorCount = buffer_count;
-
-    VkDescriptorPoolCreateInfo dpci{};
-    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 1;
-    dpci.poolSizeCount = 1;
-    dpci.pPoolSizes = &dps;
-
-    VkDescriptorPool dpool = VK_NULL_HANDLE;
-    VkDescriptorSet dset = VK_NULL_HANDLE;
-    res = vkCreateDescriptorPool(dev.device, &dpci, nullptr, &dpool);
-    if (res == VK_SUCCESS) {
-        VkDescriptorSetAllocateInfo dsai{};
-        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        dsai.descriptorPool = dpool;
-        dsai.descriptorSetCount = 1;
-        dsai.pSetLayouts = &cp.dsl;
-        res = vkAllocateDescriptorSets(dev.device, &dsai, &dset);
-    }
-
-    if (res == VK_SUCCESS) {
-        std::vector<VkDescriptorBufferInfo> dbi(buffer_count);
-        std::vector<VkWriteDescriptorSet> writes(buffer_count);
-        for (uint32_t i = 0; i < buffer_count; ++i) {
-            dbi[i].buffer = bound_buffers[i];
-            dbi[i].offset = 0;
-            dbi[i].range = op_sizes[i];
-
-            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[i].dstSet = dset;
-            writes[i].dstBinding = i;
-            writes[i].descriptorCount = 1;
-            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[i].pBufferInfo = &dbi[i];
+    auto& slot = exec_slots_.at(target);
+    {
+        std::lock_guard<std::mutex> slock(*slot.mutex);
+        res = vkResetDescriptorPool(dev.device, slot.dpool, 0);
+        VkDescriptorSet dset = VK_NULL_HANDLE;
+        if (res == VK_SUCCESS) {
+            VkDescriptorSetAllocateInfo dsai{};
+            dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            dsai.descriptorPool = slot.dpool;
+            dsai.descriptorSetCount = 1;
+            dsai.pSetLayouts = &cp.dsl;
+            res = vkAllocateDescriptorSets(dev.device, &dsai, &dset);
         }
-        vkUpdateDescriptorSets(dev.device, buffer_count, writes.data(), 0, nullptr);
 
-        VkCommandBuffer cmd = VK_NULL_HANDLE;
-        VkFence fence = VK_NULL_HANDLE;
-        {
-            std::lock_guard<std::mutex> lock(*dev.compute_mutex);
-            VkCommandBufferAllocateInfo cbai{};
-            cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-            cbai.commandPool = dev.compute_cmd_pool;
-            cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-            cbai.commandBufferCount = 1;
-            res = vkAllocateCommandBuffers(dev.device, &cbai, &cmd);
+        if (res == VK_SUCCESS) {
+            std::vector<VkDescriptorBufferInfo> dbi(buffer_count);
+            std::vector<VkWriteDescriptorSet> writes(buffer_count);
+            for (uint32_t i = 0; i < buffer_count; ++i) {
+                dbi[i].buffer = bound_buffers[i];
+                dbi[i].offset = 0;
+                dbi[i].range = op_sizes[i];
 
+                writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[i].dstSet = dset;
+                writes[i].dstBinding = i;
+                writes[i].descriptorCount = 1;
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                writes[i].pBufferInfo = &dbi[i];
+            }
+            vkUpdateDescriptorSets(dev.device, buffer_count, writes.data(), 0, nullptr);
+
+            std::lock_guard<std::mutex> qlock(*dev.compute_mutex);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkResetCommandBuffer(slot.cmd, 0);
+            vkBeginCommandBuffer(slot.cmd, &bi);
+            vkCmdBindPipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp.pipeline);
+            vkCmdBindDescriptorSets(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp.pipe_layout, 0, 1, &dset, 0, nullptr);
+            if (push_constants && push_constant_bytes > 0) {
+                vkCmdPushConstants(slot.cmd, cp.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_constant_bytes, push_constants);
+            }
+            vkCmdDispatch(slot.cmd, group_x, group_y, group_z);
+            vkEndCommandBuffer(slot.cmd);
+
+            vkResetFences(dev.device, 1, &slot.fence);
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &slot.cmd;
+            res = vkQueueSubmit(dev.compute_queue, 1, &si, slot.fence);
             if (res == VK_SUCCESS) {
-                VkCommandBufferBeginInfo bi{};
-                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                vkBeginCommandBuffer(cmd, &bi);
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp.pipeline);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp.pipe_layout, 0, 1, &dset, 0, nullptr);
-                if (push_constants && push_constant_bytes > 0) {
-                    vkCmdPushConstants(cmd, cp.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_constant_bytes, push_constants);
-                }
-                vkCmdDispatch(cmd, group_x, group_y, group_z);
-                vkEndCommandBuffer(cmd);
-
-                VkFenceCreateInfo fci{};
-                fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-                vkCreateFence(dev.device, &fci, nullptr, &fence);
-
-                VkSubmitInfo si{};
-                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                si.commandBufferCount = 1;
-                si.pCommandBuffers = &cmd;
-                res = vkQueueSubmit(dev.compute_queue, 1, &si, fence);
-                if (res == VK_SUCCESS) {
-                    res = vkWaitForFences(dev.device, 1, &fence, VK_TRUE, UINT64_MAX);
-                }
-                if (fence != VK_NULL_HANDLE) vkDestroyFence(dev.device, fence, nullptr);
-                vkFreeCommandBuffers(dev.device, dev.compute_cmd_pool, 1, &cmd);
+                res = vkWaitForFences(dev.device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
             }
         }
     }
-
-    if (dpool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev.device, dpool, nullptr);
 
     // 4. Lazy write-back: mark written buffers as latest-valid on `target` WITHOUT copying back to home_device!
     if (res == VK_SUCCESS) {
