@@ -721,14 +721,27 @@ export class LlamaLifecycleManager extends EventEmitter {
       const childEnv: NodeJS.ProcessEnv = { ...getEnrichedEnv() };
       const useVkPool = Boolean(this.config.vulkanGpuPool) || process.env.LLAMERO_USE_VKPOOL === '1';
       if (useVkPool && process.platform === 'linux') {
-        const candidateDir =
-          process.env.VKPOOL_LAYER_DIR?.trim() ||
-          path.resolve(process.cwd(), 'packages/vkpool/build');
-        const manifestPath = path.join(candidateDir, 'VkLayer_vkpool.json');
-        if (fs.existsSync(manifestPath)) {
+        const candidateDirs = [
+          process.env.VKPOOL_LAYER_DIR?.trim(),
+          process.env.VKPOOL_HOME?.trim()
+            ? path.join(process.env.VKPOOL_HOME.trim(), 'build')
+            : '',
+          '/usr/local/share/vulkan/explicit_layer.d',
+          '/usr/share/vulkan/explicit_layer.d',
+          path.join(os.homedir(), '.local/share/vulkan/explicit_layer.d'),
+          path.join(os.homedir(), 'vkpool/build'),
+          path.resolve(process.cwd(), '../vkpool/build'),
+        ].filter(Boolean) as string[];
+
+        const foundDir = candidateDirs.find((dir) =>
+          fs.existsSync(path.join(dir, 'VkLayer_vkpool.json'))
+        );
+
+        if (foundDir) {
+          const manifestPath = path.join(foundDir, 'VkLayer_vkpool.json');
           childEnv.VK_LAYER_PATH = childEnv.VK_LAYER_PATH
-            ? `${candidateDir}:${childEnv.VK_LAYER_PATH}`
-            : candidateDir;
+            ? `${foundDir}:${childEnv.VK_LAYER_PATH}`
+            : foundDir;
           const layerName = 'VK_LAYER_VKPOOL_unified_vram';
           childEnv.VK_INSTANCE_LAYERS = childEnv.VK_INSTANCE_LAYERS
             ? `${layerName}:${childEnv.VK_INSTANCE_LAYERS}`
@@ -743,7 +756,7 @@ export class LlamaLifecycleManager extends EventEmitter {
           this.addLog(
             'lifecycle',
             'warn',
-            `Vulkan Multi-GPU Pool is enabled, but ${manifestPath} was not found. Build packages/vkpool first.`
+            'Vulkan Multi-GPU Pool is enabled, but VkLayer_vkpool.json was not found. Install vkpool (https://github.com/nicolascafaldo/vkpool) or set VKPOOL_LAYER_DIR.'
           );
         }
       }
