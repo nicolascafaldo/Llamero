@@ -95,8 +95,10 @@ export class LlamaLifecycleManager extends EventEmitter {
   private lastError: string | null = null;
   private activeRuntimeCtxSize: number | null = null;
   private activeBaseModelCtxSize: number | null = null;
+  private activeServerVision: boolean | null = null;
   private detectedRuntimeCtxByAlias = new Map<string, number>();
   private detectedBaseCtxByAlias = new Map<string, number>();
+  private detectedVisionByAlias = new Map<string, boolean>();
   private lastGenerationProgress: {
     alias: string;
     updatedAt: number;
@@ -149,6 +151,7 @@ export class LlamaLifecycleManager extends EventEmitter {
         prevModel.hfRepo !== nextModel.hfRepo
       ) {
         this.detectedRuntimeCtxByAlias.delete(alias);
+        this.detectedVisionByAlias.delete(alias);
       }
     }
     this.config = next;
@@ -264,6 +267,15 @@ export class LlamaLifecycleManager extends EventEmitter {
     return { runtimeCtxSize, baseModelCtxSize };
   }
 
+  public getActiveServerVision(alias?: string): boolean | null {
+    const target = alias || this.activeAlias;
+    if (!target) return null;
+    if (this.activeAlias === target && this.activeServerVision !== null) {
+      return this.activeServerVision;
+    }
+    return this.detectedVisionByAlias.get(target) ?? null;
+  }
+
   public recordObservedRuntimeContext(alias: string, perSlotCtxTokens: number): void {
     const clean = Math.round(perSlotCtxTokens);
     if (!alias || !Number.isFinite(clean) || clean < 256) return;
@@ -287,7 +299,7 @@ export class LlamaLifecycleManager extends EventEmitter {
     let runtimeCtx: number | null = null;
     let baseCtx: number | null = null;
     let totalSlotsFromServer: number | null = null;
-    let serverReportsVision = false;
+    let serverReportsVision: boolean | null = null;
 
     // 1. Probe GET /slots first — gives the exact per-slot n_ctx allocated in VRAM
     try {
@@ -317,8 +329,8 @@ export class LlamaLifecycleManager extends EventEmitter {
           default_generation_settings?: { n_ctx?: number; params?: { n_ctx?: number } };
           model_meta?: { n_ctx_train?: number };
         };
-        if (props.modalities?.vision === true) {
-          serverReportsVision = true;
+        if (typeof props.modalities?.vision === 'boolean') {
+          serverReportsVision = props.modalities.vision;
         }
         if (typeof props.total_slots === 'number' && props.total_slots > 0) {
           totalSlotsFromServer = props.total_slots;
@@ -390,11 +402,15 @@ export class LlamaLifecycleManager extends EventEmitter {
 
     this.activeRuntimeCtxSize = runtimeCtx;
     this.activeBaseModelCtxSize = baseCtx ?? runtimeCtx;
+    this.activeServerVision = serverReportsVision;
     if (runtimeCtx !== null) {
       this.detectedRuntimeCtxByAlias.set(alias, runtimeCtx);
     }
     if (this.activeBaseModelCtxSize !== null) {
       this.detectedBaseCtxByAlias.set(alias, this.activeBaseModelCtxSize);
+    }
+    if (serverReportsVision !== null) {
+      this.detectedVisionByAlias.set(alias, serverReportsVision);
     }
     if (runtimeCtx !== null || baseCtx !== null) {
       this.addLog(
@@ -402,15 +418,27 @@ export class LlamaLifecycleManager extends EventEmitter {
         'context',
         `Detected context for "${alias}": per-slot n_ctx=${runtimeCtx ?? 'n/a'}${
           totalSlotsFromServer ? ` (${totalSlotsFromServer} slot${totalSlotsFromServer === 1 ? '' : 's'})` : ''
-        }, base n_ctx_train=${baseCtx ?? 'n/a'}${serverReportsVision ? ', vision=enabled' : ''}.`
+        }, base n_ctx_train=${baseCtx ?? 'n/a'}${
+          serverReportsVision === true
+            ? ', vision=enabled'
+            : serverReportsVision === false
+              ? ', vision=disabled'
+              : ''
+        }.`
       );
     }
-    if (serverReportsVision) {
-      const entry = this.config.models[alias];
+    const entry = this.config.models[alias];
+    if (serverReportsVision === true) {
       if (entry && !entry.capabilities.includes('vision')) {
         entry.capabilities = [...entry.capabilities, 'vision'];
         this.emit('config', this.config);
       }
+    } else if (serverReportsVision === false && entry?.capabilities.includes('vision')) {
+      this.addLog(
+        'warn',
+        'vision',
+        `Model "${alias}" is marked vision-capable, but llama-server started with modalities.vision=false (no --mmproj projector loaded). Place the matching mmproj*.gguf alongside the model GGUF or configure --mmproj in Model Config and reload.`
+      );
     }
   }
 
@@ -616,6 +644,7 @@ export class LlamaLifecycleManager extends EventEmitter {
     this.targetAlias = null;
     this.activeRuntimeCtxSize = null;
     this.activeBaseModelCtxSize = null;
+    this.activeServerVision = null;
     this.startedAt = null;
     this.readyAt = null;
     this.lastRequestCompletedAt = null;
@@ -636,11 +665,20 @@ export class LlamaLifecycleManager extends EventEmitter {
     this.activeAlias = null;
     this.activeRuntimeCtxSize = null;
     this.activeBaseModelCtxSize = null;
+    this.activeServerVision = null;
     this.startedAt = Date.now();
     this.readyAt = null;
     this.lastError = null;
     this.lastCommand = built.fullArgv;
     this.emitStatus();
+
+    if (built.autoMmprojPath) {
+      this.addLog(
+        'lifecycle',
+        'vision',
+        `Auto-attached sibling vision projector for "${model.alias}": --mmproj ${built.autoMmprojPath}`
+      );
+    }
 
     // Pre-validate local GGUF paths; run head/metadata/tail security scan only when user has enabled ggufSecurityScan
     const verifyLocalGguf = (label: string, rawPath: string, missingError: (absPath: string) => string) => {

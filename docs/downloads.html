@@ -619,7 +619,7 @@
               <div class="meta-line">
                 <span>Primary Release Bundle</span>
                 <span aria-hidden="true">·</span>
-                <span>2.25 MB</span>
+                <span>2.26 MB</span>
                 <span aria-hidden="true">·</span>
                 <span>v1.0.0</span>
               </div>
@@ -636,13 +636,13 @@
                 <div style="min-width: 0">
                   <div class="hash-label">SHA-256</div>
                   <div class="hash-value" id="sha-zip">
-                    a8ee8e760bfde1dae19b0831031c98ffaf713ea7e222f4e10a967bfc864889fe
+                    60d116fe3f207da8ee6ec5db273895991ea51dea7dc359624a13a422cee40bbc
                   </div>
                 </div>
                 <button
                   type="button"
                   class="copy-btn"
-                  data-copy="a8ee8e760bfde1dae19b0831031c98ffaf713ea7e222f4e10a967bfc864889fe  llamero.zip"
+                  data-copy="60d116fe3f207da8ee6ec5db273895991ea51dea7dc359624a13a422cee40bbc  llamero.zip"
                 >
                   Copy Hash
                 </button>
@@ -854,13 +854,13 @@ chmod +x setup-fedora45.sh
                   type="button"
                   class="copy-btn"
                   id="copy-verify-btn"
-                  data-copy="echo &quot;a8ee8e760bfde1dae19b0831031c98ffaf713ea7e222f4e10a967bfc864889fe  llamero.zip&quot; | sha256sum -c -&#10;echo &quot;a3f9e4356163ad7bf8adfbb11728d8e5254ea048e3ea04e46868eaaedc5edbfb  setup-fedora45.sh&quot; | sha256sum -c -"
+                  data-copy="echo &quot;60d116fe3f207da8ee6ec5db273895991ea51dea7dc359624a13a422cee40bbc  llamero.zip&quot; | sha256sum -c -&#10;echo &quot;a3f9e4356163ad7bf8adfbb11728d8e5254ea048e3ea04e46868eaaedc5edbfb  setup-fedora45.sh&quot; | sha256sum -c -"
                 >
                   Copy Script
                 </button>
               </div>
               <pre><code># Verify downloaded artifacts before executing
-echo "a8ee8e760bfde1dae19b0831031c98ffaf713ea7e222f4e10a967bfc864889fe  llamero.zip" | sha256sum -c -
+echo "60d116fe3f207da8ee6ec5db273895991ea51dea7dc359624a13a422cee40bbc  llamero.zip" | sha256sum -c -
 echo "a3f9e4356163ad7bf8adfbb11728d8e5254ea048e3ea04e46868eaaedc5edbfb  setup-fedora45.sh" | sha256sum -c -</code></pre>
             </div>
           </div>
@@ -878,15 +878,30 @@ echo "a3f9e4356163ad7bf8adfbb11728d8e5254ea048e3ea04e46868eaaedc5edbfb  setup-fe
             <figure class="shot-card">
               <div class="shot-media">
                 <img
-                  src="./screenshots/workspace-studio.jpg"
-                  alt="Llamero Coding-Agent Workspace Studio with reasoning, tool timeline, checkpoint rewind, and Git Diff workbench"
+                  src="./screenshots/studio-home.jpg"
+                  alt="Llamero Studio Home launcher showing Workspace, Model Config, Hugging Face, Tooling, Settings, and Logs"
                   referrerpolicy="no-referrer"
                   loading="lazy"
                 />
               </div>
               <figcaption>
-                <strong>Coding-Agent Workspace Studio</strong>
-                <span>Plan &amp; Build modes, shadow git checkpoint rewind, and resizable diff workbench.</span>
+                <strong>Llamero Studio Home</strong>
+                <span>Fast six-module launcher for Workspace, Model Config, Hugging Face, Tooling, Settings, and Logs.</span>
+              </figcaption>
+            </figure>
+
+            <figure class="shot-card">
+              <div class="shot-media">
+                <img
+                  src="./screenshots/workspace-studio.jpg"
+                  alt="Llamero Coding-Agent Workspace with Build/Plan composer and Files workbench"
+                  referrerpolicy="no-referrer"
+                  loading="lazy"
+                />
+              </div>
+              <figcaption>
+                <strong>Coding-Agent Workspace</strong>
+                <span>Build &amp; Plan modes, 17 personas, and right-side Files/Changes/Swarm/Stats/Plan/Tasks workbench.</span>
               </figcaption>
             </figure>
 
@@ -894,14 +909,29 @@ echo "a3f9e4356163ad7bf8adfbb11728d8e5254ea048e3ea04e46868eaaedc5edbfb  setup-fe
               <div class="shot-media">
                 <img
                   src="./screenshots/models-dashboard.jpg"
-                  alt="Llamero Model Daemon and GPU Telemetry Dashboard with Auto-Tune VRAM offloading"
+                  alt="Llamero Model Config and Active Runtime Resources"
                   referrerpolicy="no-referrer"
                   loading="lazy"
                 />
               </div>
               <figcaption>
-                <strong>Model Daemon &amp; Auto-Tune Telemetry</strong>
-                <span>Hardware-aware GPU layer/MoE offloading, live VRAM gauges, and Hugging Face GGUF pulls.</span>
+                <strong>Model Config &amp; System Resources</strong>
+                <span>Live RAM/CPU/GPU sparklines, Scan on Load GGUF security, local folder browser, and swap history.</span>
+              </figcaption>
+            </figure>
+
+            <figure class="shot-card">
+              <div class="shot-media">
+                <img
+                  src="./screenshots/tooling-store.jpg"
+                  alt="Llamero Community Extension Store inside Tooling"
+                  referrerpolicy="no-referrer"
+                  loading="lazy"
+                />
+              </div>
+              <figcaption>
+                <strong>Tooling &amp; llamero-store</strong>
+                <span>8 MCP servers, 22 plugins, and curated community extensions with SHA-256 and static security audits.</span>
               </figcaption>
             </figure>
           </div>

@@ -372,7 +372,7 @@
     "lastPersonaId": null,
     "lastModelAlias": "qwen3-test",
     "lastSessionId": "ses_e5194f00",
-    "workbenchOpen": false
+    "workbenchOpen": true
   },
   "showReasoningStream": true,
   "autoCompact": true

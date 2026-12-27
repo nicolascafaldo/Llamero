@@ -159,7 +159,14 @@ export const BUILTIN_TOOL_CATALOG: BuiltinToolCatalogItem[] = [
   {
     name: 'read-file',
     category: 'Workspace Read & Search',
-    description: 'Read contents of any non-restricted file inside the workspace with line numbers and optional start/end line pagination.',
+    description: 'Read text files with line numbers or visually inspect image files (.jpg, .png, .webp, .gif) inside the workspace.',
+    modes: ['plan', 'build'],
+    permissionAction: 'read',
+  },
+  {
+    name: 'view-image',
+    category: 'Workspace Read & Search',
+    description: 'Visually inspect one or more image files (.jpg, .jpeg, .png, .webp, .gif, .bmp) in the workspace using multimodal vision.',
     modes: ['plan', 'build'],
     permissionAction: 'read',
   },

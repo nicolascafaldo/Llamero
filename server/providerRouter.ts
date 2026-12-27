@@ -151,42 +151,99 @@ async function proxyAnthropicAsOpenAI(
   };
   res.on('close', onClientClose);
 
+  type AnthropicBlock =
+    | { type: 'text'; text: string }
+    | {
+        type: 'image';
+        source: { type: 'base64'; media_type: string; data: string };
+      };
+
   const rawMessages = Array.isArray(body.messages)
     ? (body.messages as Array<{
         role: string;
-        content?: string | null;
+        content?: string | Array<Record<string, unknown>> | null;
         tool_calls?: Array<{ function?: { name?: string; arguments?: string } }>;
       }>)
     : [];
   const systemParts: string[] = [];
-  const anthropicMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  const anthropicMessages: Array<{
+    role: 'user' | 'assistant';
+    content: string | AnthropicBlock[];
+  }> = [];
 
-  const pushRoleMessage = (role: 'user' | 'assistant', text: string) => {
-    const clean = text.trim() || '...';
+  const toAnthropicBlocks = (
+    rawContent: string | Array<Record<string, unknown>> | null | undefined
+  ): AnthropicBlock[] => {
+    if (typeof rawContent === 'string') {
+      const trimmed = rawContent.trim();
+      return trimmed ? [{ type: 'text', text: trimmed }] : [];
+    }
+    if (!Array.isArray(rawContent)) return [];
+    const blocks: AnthropicBlock[] = [];
+    for (const part of rawContent) {
+      if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+        blocks.push({ type: 'text', text: part.text });
+      } else if (part?.type === 'image_url') {
+        const imgUrl =
+          typeof part.image_url === 'string'
+            ? part.image_url
+            : typeof (part.image_url as { url?: unknown } | undefined)?.url === 'string'
+              ? String((part.image_url as { url: string }).url)
+              : '';
+        const match = imgUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s);
+        if (match) {
+          blocks.push({
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: match[1],
+              data: match[2],
+            },
+          });
+        }
+      }
+    }
+    return blocks;
+  };
+
+  const pushRoleBlocks = (role: 'user' | 'assistant', incoming: AnthropicBlock[]) => {
+    const blocks: AnthropicBlock[] =
+      incoming.length > 0 ? incoming : [{ type: 'text', text: '...' }];
     const prev = anthropicMessages[anthropicMessages.length - 1];
     if (prev && prev.role === role) {
       // Anthropic Messages API strictly requires alternating user/assistant turns
-      prev.content = `${prev.content}\n\n${clean}`;
+      const prevBlocks: AnthropicBlock[] =
+        typeof prev.content === 'string'
+          ? [{ type: 'text', text: prev.content }]
+          : prev.content;
+      prev.content = [...prevBlocks, ...blocks];
+    } else if (blocks.length === 1 && blocks[0].type === 'text') {
+      anthropicMessages.push({ role, content: blocks[0].text });
     } else {
-      anthropicMessages.push({ role, content: clean });
+      anthropicMessages.push({ role, content: blocks });
     }
   };
 
   for (const m of rawMessages) {
-    const baseText = typeof m.content === 'string' ? m.content : '';
+    const blocks = toAnthropicBlocks(m.content);
+    const plainText = blocks
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
     if (m.role === 'system') {
-      if (baseText) systemParts.push(baseText);
+      if (plainText) systemParts.push(plainText);
     } else if (m.role === 'assistant') {
       const tcText = Array.isArray(m.tool_calls)
         ? m.tool_calls
             .map((tc) => `[Called tool ${tc.function?.name || 'tool'}(${tc.function?.arguments || '{}'})]`)
             .join('\n')
         : '';
-      pushRoleMessage('assistant', [baseText, tcText].filter(Boolean).join('\n'));
+      const combined = [plainText, tcText].filter(Boolean).join('\n');
+      pushRoleBlocks('assistant', combined ? [{ type: 'text', text: combined }] : []);
     } else if (m.role === 'tool') {
-      pushRoleMessage('user', `[Tool Result]\n${baseText}`);
+      pushRoleBlocks('user', [{ type: 'text', text: `[Tool Result]\n${plainText}` }]);
     } else {
-      pushRoleMessage('user', baseText);
+      pushRoleBlocks('user', blocks);
     }
   }
 

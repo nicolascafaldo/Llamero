@@ -83,6 +83,17 @@ import {
   runWorkspaceDiagnostics,
 } from './codeIntelligenceService.ts';
 import { runLifecycleHooks } from './hooksService.ts';
+import { detectModelCapabilities } from '../shared/modelCapabilities.ts';
+import {
+  deleteSessionAttachments,
+  formatAttachmentDisplayName,
+  formatLoadedImageSummary,
+  isImageFilePath,
+  isUploadedAttachmentRef,
+  loadWorkspaceImageForVision,
+  readAttachmentTextFile,
+  type LoadedVisionImage,
+} from './visionService.ts';
 
 /**
  * Resolves total prompt tokens for a turn, including KV-cached prefix tokens.
@@ -592,12 +603,76 @@ function estimateTokens(messages: AgentMessage[]): number {
   return total;
 }
 
-function estimatePayloadTokens(payload: unknown): number {
+function estimateNodeTokens(node: unknown): number {
+  if (node === null || node === undefined) return 0;
+  if (typeof node === 'string') {
+    if (node.startsWith('data:image/')) {
+      return 768;
+    }
+    return estimateTextTokens(node);
+  }
+  if (typeof node === 'number' || typeof node === 'boolean') return 1;
+  if (Array.isArray(node)) {
+    let sum = 0;
+    for (const item of node) {
+      sum += estimateNodeTokens(item);
+    }
+    return sum;
+  }
+  if (typeof node === 'object') {
+    const rec = node as Record<string, unknown>;
+    if (rec.type === 'image_url') {
+      return 768;
+    }
+    let sum = 2;
+    for (const [k, v] of Object.entries(rec)) {
+      sum += estimateTextTokens(k) + estimateNodeTokens(v);
+    }
+    return sum;
+  }
+  return 0;
+}
+
+export function estimatePayloadTokens(payload: unknown): number {
   try {
-    return estimateTextTokens(JSON.stringify(payload));
+    return estimateNodeTokens(payload);
   } catch {
     return 0;
   }
+}
+
+export function isVisionUnsupportedError(errText: string): boolean {
+  return /image input is not supported|does not support image|vision (?:is )?not (?:enabled|supported)|no mmproj|mmproj.*(?:missing|required|not loaded)|multimodal.*not (?:enabled|supported)|image_url.*not supported|cannot process image|mtmd.*not|clip.*not (?:loaded|initialized)|media.*not supported/i.test(
+    errText
+  );
+}
+
+function stripImagesFromConversation(
+  conversation: Array<Record<string, unknown>>,
+  note?: string
+): Array<Record<string, unknown>> {
+  const replacementNote =
+    note ||
+    '[Image attachment omitted: the active llama-server instance does not have vision/mmproj enabled.]';
+  return conversation.map((msg) => {
+    if (!Array.isArray(msg.content)) return msg;
+    const textParts: string[] = [];
+    let strippedCount = 0;
+    for (const part of msg.content as Array<Record<string, unknown>>) {
+      if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+        textParts.push(part.text);
+      } else if (part?.type === 'image_url') {
+        strippedCount += 1;
+      }
+    }
+    if (strippedCount > 0) {
+      textParts.push(replacementNote);
+    }
+    return {
+      ...msg,
+      content: textParts.join('\n\n') || replacementNote,
+    };
+  });
 }
 
 export function isContextOverflowError(errText: string): boolean {
@@ -1610,6 +1685,7 @@ export class AgentOrchestrator extends EventEmitter {
     this.sessions.delete(sessionId);
     this.sessionAllowedPermissions.delete(sessionId);
     deleteSessionKvCache(sessionId);
+    deleteSessionAttachments(sessionId);
     deleteSessionFromDisk(sessionId);
     this.emit('session-deleted', { id: sessionId });
   }
@@ -1982,10 +2058,89 @@ export class AgentOrchestrator extends EventEmitter {
     return sections.join('\n');
   }
 
+  private resolveSessionVisionStatus(
+    modelAlias: string,
+    isRemoteModel: boolean
+  ): { active: boolean; modelLooksVisionCapable: boolean; reason: string } {
+    if (isRemoteModel) {
+      return {
+        active: true,
+        modelLooksVisionCapable: true,
+        reason: 'remote provider',
+      };
+    }
+
+    const daemonCfg = this.lifecycle.getConfig();
+    const entry = daemonCfg.models[modelAlias];
+    const runtimeStatus = this.lifecycle.getStatus();
+    const liveVision = this.lifecycle.getActiveServerVision(modelAlias);
+    const cmdHasMmproj = Boolean(
+      runtimeStatus.activeAlias === modelAlias &&
+        runtimeStatus.lastCommand?.some((a) => /^--?mmproj(?:=|$)/i.test(a.trim()))
+    );
+    const flagMmproj =
+      typeof entry?.llamaArgs?.flags?.mmproj === 'string' &&
+      entry.llamaArgs.flags.mmproj.trim().length > 0;
+    const extraHasMmproj = Boolean(
+      entry?.llamaArgs?.extraArgs?.some((a) => /^--?mmproj(?:=|$)/i.test(a.trim()))
+    );
+    const noMmprojFlag =
+      entry?.llamaArgs?.flags?.noMmproj === true ||
+      Boolean(entry?.llamaArgs?.extraArgs?.some((a) => a.trim() === '--no-mmproj'));
+
+    const detected = entry
+      ? detectModelCapabilities({
+          alias: entry.alias,
+          ggufPath: entry.ggufPath,
+          hfRepo: entry.hfRepo,
+          hfFile: entry.hfFile,
+          architecture: entry.architecture,
+          mmproj: flagMmproj ? String(entry.llamaArgs.flags?.mmproj) : null,
+          extraArgs: entry.llamaArgs?.extraArgs,
+        })
+      : null;
+
+    const modelLooksVisionCapable = Boolean(
+      entry?.capabilities.includes('vision') || detected?.isVision || cmdHasMmproj || flagMmproj || extraHasMmproj
+    );
+
+    if (liveVision === true) {
+      return {
+        active: true,
+        modelLooksVisionCapable: true,
+        reason: 'llama-server /props confirmed modalities.vision=true',
+      };
+    }
+
+    if (liveVision === false) {
+      return {
+        active: false,
+        modelLooksVisionCapable,
+        reason: modelLooksVisionCapable
+          ? `llama-server started "${modelAlias}" with modalities.vision=false (no --mmproj projector loaded). Place the matching mmproj*.gguf file next to the model GGUF (Llamero auto-attaches it) or set --mmproj in Model Config and reload the model.`
+          : `Model "${modelAlias}" is running without a vision projector (modalities.vision=false).`,
+      };
+    }
+
+    // Fallback when /props did not report modalities (e.g. older llama-server or harness mode)
+    const inferredActive = !noMmprojFlag && (cmdHasMmproj || flagMmproj || extraHasMmproj || modelLooksVisionCapable);
+    return {
+      active: inferredActive,
+      modelLooksVisionCapable,
+      reason: inferredActive
+        ? 'inferred from --mmproj or vision capability'
+        : `Model "${modelAlias}" does not advertise vision capability.`,
+    };
+  }
+
   private buildConversationForLlm(
     session: AgentSession,
     systemPrompt: string,
-    options?: { midTurnContinuation?: boolean; recentToolCarryover?: string }
+    options?: {
+      midTurnContinuation?: boolean;
+      recentToolCarryover?: string;
+      visionEnabled?: boolean;
+    }
   ): Array<Record<string, unknown>> {
     const { checkpoint, postMessages } = getActiveWindowSlice(session.messages);
 
@@ -2009,8 +2164,24 @@ export class AgentOrchestrator extends EventEmitter {
       (m) =>
         !m.compactedIntoId &&
         m.role !== 'system' &&
-        (m.content.trim() || (m.toolCalls && m.toolCalls.length > 0))
+        (m.content.trim() ||
+          (m.toolCalls && m.toolCalls.length > 0) ||
+          (m.attachments && m.attachments.length > 0))
     );
+
+    // Only embed base64 image attachments for the most recent 2 user messages that have images (max 6 images total)
+    const userMsgIdsWithLiveImages = new Set<string>();
+    if (options?.visionEnabled) {
+      let imageTurns = 0;
+      for (let i = activePost.length - 1; i >= 0 && imageTurns < 2; i -= 1) {
+        const msg = activePost[i];
+        if (msg.role === 'user' && msg.attachments?.some((a) => isImageFilePath(a))) {
+          userMsgIdsWithLiveImages.add(msg.id);
+          imageTurns += 1;
+        }
+      }
+    }
+    let remainingImageSlots = 6;
 
     for (const m of activePost) {
       if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
@@ -2032,10 +2203,62 @@ export class AgentOrchestrator extends EventEmitter {
         } else {
           conversation.push({ role: 'assistant', content: combined });
         }
+      } else if (
+        m.role === 'user' &&
+        userMsgIdsWithLiveImages.has(m.id) &&
+        remainingImageSlots > 0 &&
+        m.attachments &&
+        m.attachments.length > 0
+      ) {
+        const loadedImgs: LoadedVisionImage[] = [];
+        for (const rel of m.attachments) {
+          if (remainingImageSlots <= 0) break;
+          if (!isImageFilePath(rel)) continue;
+          try {
+            loadedImgs.push(loadWorkspaceImageForVision(session.workspacePath, rel));
+            remainingImageSlots -= 1;
+          } catch {
+            // skip unreadable or deleted image attachment
+          }
+        }
+        if (loadedImgs.length > 0) {
+          const imgSummary = loadedImgs.map((img) => formatLoadedImageSummary(img)).join(', ');
+          const textBody = m.content.trim()
+            ? `${m.content.trim()}\n\n[Attached image(s): ${imgSummary}]`
+            : `Please inspect the attached image(s): ${imgSummary}`;
+          const parts: Array<Record<string, unknown>> = [
+            { type: 'text', text: textBody },
+            ...loadedImgs.map((img) => ({
+              type: 'image_url',
+              image_url: { url: img.dataUrl },
+            })),
+          ];
+          const prev = conversation[conversation.length - 1];
+          if (prev && prev.role === 'user') {
+            if (Array.isArray(prev.content)) {
+              prev.content.push(...parts);
+            } else if (typeof prev.content === 'string') {
+              prev.content = [{ type: 'text', text: prev.content }, ...parts];
+            } else {
+              conversation.push({ role: 'user', content: parts });
+            }
+          } else {
+            conversation.push({ role: 'user', content: parts });
+          }
+          continue;
+        }
+        const prev = conversation[conversation.length - 1];
+        if (prev && prev.role === 'user' && typeof prev.content === 'string') {
+          prev.content = `${prev.content}\n\n${m.content}`;
+        } else {
+          conversation.push({ role: 'user', content: m.content });
+        }
       } else {
         const prev = conversation[conversation.length - 1];
         if (prev && prev.role === m.role && typeof prev.content === 'string') {
           prev.content = `${prev.content}\n\n${m.content}`;
+        } else if (prev && prev.role === m.role && Array.isArray(prev.content)) {
+          prev.content.push({ type: 'text', text: m.content });
         } else {
           conversation.push({ role: m.role, content: m.content });
         }
@@ -2531,8 +2754,17 @@ export class AgentOrchestrator extends EventEmitter {
   ): Promise<AgentSession> {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error('Session not found.');
-    const text = content.trim();
-    if (!text) throw new Error('Prompt cannot be empty.');
+    const rawText = content.trim();
+    if (!rawText && attachments.length === 0) {
+      throw new Error('Prompt cannot be empty.');
+    }
+    const text =
+      rawText ||
+      (attachments.every((a) => isImageFilePath(a))
+        ? attachments.length === 1
+          ? 'Please inspect this attached image.'
+          : `Please inspect these ${attachments.length} attached images.`
+        : 'Please inspect the attached file(s).');
 
     // Cancel any in-flight turn on this same session so two loops never race or contend for the GPU slot
     if (this.abortControllers.has(sessionId)) {
@@ -2540,7 +2772,14 @@ export class AgentOrchestrator extends EventEmitter {
     }
 
     if (session.messages.length === 0 && session.title === 'New Session') {
-      session.title = text.replace(/\s+/g, ' ').slice(0, 48);
+      const titleSource =
+        rawText ||
+        attachments
+          .slice(0, 2)
+          .map((a) => formatAttachmentDisplayName(a))
+          .join(', ') ||
+        text;
+      session.title = titleSource.replace(/\s+/g, ' ').slice(0, 48);
     }
 
     const userTokens = estimateTextTokens(text);
@@ -2861,15 +3100,37 @@ export class AgentOrchestrator extends EventEmitter {
         function: {
           name: 'read_file',
           description:
-            'Read a workspace file with line numbers. Supports optional start_line and end_line for inspecting large files cleanly.',
+            'Read a workspace file with line numbers (supports optional start_line and end_line). Also visually inspects image files (.jpg, .jpeg, .png, .webp, .gif, .bmp) directly when vision is enabled.',
           parameters: {
             type: 'object',
             properties: {
               path: { type: 'string', description: 'Relative file path inside the workspace' },
-              start_line: { type: 'number', description: 'Optional 1-indexed starting line number' },
-              end_line: { type: 'number', description: 'Optional 1-indexed ending line number (inclusive)' },
+              start_line: { type: 'number', description: 'Optional 1-indexed starting line number (text files only)' },
+              end_line: { type: 'number', description: 'Optional 1-indexed ending line number (inclusive, text files only)' },
             },
             required: ['path'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'view_image',
+          description:
+            'Visually inspect one or more image files (.jpg, .jpeg, .png, .webp, .gif, .bmp) inside the workspace. Loads the image(s) directly into your multimodal vision input so you can see photos, diagrams, UI screenshots, and text inside images without needing OCR.',
+          parameters: {
+            type: 'object',
+            properties: {
+              path: {
+                type: 'string',
+                description: 'Relative path to a single image file inside the workspace',
+              },
+              paths: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Optional list of up to 6 relative image file paths to inspect together in one turn',
+              },
+            },
           },
         },
       },
@@ -3347,13 +3608,31 @@ export class AgentOrchestrator extends EventEmitter {
   private buildToolingManifestPrompt(
     _tools: BuiltinToolSpec[],
     workspacePath: string,
-    maxContextTokens?: number
+    maxContextTokens?: number,
+    visionStatus?: { active: boolean; modelLooksVisionCapable: boolean; reason: string }
   ): string {
+    const visionLines: string[] = [];
+    if (visionStatus?.active) {
+      visionLines.push(
+        '',
+        '## Multimodal Vision (Active)',
+        '- You HAVE native multimodal vision enabled and CAN directly see images (.jpg, .jpeg, .png, .webp, .gif, .bmp).',
+        '- Call `view_image({ path })` or `view_image({ paths: ["img1.jpg", "img2.jpg"] })` (or `read_file({ path })`) to visually inspect image files in the workspace. Never claim you cannot see images or fall back to OCR/tesseract when you can view them directly.'
+      );
+    } else if (visionStatus && !visionStatus.active && visionStatus.modelLooksVisionCapable) {
+      visionLines.push(
+        '',
+        '## Multimodal Vision (Projector Not Loaded)',
+        `- ${visionStatus.reason}`
+      );
+    }
+
     if (maxContextTokens !== undefined && maxContextTokens <= 6144) {
       return [
         '## Environment (Compact Context Mode)',
         `- Workspace: ${workspacePath}`,
-        `- Model context is ${maxContextTokens.toLocaleString()} tokens; verbose host inventory and MCP schemas are omitted to preserve working space. Use \`list_files\`, \`search_files\`, \`read_file\`, \`patch_file\`, and \`run_command\` concisely.`,
+        `- Model context is ${maxContextTokens.toLocaleString()} tokens; verbose host inventory and MCP schemas are omitted to preserve working space. Use \`list_files\`, \`search_files\`, \`read_file\`, \`view_image\`, \`patch_file\`, and \`run_command\` concisely.`,
+        ...visionLines,
       ].join('\n');
     }
     const host = getHostEnvironmentSummary();
@@ -3380,7 +3659,8 @@ export class AgentOrchestrator extends EventEmitter {
       ...host.packageManagerGuide.map((rule) => `- ${rule}`),
       '- Never claim a file, app, binary, package, library, or MCP server is missing without checking first.',
       '- Always call `check_installed` first to verify installed software — it automatically inspects PATH binaries, OS packages (`rpm`/`dpkg`/`pacman`/`brew`), Flatpaks, Snaps, standalone `/opt` & AppImage installs, `.desktop` app launchers, Python venvs, Node `node_modules` / global npm, and native libraries in one call.',
-      '- Navigate workspace files with `find_files`, `list_files`, `search_files`, and `read_file` (with `start_line`/`end_line`).',
+      '- Navigate workspace files with `find_files`, `list_files`, `search_files`, `read_file` (with `start_line`/`end_line`), and `view_image` (for `.jpg`/`.png`/`.webp`/`.gif` files).',
+      ...visionLines,
     ];
 
     // Keep skills compact (names only) — full instructions load on demand via `use_skill`
@@ -3467,17 +3747,27 @@ export class AgentOrchestrator extends EventEmitter {
       const attachmentBlocks: string[] = [];
       const agentsMdCap = Math.min(4000, Math.floor(inlineCharBudget * 0.3));
       inlineCharBudget -= agentsMd.exists ? Math.min(agentsMd.content.length, agentsMdCap) : 0;
-      for (const rel of attachments.slice(0, 6)) {
+      for (const rel of attachments.slice(0, 8)) {
+        if (isImageFilePath(rel)) {
+          // Image attachments are delivered as multimodal image_url content parts, never dumped as UTF-8 bytes
+          continue;
+        }
         try {
-          const file = readWorkspaceFile(session.workspacePath, rel);
+          const file = isUploadedAttachmentRef(rel)
+            ? readAttachmentTextFile(session.workspacePath, rel)
+            : readWorkspaceFile(session.workspacePath, rel);
           const take = Math.min(8000, Math.max(0, inlineCharBudget));
           if (take < 300) break;
           inlineCharBudget -= Math.min(take, file.content.length);
-          attachmentBlocks.push(`### Attached File: ${file.relativePath}\n\`\`\`\n${file.content.slice(0, take)}\n\`\`\``);
+          const label = formatAttachmentDisplayName(file.relativePath);
+          attachmentBlocks.push(`### Attached File: ${label} (${file.relativePath})\n\`\`\`\n${file.content.slice(0, take)}\n\`\`\``);
         } catch {
           // skip unreadable attachment
         }
       }
+
+      const visionStatus = this.resolveSessionVisionStatus(modelAlias, isRemoteModel);
+      let visionRuntimeDisabled = !visionStatus.active;
 
       const personaBlock = persona
         ? [
@@ -3510,7 +3800,14 @@ export class AgentOrchestrator extends EventEmitter {
           this.config.terminalPolicy === 'turbo' || session.swarmContext
             ? 'Autonomous Execution: Active — do not pause to ask clarifying questions; execute and coordinate via tools.'
             : '',
-          this.buildToolingManifestPrompt(currentTools, session.workspacePath, preBudget.maxContextTokens),
+          this.buildToolingManifestPrompt(
+            currentTools,
+            session.workspacePath,
+            preBudget.maxContextTokens,
+            visionRuntimeDisabled
+              ? { ...visionStatus, active: false }
+              : visionStatus
+          ),
           agentsMdSnippet ? `\n## Workspace AGENTS.md\n${agentsMdSnippet}` : '',
           attachmentBlocks.length > 0 ? `\n## Referenced Files\n${attachmentBlocks.join('\n\n')}` : '',
         ]
@@ -3524,7 +3821,9 @@ export class AgentOrchestrator extends EventEmitter {
       const lastUserMsg = [...session.messages].reverse().find((m) => m.role === 'user');
 
       // Build active LLM conversation starting strictly from the latest compaction checkpoint
-      let conversation = this.buildConversationForLlm(session, systemPrompt);
+      let conversation = this.buildConversationForLlm(session, systemPrompt, {
+        visionEnabled: !visionRuntimeDisabled,
+      });
       let toolSchemaTokens = estimatePayloadTokens(tools);
       const preTurnTokens = Math.max(
         session.usage?.contextTokens || 0,
@@ -3544,7 +3843,9 @@ export class AgentOrchestrator extends EventEmitter {
           signal: controller.signal,
         });
         budget = this.refreshSessionBudget(session);
-        conversation = this.buildConversationForLlm(session, systemPrompt);
+        conversation = this.buildConversationForLlm(session, systemPrompt, {
+          visionEnabled: !visionRuntimeDisabled,
+        });
       }
 
       // Unlimited tool/skill/MCP calling loop — human Stop/Interrupt controls termination
@@ -3564,6 +3865,7 @@ export class AgentOrchestrator extends EventEmitter {
         let exactOutputTokens: number | null = null;
         let overflowErrorText: string | null = null;
         let toolCompatFallbackReason: string | null = null;
+        let visionCompatFallbackReason: string | null = null;
         let capturedReasoning = '';
         let finishReason: string | null = null;
         let assistantMsg: AgentMessage | null = null;
@@ -3675,6 +3977,8 @@ export class AgentOrchestrator extends EventEmitter {
             const errTxt = (await res.readText().catch(() => `HTTP ${res.status}`)) || `HTTP ${res.status}`;
             if (isContextOverflowError(errTxt) && overflowRetries < 2) {
               overflowErrorText = errTxt;
+            } else if (!visionRuntimeDisabled && isVisionUnsupportedError(errTxt)) {
+              visionCompatFallbackReason = errTxt.slice(0, 260);
             } else if (
               !isRemoteModel &&
               !nativeToolsDisabled &&
@@ -3688,7 +3992,7 @@ export class AgentOrchestrator extends EventEmitter {
             }
           }
 
-          if (!overflowErrorText && !toolCompatFallbackReason) {
+          if (!overflowErrorText && !toolCompatFallbackReason && !visionCompatFallbackReason) {
             if (res.contentType.includes('application/json')) {
               // Handle non-streaming JSON responses cleanly instead of dropping them in the SSE parser
               const rawJson = await res.readText();
@@ -3717,6 +4021,8 @@ export class AgentOrchestrator extends EventEmitter {
                     : payload.error.message || JSON.stringify(payload.error);
                 if (isContextOverflowError(errMsg) && overflowRetries < 2) {
                   overflowErrorText = errMsg;
+                } else if (!visionRuntimeDisabled && isVisionUnsupportedError(errMsg)) {
+                  visionCompatFallbackReason = errMsg.slice(0, 260);
                 } else if (
                   !isRemoteModel &&
                   !nativeToolsDisabled &&
@@ -3844,6 +4150,10 @@ export class AgentOrchestrator extends EventEmitter {
                     overflowRetries < 2
                   ) {
                     overflowErrorText = errMsg;
+                    return true;
+                  }
+                  if (!visionRuntimeDisabled && isVisionUnsupportedError(errMsg)) {
+                    visionCompatFallbackReason = errMsg.slice(0, 260);
                     return true;
                   }
                   if (
@@ -4152,6 +4462,26 @@ export class AgentOrchestrator extends EventEmitter {
 
         if (!assistantMsg) break;
 
+        // Automatic fallback if upstream llama-server rejected image_url multimodal input (e.g. missing --mmproj)
+        if (visionCompatFallbackReason) {
+          visionRuntimeDisabled = true;
+          if (session.messages[session.messages.length - 1]?.id === assistantMsg.id) {
+            session.messages.pop();
+          }
+          this.lifecycle.addLog(
+            'warn',
+            'vision',
+            `Upstream rejected multimodal image input for "${modelAlias}" (${visionCompatFallbackReason}). Stripping image parts and retrying — verify --mmproj is configured for this model.`
+          );
+          const note =
+            `[Vision unavailable on active server: "${modelAlias}" rejected image input (${visionCompatFallbackReason}). ` +
+            `To enable direct image viewing, place the matching mmproj*.gguf alongside the model GGUF or configure --mmproj in Model Config and reload.]`;
+          conversation = stripImagesFromConversation(conversation, note);
+          session.activity = `Retrying ${modelAlias} without image input (missing --mmproj)...`;
+          this.emit('session-update', session);
+          continue;
+        }
+
         // Automatic fallback retry if llama-server rejected native tools/GBNF or emitted 0 tokens with tools
         if (toolCompatFallbackReason) {
           nativeToolsDisabled = true;
@@ -4166,6 +4496,7 @@ export class AgentOrchestrator extends EventEmitter {
           const fallbackSystem = `${systemPrompt}\n${buildTextToolPromptFallback(tools)}`;
           conversation = this.buildConversationForLlm(session, fallbackSystem, {
             midTurnContinuation: conversation.length > 2,
+            visionEnabled: !visionRuntimeDisabled,
           });
           session.activity = `Retrying ${modelAlias} in compatible tool mode...`;
           this.emit('session-update', session);
@@ -4195,6 +4526,7 @@ export class AgentOrchestrator extends EventEmitter {
           budget = this.refreshSessionBudget(session);
           conversation = this.buildConversationForLlm(session, systemPrompt, {
             midTurnContinuation: true,
+            visionEnabled: !visionRuntimeDisabled,
           });
           continue;
         }
@@ -4388,6 +4720,7 @@ export class AgentOrchestrator extends EventEmitter {
         }
 
         let pausedForPlanReview = false;
+        const pendingBatchImages: LoadedVisionImage[] = [];
         for (const tc of rawToolCalls) {
           if (controller.signal.aborted) break;
           const parsedResult = tryParseToolArgsJson(tc.argsText || '{}');
@@ -4410,7 +4743,16 @@ export class AgentOrchestrator extends EventEmitter {
             continue;
           }
           const parsedArgs = parsedResult.value;
-          const rec = await this.executeToolWithPolicy(session, assistantMsg, tc.id, tc.name, parsedArgs, controller.signal);
+          const rec = await this.executeToolWithPolicy(
+            session,
+            assistantMsg,
+            tc.id,
+            tc.name,
+            parsedArgs,
+            controller.signal,
+            pendingBatchImages,
+            !visionRuntimeDisabled
+          );
           const normalizedCallName = normalizeUniversalName(tc.name, tc.name);
           if (
             rec.status === 'completed' &&
@@ -4440,6 +4782,26 @@ export class AgentOrchestrator extends EventEmitter {
           ) {
             pausedForPlanReview = true;
           }
+        }
+
+        // Inject any images loaded by view_image / read_file in a single follow-up multimodal user turn
+        // (after all role:"tool" messages for this assistant batch, matching llama-server & OpenAI specs)
+        if (pendingBatchImages.length > 0 && !visionRuntimeDisabled) {
+          const cappedImgs = pendingBatchImages.slice(0, 6);
+          const summaryLines = cappedImgs.map((img) => `- ${formatLoadedImageSummary(img)}`).join('\n');
+          conversation.push({
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: `[Visual inspection — ${cappedImgs.length} image(s) loaded by your tool call above]\n${summaryLines}\n\nExamine the image(s) directly and continue answering the user's request.`,
+              },
+              ...cappedImgs.map((img) => ({
+                type: 'image_url',
+                image_url: { url: img.dataUrl },
+              })),
+            ],
+          });
         }
 
         const batchToolCalls = assistantMsg.toolCalls || [];
@@ -4519,8 +4881,31 @@ export class AgentOrchestrator extends EventEmitter {
           stepsSinceLastCompact = 0;
           const { activeMessages } = getActiveWindowSlice(session.messages);
           const { prunedCount } = this.pruneOldToolOutputs(activeMessages, budget);
+          const reattachPendingImages = (conv: Array<Record<string, unknown>>) => {
+            if (pendingBatchImages.length === 0 || visionRuntimeDisabled) return conv;
+            const cappedImgs = pendingBatchImages.slice(0, 6);
+            const summaryLines = cappedImgs.map((img) => `- ${formatLoadedImageSummary(img)}`).join('\n');
+            conv.push({
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: `[Visual inspection — ${cappedImgs.length} image(s) loaded by your tool call above]\n${summaryLines}\n\nExamine the image(s) directly and continue answering the user's request.`,
+                },
+                ...cappedImgs.map((img) => ({
+                  type: 'image_url',
+                  image_url: { url: img.dataUrl },
+                })),
+              ],
+            });
+            return conv;
+          };
           if (prunedCount > 0) {
-            const rebuilt = this.buildConversationForLlm(session, systemPrompt);
+            const rebuilt = reattachPendingImages(
+              this.buildConversationForLlm(session, systemPrompt, {
+                visionEnabled: !visionRuntimeDisabled,
+              })
+            );
             const afterPruneTokens = estimatePayloadTokens(rebuilt) + toolSchemaTokens;
             if (afterPruneTokens < Math.floor(budget.autoCompactThresholdTokens * 0.85)) {
               conversation = rebuilt;
@@ -4536,10 +4921,13 @@ export class AgentOrchestrator extends EventEmitter {
             signal: controller.signal,
           });
           budget = this.refreshSessionBudget(session);
-          conversation = this.buildConversationForLlm(session, systemPrompt, {
-            midTurnContinuation: true,
-            recentToolCarryover: latestToolCarryover,
-          });
+          conversation = reattachPendingImages(
+            this.buildConversationForLlm(session, systemPrompt, {
+              midTurnContinuation: true,
+              recentToolCarryover: latestToolCarryover,
+              visionEnabled: !visionRuntimeDisabled,
+            })
+          );
         }
 
         saveSessionToDisk(session);
@@ -4999,6 +5387,13 @@ export class AgentOrchestrator extends EventEmitter {
       read: { key: 'read-file', label: 'read_file' },
       view_file: { key: 'read-file', label: 'read_file' },
       cat: { key: 'read-file', label: 'read_file' },
+      view_image: { key: 'view-image', label: 'view_image' },
+      view_images: { key: 'view-image', label: 'view_image' },
+      inspect_image: { key: 'view-image', label: 'view_image' },
+      read_image: { key: 'view-image', label: 'view_image' },
+      see_image: { key: 'view-image', label: 'view_image' },
+      open_image: { key: 'view-image', label: 'view_image' },
+      show_image: { key: 'view-image', label: 'view_image' },
       search_files: { key: 'search-files', label: 'search_files' },
       grep: { key: 'search-files', label: 'search_files' },
       grep_search: { key: 'search-files', label: 'search_files' },
@@ -5152,8 +5547,12 @@ export class AgentOrchestrator extends EventEmitter {
     args: Record<string, unknown>
   ): { action: PermissionAction; resource: string } | null {
     const key = resolved.canonicalKey;
-    if (key === 'read-file') {
-      return { action: 'read', resource: String(args.path || args.file_path || '*') };
+    if (key === 'read-file' || key === 'view-image') {
+      const firstPath =
+        Array.isArray(args.paths) && args.paths.length > 0
+          ? String(args.paths[0])
+          : String(args.path || args.file_path || args.image_path || '*');
+      return { action: 'read', resource: firstPath };
     }
     if (
       key === 'list-files' ||
@@ -5187,7 +5586,9 @@ export class AgentOrchestrator extends EventEmitter {
     toolCallId: string,
     toolName: string,
     args: Record<string, unknown>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    pendingImages?: LoadedVisionImage[],
+    visionEnabledOverride?: boolean
   ): Promise<ToolCallRecord> {
     const resolved = this.resolveToolTarget(toolName, args);
     const rec: ToolCallRecord = {
@@ -5362,6 +5763,71 @@ export class AgentOrchestrator extends EventEmitter {
               : `\n[${found.matches.length} match(es) across ${found.scannedFiles} files under "${found.baseRelative}".]`;
           rec.output = `${found.matches.join('\n')}${footer}`;
         }
+      } else if (key === 'view-image' || (key === 'read-file' && isImageFilePath(filePathArg))) {
+        const rawPaths: string[] = [];
+        if (Array.isArray(args.paths)) {
+          for (const p of args.paths) {
+            const s = String(p || '').trim();
+            if (s) rawPaths.push(s);
+          }
+        }
+        const singlePath = String(
+          args.path || args.file_path || args.image_path || args.filename || ''
+        ).trim();
+        if (singlePath && !rawPaths.includes(singlePath)) {
+          rawPaths.unshift(singlePath);
+        }
+        if (rawPaths.length === 0) {
+          throw new Error('view_image requires "path" (string) or "paths" (array of relative image paths).');
+        }
+
+        const targetPaths = rawPaths.slice(0, 6);
+        const isRemoteModel = Boolean(
+          session.modelAlias && parseProviderModelAlias(session.modelAlias)
+        );
+        const visionStatus = this.resolveSessionVisionStatus(session.modelAlias, isRemoteModel);
+        const canAttachVision =
+          (visionEnabledOverride !== undefined ? visionEnabledOverride : visionStatus.active) &&
+          Array.isArray(pendingImages);
+
+        const loaded: LoadedVisionImage[] = [];
+        const errors: string[] = [];
+        for (const p of targetPaths) {
+          try {
+            loaded.push(loadWorkspaceImageForVision(session.workspacePath, p));
+          } catch (imgErr) {
+            errors.push(`${p}: ${imgErr instanceof Error ? imgErr.message : String(imgErr)}`);
+          }
+        }
+
+        if (loaded.length === 0) {
+          throw new Error(`Could not load image(s): ${errors.join('; ')}`);
+        }
+
+        const summaries = loaded.map((img) => `- ${formatLoadedImageSummary(img)}`).join('\n');
+        if (canAttachVision && pendingImages) {
+          for (const img of loaded) {
+            pendingImages.push(img);
+          }
+          rec.output = [
+            `Loaded ${loaded.length} image(s) for direct visual inspection:`,
+            summaries,
+            errors.length > 0 ? `\nSkipped:\n- ${errors.join('\n- ')}` : '',
+            '\nThe image(s) are attached in the immediately following user message — examine them directly.',
+          ]
+            .filter(Boolean)
+            .join('\n');
+        } else {
+          rec.output = [
+            `Inspected image metadata (${loaded.length} file(s)), but direct vision input is NOT currently active on "${session.modelAlias}":`,
+            summaries,
+            '',
+            `Reason: ${visionStatus.reason}`,
+            errors.length > 0 ? `\nSkipped:\n- ${errors.join('\n- ')}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+        }
       } else if (key === 'read-file') {
         const rawStart = args.start_line ?? args.startLine;
         const rawEnd = args.end_line ?? args.endLine;
@@ -5377,10 +5843,15 @@ export class AgentOrchestrator extends EventEmitter {
             : typeof rawEnd === 'string' && rawEnd.trim()
               ? Number.parseInt(rawEnd, 10)
               : undefined;
-        const read = readWorkspaceFile(session.workspacePath, filePathArg, {
-          startLine: Number.isFinite(startLine) ? startLine : undefined,
-          endLine: Number.isFinite(endLine) ? endLine : undefined,
-        });
+        const read = isUploadedAttachmentRef(filePathArg)
+          ? readAttachmentTextFile(session.workspacePath, filePathArg, {
+              startLine: Number.isFinite(startLine) ? startLine : undefined,
+              endLine: Number.isFinite(endLine) ? endLine : undefined,
+            })
+          : readWorkspaceFile(session.workspacePath, filePathArg, {
+              startLine: Number.isFinite(startLine) ? startLine : undefined,
+              endLine: Number.isFinite(endLine) ? endLine : undefined,
+            });
         const maxOutputChars = 24000;
         const lines = read.content.split('\n');
         const numbered: string[] = [];

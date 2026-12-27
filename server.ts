@@ -61,6 +61,11 @@ import {
   writeWorkspaceFile,
 } from './server/workspaceService.ts';
 import {
+  getImageMimeType,
+  resolveAttachmentPath,
+  saveSessionAttachment,
+} from './server/visionService.ts';
+import {
   getBrowserEnvironmentInfo,
   launchUrlInBrowser,
 } from './server/browserService.ts';
@@ -136,7 +141,7 @@ async function startServer() {
     });
   }
 
-  app.use(express.json({ limit: '32mb' }));
+  app.use(express.json({ limit: '64mb' }));
 
   const initialConfig = loadConfigFromDisk();
   const lifecycle = new LlamaLifecycleManager(initialConfig);
@@ -1689,6 +1694,89 @@ async function startServer() {
       res.json({ ok: true });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Could not delete session.' });
+    }
+  });
+
+  app.post('/api/sessions/:id/attachments', (req, res) => {
+    try {
+      const session = orchestrator.getSession(req.params.id);
+      if (!session) {
+        res.status(404).json({ error: 'Session not found.' });
+        return;
+      }
+      const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+      if (rawFiles.length === 0) {
+        res.status(400).json({ error: 'At least one file is required.' });
+        return;
+      }
+      if (rawFiles.length > 8) {
+        res.status(400).json({ error: 'You can attach up to 8 files at once.' });
+        return;
+      }
+      const saved: Array<{
+        ref: string;
+        name: string;
+        sizeBytes: number;
+        isImage: boolean;
+        previewUrl: string | null;
+      }> = [];
+      for (const item of rawFiles) {
+        const name = typeof item?.name === 'string' ? item.name.trim() : '';
+        const mimeType = typeof item?.mimeType === 'string' ? item.mimeType.trim() : undefined;
+        const dataBase64 = typeof item?.dataBase64 === 'string' ? item.dataBase64.trim() : '';
+        if (!name || !dataBase64) {
+          res.status(400).json({ error: 'Each file must include a name and base64 payload.' });
+          return;
+        }
+        const stripped = dataBase64.includes(',') && dataBase64.startsWith('data:')
+          ? dataBase64.slice(dataBase64.indexOf(',') + 1)
+          : dataBase64;
+        const buf = Buffer.from(stripped, 'base64');
+        const stored = saveSessionAttachment(session.id, name, buf, mimeType);
+        saved.push({
+          ref: stored.ref,
+          name: stored.displayName,
+          sizeBytes: stored.sizeBytes,
+          isImage: stored.isImage,
+          previewUrl: stored.isImage
+            ? `/api/workspace/attachment-preview?ref=${encodeURIComponent(stored.ref)}`
+            : null,
+        });
+      }
+      res.json({ attachments: saved });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to upload attachment.' });
+    }
+  });
+
+  app.get('/api/workspace/attachment-preview', (req, res) => {
+    try {
+      const ref = typeof req.query.ref === 'string' ? req.query.ref.trim() : '';
+      if (!ref) {
+        res.status(400).json({ error: 'ref query parameter is required.' });
+        return;
+      }
+      const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+      const session = sessionId ? orchestrator.getSession(sessionId) : null;
+      const workspace = session?.workspacePath || orchestrator.getConfig().activeWorkspace;
+      const resolved = resolveAttachmentPath(workspace, ref);
+      const mimeType = getImageMimeType(resolved.absolutePath);
+      if (!mimeType) {
+        res.status(415).json({ error: 'Preview is only available for supported image files.' });
+        return;
+      }
+      const stat = fs.statSync(resolved.absolutePath);
+      if (!stat.isFile()) {
+        res.status(404).json({ error: 'Attachment not found.' });
+        return;
+      }
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      fs.createReadStream(resolved.absolutePath).pipe(res);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Attachment preview unavailable.' });
     }
   });
 

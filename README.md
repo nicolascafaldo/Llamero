@@ -5,22 +5,27 @@ Local-first `llama.cpp` model daemon, OpenAI-compatible API proxy, native Electr
 [Downloads Portal](./docs/downloads.html) · [Installation Guide](./docs/INSTALLATION.md) · [Architecture](./docs/ARCHITECTURE.md) · [Configuration](./docs/CONFIGURATION.md) · [Extension Store](./README-STORE.md) · [License (Apache 2.0)](./LICENSE) · [Terms of Service](./TERMS_OF_SERVICE.md) · [Security](./SECURITY.md)
 
 <p align="center">
-  <img src="./docs/screenshots/workspace-studio.jpg" alt="Llamero Coding-Agent Workspace Studio with streaming reasoning, checkpoint rewind, and Git Diff workbench" width="100%" />
+  <img src="./docs/screenshots/studio-home.jpg" alt="Llamero Studio Home launcher showing Workspace, Model Config, Hugging Face, Tooling, Settings, and Logs" width="100%" />
 </p>
 
 ---
 
 ## Application Screenshots
 
-| Coding-Agent Workspace Studio | Model Daemon, Auto-Tune & GPU Telemetry |
+| Coding-Agent Workspace | Model Config & Live System Resources |
 | --- | --- |
-| ![Llamero Coding-Agent Workspace Studio](./docs/screenshots/workspace-studio.jpg) | ![Llamero Local Model Daemon and GPU Telemetry Dashboard](./docs/screenshots/models-dashboard.jpg) |
-| Plan & Build modes, 17 specialist personas, streaming reasoning, turn-level shadow git checkpoint rewind, and drag-resizable diff/browser workbench. | Config-driven `models.yaml` registry, hardware-aware Auto-Tune GPU layer & MoE offloading, live VRAM/RAM/KV-cache telemetry, and Hugging Face GGUF pulling. |
+| ![Llamero Coding-Agent Workspace with Build/Plan composer and Files workbench](./docs/screenshots/workspace-studio.jpg) | ![Llamero Model Config and Active Runtime Resources](./docs/screenshots/models-dashboard.jpg) |
+| Plan & Build modes, 17 specialist personas, streaming reasoning, shadow git checkpoint rewind, and right-side Files/Changes/Swarm/Stats/Plan/Tasks workbench. | Active `llama-server` runtime status, live RAM/CPU/GPU sparklines, pre-load GGUF security toggle, local `.gguf` folder browser, and swap history. |
 
-| Multi-Agent Swarm Board | Tooling & `llamero-store` Security Audit |
+| Multi-Agent Swarm Board | Tooling & MCP Server Hub |
 | --- | --- |
-| ![Llamero Multi-Agent Swarm Orchestration Board](./docs/screenshots/swarm-board.jpg) | ![Llamero Tooling and Extension Store Security Review](./docs/screenshots/tooling-store.jpg) |
-| Parallel specialist workers isolated in dedicated git worktrees with GPU slot semaphore scheduling, inter-agent message board, and one-click worktree merging. | 8 pre-wired MCP servers, 22 `SKILL.md` plugins, 7 custom tools, and community packages verified via SHA-256, zip-slip checks, and static security auditing. |
+| ![Llamero Multi-Agent Swarm Board launcher](./docs/screenshots/swarm-board.jpg) | ![Llamero Tooling view with configured MCP servers and llamero.jsonc](./docs/screenshots/tooling-mcps.jpg) |
+| Launch `SmolSwarm Peers` or `Coordinator Team` topologies with configurable turn budgets and isolated Git worktrees per coding agent. | Manage all 8 bundled stdio & HTTP MCP servers, 24 built-in/custom tools, 22 `SKILL.md` plugins, and 17 personas backed by `llamero.jsonc`. |
+
+| `llamero-store` Community Extension Catalog |
+| --- |
+| ![Llamero Community Extension Store inside Tooling](./docs/screenshots/tooling-store.jpg) |
+| Inspect and install verified community plugins, MCP servers, custom tools, and personas with SHA-256 checksums, zip-slip checks, and static security auditing. |
 
 ---
 

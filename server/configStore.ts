@@ -29,6 +29,7 @@ import {
 } from '../shared/llamaFlags.ts';
 
 import { resolveAppPath, resolveModelsDir } from './appRoot.ts';
+import { findSiblingMmprojPath } from './visionService.ts';
 
 export const CONFIG_FILE_PATH = resolveAppPath('models.yaml');
 
@@ -143,9 +144,18 @@ export function normalizeModelEntry(aliasKey: string, raw: Partial<ModelEntry>):
         }).capabilities;
 
   const mmprojCheckArgs = raw.llamaArgs?.extraArgs || [];
+  const rawFlagsMap = (raw.llamaArgs?.flags || {}) as Record<string, unknown>;
+  const flagMmproj =
+    typeof rawFlagsMap.mmproj === 'string' && rawFlagsMap.mmproj.trim().length > 0
+      ? rawFlagsMap.mmproj.trim()
+      : null;
+  const flagNoMmproj = rawFlagsMap.noMmproj === true;
+  const hasNoMmproj =
+    flagNoMmproj || mmprojCheckArgs.some((a) => a.trim() === '--no-mmproj');
   const hasMmproj =
-    !mmprojCheckArgs.some((a) => a.trim() === '--no-mmproj') &&
-    mmprojCheckArgs.some((a) => /^--?mmproj(?:=|$)/i.test(a.trim()));
+    !hasNoMmproj &&
+    (Boolean(flagMmproj) ||
+      mmprojCheckArgs.some((a) => /^--?mmproj(?:=|$)/i.test(a.trim())));
   if (hasMmproj && !capabilities.includes('vision')) {
     capabilities.push('vision');
   }
@@ -443,19 +453,21 @@ export function buildLlamaServerCommand(
   config: DaemonConfig,
   model: ModelEntry,
   portOverride?: number
-): { bin: string; args: string[]; fullArgv: string[] } {
+): { bin: string; args: string[]; fullArgv: string[]; autoMmprojPath?: string | null } {
   const port = portOverride ?? config.upstreamPort;
   const a = model.llamaArgs;
   const migrated = migrateDeprecatedLlamaFlags(a.extraArgs);
   const passthrough = filterProxyManagedFlags(migrated.cleanedArgs);
   const llamaArgs: string[] = [];
+  let resolvedLocalModelPath: string | null = null;
 
   if (!hasExplicitFlag(passthrough, ['-m', '--model', '-hf', '--hf-repo', '-hfr'])) {
     if (model.source === 'huggingface' && model.hfRepo) {
       const hfSpec = model.hfQuant ? `${model.hfRepo}:${model.hfQuant}` : model.hfRepo;
       llamaArgs.push('-hf', hfSpec);
     } else if (model.ggufPath) {
-      llamaArgs.push('-m', resolveLocalModelPath(model.ggufPath, config.modelsDir));
+      resolvedLocalModelPath = resolveLocalModelPath(model.ggufPath, config.modelsDir);
+      llamaArgs.push('-m', resolvedLocalModelPath);
     }
   }
 
@@ -589,6 +601,28 @@ export function buildLlamaServerCommand(
     }
   }
 
+  // Resolve configured --mmproj path or auto-attach a sibling mmproj*.gguf for local vision models
+  let autoMmprojPath: string | null = null;
+  const noMmprojExplicit =
+    a.flags?.noMmproj === true || hasExplicitFlag(passthrough, ['--no-mmproj']);
+  const explicitExtraMmproj = hasExplicitFlag(passthrough, ['--mmproj', '-mmproj']);
+  const configuredFlagMmproj =
+    typeof a.flags?.mmproj === 'string' && a.flags.mmproj.trim().length > 0
+      ? a.flags.mmproj.trim()
+      : null;
+
+  if (!noMmprojExplicit && !explicitExtraMmproj) {
+    if (configuredFlagMmproj) {
+      llamaArgs.push('--mmproj', resolveLocalModelPath(configuredFlagMmproj, config.modelsDir));
+    } else if (model.source === 'local' && resolvedLocalModelPath) {
+      const sibling = findSiblingMmprojPath(resolvedLocalModelPath);
+      if (sibling) {
+        autoMmprojPath = sibling;
+        llamaArgs.push('--mmproj', sibling);
+      }
+    }
+  }
+
   // Serialize all additional structured catalog flags (sampling, prompting, hardware, server, logging, etc.)
   const coreKeys = new Set([
     'model',
@@ -626,6 +660,7 @@ export function buildLlamaServerCommand(
     'draftMax',
     'draftMin',
     'draftNgl',
+    'mmproj',
   ]);
   const structuredExtraTokens = serializeExtraFlagMap(a.flags, passthrough, coreKeys);
   for (const tok of structuredExtraTokens) {
@@ -642,7 +677,7 @@ export function buildLlamaServerCommand(
 
   if (model.wrapper.type === 'numactl-interleave') {
     const args = ['--interleave=all', llamaBin, ...llamaArgs];
-    return { bin: 'numactl', args, fullArgv: ['numactl', ...args] };
+    return { bin: 'numactl', args, fullArgv: ['numactl', ...args], autoMmprojPath };
   }
 
   if (model.wrapper.type === 'taskset') {
@@ -651,10 +686,10 @@ export function buildLlamaServerCommand(
         ? model.wrapper.tasksetCores
         : '0-15';
     const args = ['-c', cores, llamaBin, ...llamaArgs];
-    return { bin: 'taskset', args, fullArgv: ['taskset', ...args] };
+    return { bin: 'taskset', args, fullArgv: ['taskset', ...args], autoMmprojPath };
   }
 
-  return { bin: llamaBin, args: llamaArgs, fullArgv: [llamaBin, ...llamaArgs] };
+  return { bin: llamaBin, args: llamaArgs, fullArgv: [llamaBin, ...llamaArgs], autoMmprojPath };
 }
 
 export function validateLlamaBinaryName(bin: string): string {
