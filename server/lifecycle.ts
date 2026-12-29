@@ -723,7 +723,7 @@ export class LlamaLifecycleManager extends EventEmitter {
       if (useVkPool && process.platform === 'linux') {
         const candidateDir =
           process.env.VKPOOL_LAYER_DIR?.trim() ||
-          path.resolve(process.cwd(), 'packages/vkpool/build');
+          path.resolve('/home/anon/.git/My-Repos/vkpool/build');
         const manifestPath = path.join(candidateDir, 'VkLayer_vkpool.json');
         if (fs.existsSync(manifestPath)) {
           childEnv.VK_LAYER_PATH = childEnv.VK_LAYER_PATH
@@ -743,7 +743,7 @@ export class LlamaLifecycleManager extends EventEmitter {
           this.addLog(
             'lifecycle',
             'warn',
-            `Vulkan Multi-GPU Pool is enabled, but ${manifestPath} was not found. Build packages/vkpool first.`
+            `Vulkan Multi-GPU Pool is enabled, but ${manifestPath} was not found. Build vkpool first.`
           );
         }
       }
