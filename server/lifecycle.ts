@@ -777,6 +777,7 @@ export class LlamaLifecycleManager extends EventEmitter {
           path.join(os.homedir(), '.local/share/vulkan/explicit_layer.d'),
           path.join(os.homedir(), 'vkpool/build'),
           path.resolve(process.cwd(), '../vkpool/build'),
+          '/home/anon/.git/My-Repos/vkpool/build',
         ].filter(Boolean) as string[];
 
         const foundDir = candidateDirs.find((dir) =>
