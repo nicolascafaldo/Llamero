@@ -24,11 +24,19 @@ function findBinary(binName: string): string | null {
   const cleaned = binName.trim();
   if (!cleaned) return null;
 
-  // Direct absolute/relative path check
-  if (cleaned.includes('/') || cleaned.includes('\\')) {
-    const resolved = path.resolve(cleaned);
-    if (fs.existsSync(resolved)) {
-      return resolved;
+  // Direct absolute/relative/tilde path check
+  if (cleaned.startsWith('~/') || cleaned.startsWith('~\\') || cleaned.includes('/') || cleaned.includes('\\')) {
+    const expanded =
+      cleaned.startsWith('~/') || cleaned.startsWith('~\\')
+        ? path.join(os.homedir(), cleaned.slice(2))
+        : cleaned;
+    const resolved = path.resolve(expanded);
+    try {
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+        return resolved;
+      }
+    } catch {
+      // ignore stat errors
     }
   }
 
@@ -901,6 +909,11 @@ export class LlamaLifecycleManager extends EventEmitter {
           this.activeAlias = null;
           this.activeRuntimeCtxSize = null;
           this.activeBaseModelCtxSize = null;
+          this.activeServerVision = false;
+          this.startedAt = null;
+          this.readyAt = null;
+          this.lastRequestCompletedAt = null;
+          this.lastGenerationProgress = null;
           this.inFlightRequests = 0;
           if (code !== 0 || signal) {
             this.lastError = `Active model "${model.alias}" crashed (${childStatus.exitInfo}).`;

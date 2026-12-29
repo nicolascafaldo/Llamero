@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import type {
   LifecycleHookConfig,
   LifecycleHookEvent,
@@ -22,6 +23,23 @@ export interface HookRunResult {
   outputs: Array<{ hookId: string; exitCode: number; output: string }>;
 }
 
+export function resolveHookShell(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  hasBash: boolean = platform !== 'win32' && fs.existsSync('/bin/bash')
+): { shell: string; args: string[] } {
+  if (platform === 'win32') {
+    return {
+      shell: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', command],
+    };
+  }
+  if (hasBash) {
+    return { shell: '/bin/bash', args: ['-lc', command] };
+  }
+  return { shell: '/bin/sh', args: ['-c', command] };
+}
+
 function hookMatcherMatches(matcher: string | undefined, toolName?: string, canonicalKey?: string): boolean {
   const pattern = (matcher || '*').trim();
   if (!pattern || pattern === '*') return true;
@@ -43,7 +61,8 @@ function execHookCommand(
 ): Promise<{ exitCode: number; output: string }> {
   return new Promise((resolve) => {
     const isPosix = process.platform !== 'win32';
-    const child = spawn('/bin/bash', ['-lc', command], {
+    const { shell, args } = resolveHookShell(command);
+    const child = spawn(shell, args, {
       cwd,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],

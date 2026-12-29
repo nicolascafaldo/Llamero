@@ -481,8 +481,8 @@ function hashRemoteToken(token: string, salt: string): string {
   return crypto.scryptSync(token, salt, 32).toString('hex');
 }
 
-function isLoopbackIp(ip: string | undefined): boolean {
-  if (!ip) return true;
+export function isLoopbackIp(ip: string | undefined): boolean {
+  if (!ip) return false;
   const clean = ip.replace(/^::ffff:/, '').trim();
   return clean === '127.0.0.1' || clean === '::1' || clean === 'localhost';
 }
@@ -1504,6 +1504,17 @@ export class NetworkManager extends EventEmitter {
       chunk.toString('utf8').split('\n').forEach(handleLine);
     });
 
+    child.on('error', (err) => {
+      this.torChild = null;
+      this.torRuntime.pid = null;
+      this.torRuntime.status = 'error';
+      this.torRuntime.bootstrapPct = 0;
+      this.torRuntime.bootstrapSummary = 'Spawn failed';
+      this.torRuntime.lastError = `Failed to start Tor binary: ${err.message}`;
+      this.pushTorLog(`[${new Date().toLocaleTimeString()}] Tor spawn error: ${err.message}`);
+      this.emitUpdate();
+    });
+
     child.on('exit', (code, signal) => {
       this.torChild = null;
       this.torRuntime.pid = null;
@@ -1566,7 +1577,20 @@ export class NetworkManager extends EventEmitter {
       });
       socket.on('data', (chunk) => {
         buffer += chunk.toString('utf8');
-        if (buffer.includes('250 OK')) {
+        const replyLines = buffer
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const errorLine = replyLines.find((l) => /^[45]\d\d\b/.test(l));
+        if (errorLine) {
+          clearTimeout(timer);
+          socket.destroy();
+          reject(new Error(`Tor ControlPort rejected NEWNYM: ${errorLine}`));
+          return;
+        }
+        const okCount = replyLines.filter((l) => /^250\b/.test(l)).length;
+        // Require both AUTHENTICATE (1st 250) and SIGNAL NEWNYM (2nd 250) to succeed
+        if (okCount >= 2) {
           clearTimeout(timer);
           socket.end();
           this.pushTorLog(`[${new Date().toLocaleTimeString()}] Requested fresh Tor circuit (SIGNAL NEWNYM).`);
@@ -1960,6 +1984,14 @@ export class NetworkManager extends EventEmitter {
         };
         child.stdout?.on('data', (c: Buffer) => c.toString('utf8').split('\n').forEach(onLine));
         child.stderr?.on('data', (c: Buffer) => c.toString('utf8').split('\n').forEach(onLine));
+        child.on('error', (err) => {
+          this.vpnChild = null;
+          this.vpnRuntime.pid = null;
+          this.vpnRuntime.status = 'error';
+          this.vpnRuntime.lastError = `Failed to launch OpenVPN binary: ${err.message}`;
+          this.pushVpnLog(`[${new Date().toLocaleTimeString()}] OpenVPN spawn error: ${err.message}`);
+          this.emitUpdate();
+        });
         child.on('exit', (code) => {
           this.vpnChild = null;
           this.vpnRuntime.pid = null;

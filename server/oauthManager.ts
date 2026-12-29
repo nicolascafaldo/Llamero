@@ -266,11 +266,17 @@ function assertSafeRemoteUrl(rawUrl: string, label: string): URL {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error(`${label} must use https:// or http://.`);
   }
-  const host = parsed.hostname.toLowerCase();
+  const rawHost = parsed.hostname.toLowerCase();
+  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
   if (
     host === '169.254.169.254' ||
+    host.startsWith('169.254.') ||
+    host.startsWith('::ffff:169.254.') ||
+    host.startsWith('fe80:') ||
     host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
     host === '0.0.0.0' ||
+    host === '::' ||
     host.endsWith('.internal')
   ) {
     throw new Error(`Blocked internal/metadata host for ${label}.`);
@@ -353,6 +359,7 @@ export class OAuthManager extends EventEmitter {
   private store: PersistedOAuthStore;
   private localPort: number;
   private lastMcpErrors = new Map<string, string>();
+  private mcpRefreshInFlight = new Map<string, Promise<string | null>>();
 
   constructor(localPort: number) {
     super();
@@ -572,22 +579,34 @@ export class OAuthManager extends EventEmitter {
     const tok = this.store.mcpTokens[serverId];
     if (!tok?.accessToken) return null;
 
-    // Refresh if expired or expiring within 60s
+    // Refresh if expired or expiring within 60s (deduplicated per serverId to avoid rotating-refresh-token races)
     if (tok.expiresAt && tok.expiresAt - Date.now() < 60_000 && tok.refreshToken && tok.tokenEndpoint) {
-      try {
-        const refreshed = await this.refreshMcpToken(tok);
-        this.store.mcpTokens[serverId] = refreshed;
-        this.saveStore();
-        this.emit('update', this.getSnapshot());
-        return refreshed.accessToken;
-      } catch (err) {
-        this.lastMcpErrors.set(
-          serverId,
-          err instanceof Error ? err.message : 'Token refresh failed; please sign in again.'
-        );
-        this.emit('update', this.getSnapshot());
-        return tok.accessToken;
-      }
+      const existing = this.mcpRefreshInFlight.get(serverId);
+      if (existing) return existing;
+
+      const refreshPromise = (async (): Promise<string | null> => {
+        try {
+          const currentTok = this.store.mcpTokens[serverId];
+          if (!currentTok?.accessToken) return null;
+          const refreshed = await this.refreshMcpToken(currentTok);
+          this.store.mcpTokens[serverId] = refreshed;
+          this.saveStore();
+          this.emit('update', this.getSnapshot());
+          return refreshed.accessToken;
+        } catch (err) {
+          this.lastMcpErrors.set(
+            serverId,
+            err instanceof Error ? err.message : 'Token refresh failed; please sign in again.'
+          );
+          this.emit('update', this.getSnapshot());
+          return this.store.mcpTokens[serverId]?.accessToken ?? null;
+        } finally {
+          this.mcpRefreshInFlight.delete(serverId);
+        }
+      })();
+
+      this.mcpRefreshInFlight.set(serverId, refreshPromise);
+      return refreshPromise;
     }
 
     return tok.accessToken;

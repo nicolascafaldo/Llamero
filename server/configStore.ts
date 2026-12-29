@@ -694,11 +694,15 @@ export function buildLlamaServerCommand(
 
 export function validateLlamaBinaryName(bin: string): string {
   const cleaned = bin.trim();
-  const base = path.basename(cleaned);
+  const expanded =
+    cleaned.startsWith('~/') || cleaned.startsWith('~\\')
+      ? path.join(os.homedir(), cleaned.slice(2))
+      : cleaned;
+  const base = path.basename(expanded);
   if (base !== 'llama-server' && base !== 'llama-server.exe') {
     throw new Error('Configured binary must point to llama-server or llama-server.exe.');
   }
-  return cleaned;
+  return expanded;
 }
 
 export function formatShellPreview(argv: string[]): string {

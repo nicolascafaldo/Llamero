@@ -568,12 +568,14 @@ async function startServer() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to start requested model.';
       lifecycle.addLog('error', 'proxy', `Swap/start failed for "${requestedModel}": ${msg}`);
-      res.status(503).json({
-        error: {
-          message: msg,
-          type: 'model_load_error',
-        },
-      });
+      if (!res.headersSent) {
+        res.status(503).json({
+          error: {
+            message: msg,
+            type: 'model_load_error',
+          },
+        });
+      }
     }
   }
 
@@ -1447,8 +1449,16 @@ async function startServer() {
 
   app.put('/api/workspace/file', (req, res) => {
     try {
-      const filePath = typeof req.body?.path === 'string' ? req.body.path : '';
-      const content = typeof req.body?.content === 'string' ? req.body.content : '';
+      const filePath = typeof req.body?.path === 'string' ? req.body.path.trim() : '';
+      if (!filePath) {
+        res.status(400).json({ error: 'File path is required.' });
+        return;
+      }
+      if (typeof req.body?.content !== 'string') {
+        res.status(400).json({ error: 'File content must be provided as a string.' });
+        return;
+      }
+      const content = req.body.content;
       const workspace = typeof req.body?.workspace === 'string' && req.body.workspace.trim()
         ? req.body.workspace.trim()
         : orchestrator.getConfig().activeWorkspace;
@@ -1542,6 +1552,7 @@ async function startServer() {
       const body = (req.body || {}) as Record<string, unknown>;
       const session = orchestrator.updateSessionMeta(req.params.id, {
         ...(typeof body.title === 'string' ? { title: body.title } : {}),
+        ...(typeof body.workspacePath === 'string' ? { workspacePath: body.workspacePath } : {}),
         ...(typeof body.agentId === 'string' ? { agentId: body.agentId } : {}),
         ...(body.mode === 'build' || body.mode === 'plan' ? { mode: body.mode } : {}),
         ...(typeof body.personaId === 'string' || body.personaId === null
@@ -1731,6 +1742,11 @@ async function startServer() {
         const stripped = dataBase64.includes(',') && dataBase64.startsWith('data:')
           ? dataBase64.slice(dataBase64.indexOf(',') + 1)
           : dataBase64;
+        // 20 MB binary cap -> ~26.7 MB base64; reject oversized payloads before allocating Buffer
+        if (stripped.length > 28 * 1024 * 1024) {
+          res.status(413).json({ error: `Attachment "${name}" exceeds the 20 MB size limit.` });
+          return;
+        }
         const buf = Buffer.from(stripped, 'base64');
         const stored = saveSessionAttachment(session.id, name, buf, mimeType);
         saved.push({
@@ -1774,7 +1790,15 @@ async function startServer() {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Disposition', 'inline');
       res.setHeader('Cache-Control', 'private, max-age=300');
-      fs.createReadStream(resolved.absolutePath).pipe(res);
+      const stream = fs.createReadStream(resolved.absolutePath);
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(404).json({ error: 'Attachment preview unavailable.' });
+        } else {
+          res.end();
+        }
+      });
+      stream.pipe(res);
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : 'Attachment preview unavailable.' });
     }
@@ -1851,7 +1875,11 @@ async function startServer() {
 
   app.post('/api/sessions/:id/init-agents', (req, res) => {
     try {
-      const result = orchestrator.initAgentsMd(req.params.id);
+      const workspacePath =
+        typeof req.body?.workspacePath === 'string' && req.body.workspacePath.trim()
+          ? req.body.workspacePath.trim()
+          : undefined;
+      const result = orchestrator.initAgentsMd(req.params.id, workspacePath);
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to initialize AGENTS.md.' });
@@ -2626,7 +2654,11 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/') || req.path.startsWith('/v1/')) {
+        res.status(404).json({ error: `Unknown endpoint: ${req.path}` });
+        return;
+      }
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

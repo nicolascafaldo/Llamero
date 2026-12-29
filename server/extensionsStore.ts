@@ -81,8 +81,37 @@ export function parseJsonc(raw: string): unknown {
     out += ch;
     i++;
   }
-  // Remove trailing commas before } or ]
-  const cleaned = out.replace(/,\s*([}\]])/g, '$1');
+  // Remove trailing commas before } or ] strictly outside string literals
+  let cleaned = '';
+  inString = false;
+  escaped = false;
+  for (let idx = 0; idx < out.length; idx++) {
+    const ch = out[idx];
+    if (inString) {
+      cleaned += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let look = idx + 1;
+      while (look < out.length && /\s/.test(out[look])) look++;
+      if (out[look] === '}' || out[look] === ']') {
+        continue;
+      }
+    }
+    cleaned += ch;
+  }
   return JSON.parse(cleaned);
 }
 

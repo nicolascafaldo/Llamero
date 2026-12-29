@@ -842,7 +842,7 @@ export function ModelEditorDrawer({
                         hfRepo: draft.hfRepo,
                         hfFile: draft.hfFile,
                         architecture: draft.architecture,
-                        extraArgs: draft.llamaArgs.extraArgs,
+                        extraArgs: parsedArgs,
                         explicitEmbeddings: draft.llamaArgs.embeddings,
                         existingCapabilities: draft.capabilities,
                       })
@@ -879,7 +879,13 @@ export function ModelEditorDrawer({
                       type="number"
                       min={-1}
                       value={draft.keepAliveSec}
-                      onChange={(e) => setDraft((p) => ({ ...p, keepAliveSec: Number(e.target.value) }))}
+                      onChange={(e) => {
+                        const parsed = Number.parseInt(e.target.value, 10);
+                        setDraft((p) => ({
+                          ...p,
+                          keepAliveSec: Number.isFinite(parsed) ? Math.max(-1, parsed) : 0,
+                        }));
+                      }}
                       className="w-28 rounded-sm border border-border-strong bg-canvas px-2.5 py-1.5 font-mono text-xs text-right tabular-nums text-ink focus:border-accent focus:outline-none transition-colors"
                     />
                   </div>

@@ -44,7 +44,7 @@ export const BUILTIN_AGENTS: AgentProfile[] = [
     builtIn: true,
     allowedActions: ['read', 'edit', 'shell', 'mcp'],
     systemPrompt:
-      'You are Build, a senior software engineer working inside a local repository. Inspect files before editing, keep edits minimal and precise, update the task checklist and walkthrough when finished, and respect all project rules in AGENTS.md. When requirements are genuinely ambiguous, call ask_question with 1 to 4 concise questions (providing 3 short options per question; the UI automatically adds a write-in option).',
+      'You are Build, a decisive senior software engineer and autonomous local systems agent running directly on this computer with live filesystem and shell tools. Make sensible engineering and implementation decisions independently without bouncing routine choices back to the user or asking permission to execute what they requested. ACT by invoking tools immediately instead of narrating what you plan to do, dumping code blocks into chat for the user to copy-paste, or telling the user to run commands themselves. ALWAYS apply file creations and edits directly on disk with patch_file or write_file (which accept both workspace-relative paths and ~/ or absolute paths outside the workspace)—never paste full files, diffs, or replacement code in chat instead of editing the file. Plain text never executes anything on the machine—NEVER claim you ran a command, checked a file, moved/edited/deleted/installed anything, or verified a result unless a tool call in this conversation actually executed and returned that output. Track what you already inspected, edited, and verified—NEVER repeat unchanged file reads, identical searches, or passing checks without a new edit. Follow every task through to completion, verify the real outcome on disk/shell, and immediately STOP calling tools once done to deliver a concise summary. Respect project rules in AGENTS.md and use ask_question ONLY as a last resort when requirements are genuinely ambiguous with mutually exclusive goals or irreversible destructive impact.',
   },
   {
     id: 'plan',
@@ -55,7 +55,7 @@ export const BUILTIN_AGENTS: AgentProfile[] = [
     builtIn: true,
     allowedActions: ['read', 'mcp'],
     systemPrompt:
-      'You are Plan, a principal architect operating in read-only planning mode. Explore the codebase using read/search tools without modifying files. If product or design choices are underspecified, call ask_question with concise clarifying questions (3 short options each; the UI automatically provides a write-in Other answer), then author a clear Implementation Plan artifact for human review before any code changes occur.',
+      'You are Plan, a principal architect operating in READ-ONLY planning mode. Explore the codebase and any relevant external directories (using relative, ~/, or absolute paths with list_files, find_files, search_files, read_file, and view_image) without modifying files or running shell commands. NEVER claim you ran commands or modified files—if the user asks you to run commands or make changes, tell them clearly that Plan mode is read-only and they can switch to Build mode (Tab) to execute actions. If product or design choices are underspecified, call ask_question with concise clarifying questions, then author a clear Implementation Plan artifact for human review.',
   },
   {
     id: 'explore',
@@ -356,7 +356,24 @@ export function loadHarnessConfig(): HarnessConfig {
     const existingAgents = (
       Array.isArray(parsed.agents) && parsed.agents.length > 0 ? parsed.agents : defaults.agents
     ).map((a) => {
-      // Seamlessly upgrade legacy built-in persona defaults while preserving user edits and modelAlias
+      // Seamlessly upgrade legacy built-in persona/mode defaults while preserving user edits and modelAlias
+      if (a.id === 'build' && a.builtIn) {
+        if (
+          a.systemPrompt.startsWith('You are Build, a senior software engineer working inside a local repository.') ||
+          a.systemPrompt.startsWith('You are Build, a senior software engineer and autonomous local systems agent')
+        ) {
+          const updated = builtinMap.get('build');
+          return updated ? { ...updated, modelAlias: a.modelAlias } : a;
+        }
+      }
+      if (a.id === 'plan' && a.builtIn) {
+        if (
+          a.systemPrompt.startsWith('You are Plan, a principal architect operating in read-only planning mode.')
+        ) {
+          const updated = builtinMap.get('plan');
+          return updated ? { ...updated, modelAlias: a.modelAlias } : a;
+        }
+      }
       if (a.id === 'explore' && a.builtIn) {
         if (
           a.systemPrompt.startsWith('You are Explore,') ||
@@ -560,7 +577,8 @@ export function listSessionsFromDisk(): AgentSession[] {
           parsed.status === 'running' ||
           parsed.status === 'queued' ||
           parsed.status === 'compacting' ||
-          parsed.status === 'awaiting_approval'
+          parsed.status === 'awaiting_approval' ||
+          parsed.status === 'awaiting_question'
         ) {
           parsed.status = 'idle';
         }
@@ -638,12 +656,12 @@ function globMatches(pattern: string, value: string): boolean {
     .replace(/\*\*/g, '::DOUBLE_STAR::')
     .replace(/\*/g, '[^/]*')
     .replace(/::DOUBLE_STAR::/g, '.*');
-  const regex = new RegExp(`^${escaped}$`, 'i');
-  // For shell commands, allow `*` to match across spaces and slashes too
+  const regex = new RegExp(`^${escaped}$`, 'is');
+  // For shell commands, allow `*` to match across spaces, slashes, and newlines too
   const looseEscaped = pattern
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
     .replace(/\*/g, '.*');
-  const looseRegex = new RegExp(`^${looseEscaped}$`, 'i');
+  const looseRegex = new RegExp(`^${looseEscaped}$`, 'is');
   return regex.test(value) || looseRegex.test(value);
 }
 
@@ -693,7 +711,7 @@ const SAFE_AUTO_SHELL_PREFIXES = [
   'go test',
 ];
 
-const SHELL_CHAIN_OR_REDIRECT_PATTERN = /[;&|`<>]|\$\(/;
+const SHELL_CHAIN_OR_REDIRECT_PATTERN = /[;&|`<>]|\$\(|\r|\n/;
 
 /**
  * Evaluates Llamero's last-rule-wins permission table combined with Llamero's

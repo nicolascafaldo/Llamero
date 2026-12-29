@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type {
   AgentProfile,
   McpServerConfig,
@@ -147,10 +148,11 @@ const BUILTIN_STARTER_PACKAGES: StorePackageManifest[] = [
           'import path from "node:path";',
           '',
           'let args = {};',
-          'try { args = JSON.parse(process.env.LLAMERO_TOOL_ARGS || "{}"); } catch {}',
+          'try { args = JSON.parse(process.env.LLAMERO_TOOL_INPUT || process.env.LLAMERO_TOOL_ARGS || "{}"); } catch {}',
           'const target = String(args.path || args.file || "package.json").trim();',
-          'const resolved = path.resolve(process.cwd(), target);',
-          'if (!resolved.startsWith(path.resolve(process.cwd()))) {',
+          'const rootDir = path.resolve(process.cwd());',
+          'const resolved = path.resolve(rootDir, target);',
+          'if (resolved !== rootDir && !resolved.startsWith(rootDir + path.sep)) {',
           '  console.error("Blocked: path must remain inside the workspace.");',
           '  process.exit(1);',
           '}',
@@ -508,7 +510,7 @@ export class StoreService {
 
     // Support local file:// registries (for private LAN shares & offline tests)
     if (reg.url.startsWith('file://')) {
-      const localPath = new URL(reg.url).pathname;
+      const localPath = fileURLToPath(reg.url);
       const raw = JSON.parse(fs.readFileSync(localPath, 'utf8')) as StoreRegistryIndex;
       if (!raw || !Array.isArray(raw.packages)) {
         throw new Error('Registry JSON missing "packages" array.');
@@ -675,7 +677,7 @@ export class StoreService {
 
   private async downloadBytes(url: string): Promise<Buffer> {
     if (url.startsWith('file://')) {
-      return fs.readFileSync(new URL(url).pathname);
+      return fs.readFileSync(fileURLToPath(url));
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 20_000);

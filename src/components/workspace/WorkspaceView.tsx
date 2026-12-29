@@ -41,18 +41,20 @@ import { MarkdownContent } from '../ui/MarkdownContent';
 import { CompactionHandoffCard } from './CompactionHandoffCard';
 import type { DaemonConfig, HostTelemetrySnapshot, RuntimeStatus } from '../../../shared/types';
 import { resolveContextBudget as resolveSharedContextBudget } from '../../../shared/contextBudget';
-import type {
-  AgentMode,
-  AgentSession,
-  ArtifactType,
-  GitChangeFile,
-  HarnessConfig,
-  McpServerRuntime,
-  PendingApproval,
-  PendingQuestion,
-  QuestionAnswerPayload,
-  ToolCallRecord,
-  WorkspaceEntry,
+import {
+  normalizeWorkspaceKey,
+  pickSessionForWorkspace,
+  type AgentMode,
+  type AgentSession,
+  type ArtifactType,
+  type GitChangeFile,
+  type HarnessConfig,
+  type McpServerRuntime,
+  type PendingApproval,
+  type PendingQuestion,
+  type QuestionAnswerPayload,
+  type ToolCallRecord,
+  type WorkspaceEntry,
 } from '../../../shared/harnessTypes';
 import type { ProviderModelOption } from '../../../shared/oauthTypes';
 import {
@@ -70,6 +72,8 @@ import { AgentQuestionModal } from './AgentQuestionModal';
 import { KineticSlashes, LlameroIcon } from '../LlameroMark';
 import { formatTimestamp } from '../../utils/format';
 import {
+  buildInitAgentsPrompt,
+  buildManualToolPrompt,
   buildSlashCatalog,
   rankSlashItems,
   resolveClosestSlashItem,
@@ -101,6 +105,7 @@ interface WorkspaceViewProps {
     sessionId: string,
     patch: {
       title?: string;
+      workspacePath?: string;
       agentId?: string;
       mode?: AgentMode;
       personaId?: string | null;
@@ -111,7 +116,7 @@ interface WorkspaceViewProps {
   onSendPrompt: (sessionId: string, content: string, attachments: string[]) => Promise<void>;
   onStopSession: (sessionId: string) => Promise<void>;
   onCompactSession: (sessionId: string, instructions?: string) => Promise<void>;
-  onInitAgentsMd: (sessionId: string) => Promise<void>;
+  onInitAgentsMd: (sessionId: string, workspacePath?: string) => Promise<void>;
   onAddComment: (
     sessionId: string,
     payload: { artifactType: ArtifactType | 'diff'; sectionRef: string; selectedText?: string; body: string }
@@ -382,7 +387,7 @@ export function WorkspaceView({
   onSendPrompt,
   onStopSession,
   onCompactSession,
-  onInitAgentsMd,
+  onInitAgentsMd: _onInitAgentsMd,
   onAddComment,
   onToggleComment,
   onApprovePlan,
@@ -409,10 +414,15 @@ export function WorkspaceView({
 }: WorkspaceViewProps) {
   const [subView, setSubView] = useState<'session' | 'mission'>('session');
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() => {
-    const preferred = harnessConfig.workspacePrefs?.lastSessionId;
-    if (preferred && sessions.some((s) => s.id === preferred)) return preferred;
-    return sessions[0]?.id || null;
+    const matched = pickSessionForWorkspace(
+      sessions,
+      harnessConfig.activeWorkspace,
+      harnessConfig.workspacePrefs?.lastSessionId
+    );
+    return matched?.id || null;
   });
+  const prevWorkspaceKeyRef = useRef<string>(normalizeWorkspaceKey(harnessConfig.activeWorkspace));
+  const hadSessionsRef = useRef<boolean>(sessions.length > 0);
   const [workbenchOpen, setWorkbenchOpen] = useState<boolean>(
     () => harnessConfig.workspacePrefs?.workbenchOpen ?? true
   );
@@ -554,23 +564,77 @@ export function WorkspaceView({
   }, [harnessConfig.activeWorkspace]);
 
   useEffect(() => {
+    const activeWsKey = normalizeWorkspaceKey(harnessConfig.activeWorkspace);
+    const workspaceChanged = prevWorkspaceKeyRef.current !== activeWsKey;
+    prevWorkspaceKeyRef.current = activeWsKey;
+
     if (sessions.length === 0) {
+      hadSessionsRef.current = false;
       setActiveSessionId(null);
       return;
     }
-    if (!activeSessionId || !sessions.some((s) => s.id === activeSessionId)) {
-      const preferred = harnessConfig.workspacePrefs?.lastSessionId;
-      const fallback =
-        preferred && sessions.some((s) => s.id === preferred) ? preferred : sessions[0].id;
-      setActiveSessionId(fallback);
+
+    const justLoadedSessions = !hadSessionsRef.current;
+    hadSessionsRef.current = true;
+    const current = activeSessionId ? sessions.find((s) => s.id === activeSessionId) || null : null;
+
+    if (workspaceChanged) {
+      if (current) {
+        const curKey = normalizeWorkspaceKey(current.workspacePath);
+        if (!activeWsKey || curKey === activeWsKey || curKey.includes('/.llamad/worktrees/')) {
+          return;
+        }
+      }
+      const matched = pickSessionForWorkspace(
+        sessions,
+        harnessConfig.activeWorkspace,
+        harnessConfig.workspacePrefs?.lastSessionId
+      );
+      setActiveSessionId(matched?.id ?? null);
+      return;
     }
-  }, [sessions, activeSessionId, harnessConfig.workspacePrefs?.lastSessionId]);
+
+    if (activeSessionId && !current) {
+      const matched = pickSessionForWorkspace(
+        sessions,
+        harnessConfig.activeWorkspace,
+        harnessConfig.workspacePrefs?.lastSessionId
+      );
+      setActiveSessionId(matched?.id ?? null);
+      return;
+    }
+
+    if (!activeSessionId && justLoadedSessions) {
+      const matched = pickSessionForWorkspace(
+        sessions,
+        harnessConfig.activeWorkspace,
+        harnessConfig.workspacePrefs?.lastSessionId
+      );
+      if (matched) {
+        setActiveSessionId(matched.id);
+      }
+    }
+  }, [sessions, activeSessionId, harnessConfig.activeWorkspace, harnessConfig.workspacePrefs?.lastSessionId]);
 
   const selectSession = useCallback(
-    (sessionId: string) => {
+    (sessionId: string, opts?: { skipWorkspaceSync?: boolean }) => {
       setActiveSessionId(sessionId);
-      if (harnessConfig.workspacePrefs?.lastSessionId !== sessionId) {
+      const target = sessions.find((s) => s.id === sessionId);
+      const targetWs = target?.workspacePath?.trim();
+      const targetWsKey = normalizeWorkspaceKey(targetWs);
+      const activeWsKey = normalizeWorkspaceKey(harnessConfig.activeWorkspace);
+      const shouldSyncWorkspace =
+        !opts?.skipWorkspaceSync &&
+        Boolean(targetWs) &&
+        targetWsKey !== activeWsKey &&
+        !targetWsKey.includes('/.llamad/worktrees/');
+      const shouldSyncPref = harnessConfig.workspacePrefs?.lastSessionId !== sessionId;
+      if (shouldSyncWorkspace || shouldSyncPref) {
+        if (shouldSyncWorkspace && targetWs) {
+          prevWorkspaceKeyRef.current = targetWsKey;
+        }
         void onUpdateHarnessConfig({
+          ...(shouldSyncWorkspace && targetWs ? { activeWorkspace: targetWs } : {}),
           workspacePrefs: {
             ...(harnessConfig.workspacePrefs || {}),
             lastSessionId: sessionId,
@@ -578,7 +642,7 @@ export function WorkspaceView({
         });
       }
     },
-    [harnessConfig.workspacePrefs, onUpdateHarnessConfig]
+    [sessions, harnessConfig.activeWorkspace, harnessConfig.workspacePrefs, onUpdateHarnessConfig]
   );
 
   const toggleWorkbench = useCallback(() => {
@@ -1055,13 +1119,44 @@ export function WorkspaceView({
 
   useEffect(() => {
     setShowCompactedHistory(false);
+    // Clear session-scoped @upload/ attachments when switching to a different session
+    setAttachments((prev) => prev.filter((ref) => !ref.startsWith('@upload/')));
   }, [activeSession?.id]);
+
+  const switchActiveWorkspace = async (nextWorkspace: string) => {
+    const trimmed = nextWorkspace.trim();
+    if (!trimmed) return;
+    await onUpdateHarnessConfig({ activeWorkspace: trimmed });
+    const nextKey = normalizeWorkspaceKey(trimmed);
+    if (
+      activeSession &&
+      activeSession.messages.length === 0 &&
+      activeSession.status === 'idle' &&
+      normalizeWorkspaceKey(activeSession.workspacePath) !== nextKey
+    ) {
+      await onUpdateSessionMeta(activeSession.id, { workspacePath: trimmed });
+      return;
+    }
+    if (activeSession && normalizeWorkspaceKey(activeSession.workspacePath) === nextKey) {
+      return;
+    }
+    const matched = pickSessionForWorkspace(
+      sessions,
+      trimmed,
+      harnessConfig.workspacePrefs?.lastSessionId
+    );
+    if (matched) {
+      selectSession(matched.id, { skipWorkspaceSync: true });
+    } else {
+      setActiveSessionId(null);
+    }
+  };
 
   const handlePickFolder = async () => {
     if (window.llamadDesktop?.isDesktop) {
       const picked = await window.llamadDesktop.pickDirectory(harnessConfig.activeWorkspace);
       if (picked) {
-        await onUpdateHarnessConfig({ activeWorkspace: picked });
+        await switchActiveWorkspace(picked);
         onToast(`Workspace: ${picked}`);
       }
     } else {
@@ -1073,7 +1168,7 @@ export function WorkspaceView({
     e.preventDefault();
     if (!pathDraft.trim()) return;
     try {
-      await onUpdateHarnessConfig({ activeWorkspace: pathDraft.trim() });
+      await switchActiveWorkspace(pathDraft.trim());
       setEditingPath(false);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Invalid workspace folder', 'error');
@@ -1091,7 +1186,19 @@ export function WorkspaceView({
   };
 
   const ensureActiveSession = useCallback(async (): Promise<AgentSession> => {
-    if (activeSession) return activeSession;
+    const activeWsKey = normalizeWorkspaceKey(harnessConfig.activeWorkspace);
+    if (activeSession) {
+      const sessWsKey = normalizeWorkspaceKey(activeSession.workspacePath);
+      if (!activeWsKey || sessWsKey === activeWsKey || sessWsKey.includes('/.llamad/worktrees/')) {
+        return activeSession;
+      }
+      if (activeSession.messages.length === 0 && activeSession.status === 'idle') {
+        await onUpdateSessionMeta(activeSession.id, {
+          workspacePath: harnessConfig.activeWorkspace,
+        });
+        return { ...activeSession, workspacePath: harnessConfig.activeWorkspace };
+      }
+    }
     const modeToUse: AgentMode = effectiveModeRef.current || 'build';
     const personaToUse: string | null = effectivePersonaRef.current ?? null;
     const created = await onCreateSession({
@@ -1106,11 +1213,12 @@ export function WorkspaceView({
         remoteModels[0]?.id ||
         '',
     });
-    selectSession(created.id);
+    selectSession(created.id, { skipWorkspaceSync: true });
     return created;
   }, [
     activeSession,
     onCreateSession,
+    onUpdateSessionMeta,
     harnessConfig.activeWorkspace,
     harnessConfig.workspacePrefs?.lastModelAlias,
     daemonStatus.activeAlias,
@@ -1294,12 +1402,29 @@ export function WorkspaceView({
         return;
       }
       if (cmd === 'init') {
-        await onInitAgentsMd(sess.id);
-        await refreshWorkspace();
-        onToast('Created AGENTS.md');
+        if (sess.mode !== 'build') {
+          effectiveModeRef.current = 'build';
+          setOptimisticMode('build');
+          await onUpdateSessionMeta(sess.id, { mode: 'build', agentId: 'build' });
+        }
+        const targetWorkspace = sess.workspacePath || harnessConfig.activeWorkspace;
+        const initPrompt = buildInitAgentsPrompt(targetWorkspace, trailing);
+        setSending(true);
         setInput('');
+        const filesToSend = [...attachments];
+        setAttachments([]);
+        try {
+          await onSendPrompt(sess.id, initPrompt, filesToSend);
+        } finally {
+          setSending(false);
+        }
         return;
       }
+    }
+
+    if ((item.kind === 'tool' || item.kind === 'mcp') && item.requiresArgs && !trailing && attachments.length === 0) {
+      autocompleteSlashItem(item);
+      return;
     }
 
     const sess = await ensureActiveSession();
@@ -1321,10 +1446,13 @@ export function WorkspaceView({
     }
 
     if (item.kind === 'tool' || item.kind === 'mcp') {
-      const targetTool = item.toolName || item.name;
-      const toolPrompt = trailing
-        ? `Invoke the \`${targetTool}\` tool with: ${trailing}`
-        : `Invoke the \`${targetTool}\` tool now.`;
+      if (item.requiresBuildMode && sess.mode !== 'build') {
+        effectiveModeRef.current = 'build';
+        setOptimisticMode('build');
+        await onUpdateSessionMeta(sess.id, { mode: 'build', agentId: 'build' });
+      }
+      const targetWorkspace = sess.workspacePath || harnessConfig.activeWorkspace;
+      const toolPrompt = buildManualToolPrompt(item, trailing, targetWorkspace);
       setSending(true);
       setInput('');
       const filesToSend = [...attachments];
@@ -1421,7 +1549,7 @@ export function WorkspaceView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ files: payloadFiles }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({ error: `Upload failed (HTTP ${res.status}).` }));
       if (!res.ok) {
         onToast(data.error || 'Failed to attach files.', 'error');
         return;
@@ -1529,6 +1657,7 @@ export function WorkspaceView({
   };
 
   const executeSlashOrPrompt = async (rawText: string, explicitItem?: SlashCommandItem) => {
+    if (sending || uploadingAttachments) return;
     const trimmed = rawText.trim();
     if (!trimmed && !explicitItem && attachments.length === 0) return;
 
@@ -1738,7 +1867,7 @@ export function WorkspaceView({
                   mode: 'build',
                   modelAlias: daemonStatus.activeAlias || modelAliases[0] || remoteModels[0]?.id || '',
                 });
-                setActiveSessionId(created.id);
+                selectSession(created.id, { skipWorkspaceSync: true });
                 setSubView('session');
               }}
               title="New session"
@@ -1865,7 +1994,7 @@ export function WorkspaceView({
             pendingApprovals={pendingApprovals}
             pendingQuestions={pendingQuestions}
             onOpenSession={(id) => {
-              setActiveSessionId(id);
+              selectSession(id);
               setSubView('session');
               // Ensure any pending question modal for that session opens immediately
               const q = pendingQuestions.find((pq) => pq.sessionId === id);
@@ -1886,7 +2015,7 @@ export function WorkspaceView({
                 personaId,
                 modelAlias,
               });
-              setActiveSessionId(created.id);
+              selectSession(created.id, { skipWorkspaceSync: true });
               void onSendPrompt(created.id, prompt, []);
             }}
             onStopSession={onStopSession}
@@ -2525,7 +2654,19 @@ export function WorkspaceView({
                               setSlashSelectedIdx(idx);
                               setSlashNavigated(true);
                             }}
-                            onClick={() => void executeSlashOrPrompt(`/${c.name}`, c)}
+                            onClick={() => {
+                              const currentTrailing = input.trim().startsWith('/')
+                                ? input.trim().slice(1).split(/\s+/).slice(1).join(' ').trim()
+                                : '';
+                              if (c.requiresArgs && !currentTrailing && attachments.length === 0) {
+                                autocompleteSlashItem(c);
+                                return;
+                              }
+                              const cmdText = currentTrailing
+                                ? `/${c.name} ${currentTrailing}`
+                                : `/${c.name}`;
+                              void executeSlashOrPrompt(cmdText, c);
+                            }}
                             className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-3 border-l-2 transition-colors ${
                               selected
                                 ? 'bg-elevated border-accent'
@@ -3289,7 +3430,7 @@ export function WorkspaceView({
                       mode: 'build',
                       modelAlias: daemonStatus.activeAlias || modelAliases[0] || remoteModels[0]?.id || '',
                     });
-                    setActiveSessionId(created.id);
+                    selectSession(created.id, { skipWorkspaceSync: true });
                     setSubView('session');
                     setSessionsDrawerOpen(false);
                   }}

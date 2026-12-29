@@ -2,6 +2,7 @@ import {
   BUILTIN_TOOL_CATALOG,
   compareAlphaNum,
   normalizeUniversalName,
+  toSchemaToolName,
   type CustomSlashCommand,
   type CustomToolDefinition,
   type McpServerRuntime,
@@ -13,8 +14,12 @@ export interface SlashCommandItem {
   name: string;
   description: string;
   kind: SlashItemKind;
-  /** Exact tool name exposed to the agent runtime (for 'tool' and 'mcp') */
+  /** Exact OpenAI schema tool name exposed to the agent runtime (for 'tool' and 'mcp') */
   toolName?: string;
+  /** True when the tool needs user-supplied arguments (path, query, command, etc.) */
+  requiresArgs?: boolean;
+  /** True when the tool is only available in Build mode (edits / shell) */
+  requiresBuildMode?: boolean;
   /** Prompt template for custom slash commands */
   promptTemplate?: string;
   /** Short aliases to help partial/natural matching */
@@ -25,7 +30,12 @@ export const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
   { name: 'agents', description: 'Configure sub-agents & commands', kind: 'command', aliases: ['agent'] },
   { name: 'build', description: 'Switch to Build agent', kind: 'command' },
   { name: 'compact', description: 'Compact conversation context', kind: 'command', aliases: ['compress', 'summarize'] },
-  { name: 'init', description: 'Generate AGENTS.md in workspace root', kind: 'command' },
+  {
+    name: 'init',
+    description: 'Inspect current workspace & generate AGENTS.md',
+    kind: 'command',
+    requiresBuildMode: true,
+  },
   { name: 'mcps', description: 'Configure MCP plugins', kind: 'command', aliases: ['mcp'] },
   { name: 'mission', description: 'Open Mission Control inbox', kind: 'command' },
   { name: 'plan', description: 'Switch to Plan agent', kind: 'command' },
@@ -34,16 +44,44 @@ export const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
 ];
 
 const TOOL_ALIASES: Record<string, string[]> = {
+  'ask-question': ['ask', 'question', 'ask_question'],
+  'check-installed': ['check', 'installed', 'which', 'check_installed'],
+  'find-files': ['glob', 'find_files'],
+  'find-symbol': ['symbol', 'def', 'find_symbol'],
+  'get-diagnostics': ['diagnostics', 'lint', 'errors', 'get_diagnostics'],
   'list-files': ['ls', 'files', 'list', 'list_files'],
+  'manage-mcp': ['manage_mcp'],
   'patch-file': ['patch', 'edit', 'patch_file'],
   'read-file': ['read', 'cat', 'open', 'read_file'],
+  'repo-map': ['map', 'symbols', 'repo_map'],
   'run-command': ['run', 'shell', 'exec', 'cmd', 'bash', 'run_command'],
   'save-implementation-plan': ['save-plan', 'save_plan', 'save_implementation_plan'],
   'save-walkthrough': ['walkthrough', 'summary', 'save_walkthrough'],
   'search-files': ['search', 'grep', 'find', 'search_files'],
   'update-task-list': ['tasks', 'todo', 'update_task_list'],
+  'use-skill': ['skill', 'use_skill'],
+  'view-image': ['image', 'img', 'view_image'],
   'write-file': ['write', 'create', 'write_file'],
 };
+
+const TOOLS_REQUIRING_ARGS = new Set<string>([
+  'check_installed',
+  'find_files',
+  'find_symbol',
+  'patch_file',
+  'read_file',
+  'run_command',
+  'search_files',
+  'use_skill',
+  'view_image',
+  'write_file',
+]);
+
+const BUILD_ONLY_SCHEMA_TOOLS = new Set<string>([
+  'patch_file',
+  'run_command',
+  'write_file',
+]);
 
 const KIND_PRIORITY: Record<SlashItemKind, number> = {
   command: 40,
@@ -51,6 +89,37 @@ const KIND_PRIORITY: Record<SlashItemKind, number> = {
   mcp: 20,
   tool: 10,
 };
+
+export function buildInitAgentsPrompt(workspacePath: string, trailing = ''): string {
+  const ws = workspacePath.trim() || '.';
+  const extra = trailing.trim();
+  const base = [
+    `[Manual Slash Command: /init]`,
+    `Active workspace: \`${ws}\``,
+    `Inspect the CURRENT workspace (\`${ws}\`) directly using your tools (\`list_files\`, \`read_file\`, and \`repo_map\` as needed) — inspect its directory layout, build/lint/test scripts (such as package.json, Cargo.toml, pyproject.toml, CMakeLists.txt, Makefile, or README.md), architecture, and key conventions.`,
+    `Then create or update \`AGENTS.md\` in the root of \`${ws}\` by calling \`write_file\` (or \`patch_file\` if updating an existing \`AGENTS.md\`). Do NOT copy instructions from any other repository or earlier workspace — everything in \`AGENTS.md\` must come from what you actually inspect in \`${ws}\`.`,
+  ].join('\n');
+  return extra ? `${base}\n\nAdditional user instructions: ${extra}` : base;
+}
+
+export function buildManualToolPrompt(
+  item: Pick<SlashCommandItem, 'name' | 'kind' | 'toolName'>,
+  trailing = '',
+  workspacePath = ''
+): string {
+  const targetTool =
+    item.kind === 'mcp'
+      ? item.toolName || item.name
+      : toSchemaToolName(item.toolName || item.name) || item.name;
+  const wsClause = workspacePath.trim()
+    ? ` in the active workspace \`${workspacePath.trim()}\``
+    : '';
+  const args = trailing.trim();
+  if (args) {
+    return `[Manual Tool Call: \`${targetTool}\`] Invoke the \`${targetTool}\` tool right now${wsClause} with: ${args}. Execute the actual tool call (do not simulate or only describe it) and report the real result.`;
+  }
+  return `[Manual Tool Call: \`${targetTool}\`] Invoke the \`${targetTool}\` tool right now${wsClause}. Execute the actual tool call (do not simulate or only describe it) and report the real result.`;
+}
 
 export function buildSlashCatalog(
   customCommands: CustomSlashCommand[],
@@ -78,11 +147,15 @@ export function buildSlashCatalog(
     const sortedTools = [...rt.tools].sort((a, b) => compareAlphaNum(a.name, b.name));
     for (const t of sortedTools) {
       if (disabled.has(normalizeUniversalName(t.namespacedName, t.namespacedName))) continue;
+      const requiredFields = Array.isArray((t.inputSchema as { required?: unknown })?.required)
+        ? ((t.inputSchema as { required?: unknown[] }).required || []).length > 0
+        : false;
       items.push({
         name: `${rt.id}:${t.name}`,
         description: `[${rt.name}] ${t.description}`,
         kind: 'mcp',
         toolName: t.namespacedName,
+        requiresArgs: requiredFields,
         aliases: [t.name, t.namespacedName],
       });
     }
@@ -91,22 +164,32 @@ export function buildSlashCatalog(
   const combinedTools: SlashCommandItem[] = [];
   for (const ct of customTools) {
     if (disabled.has(normalizeUniversalName(ct.name, ct.name))) continue;
+    const schemaName = toSchemaToolName(ct.name) || ct.name;
     combinedTools.push({
       name: ct.name,
       description: `[${ct.filePath}] ${ct.description}`,
       kind: 'tool',
-      toolName: ct.name,
+      toolName: schemaName,
+      aliases: schemaName !== ct.name ? [schemaName] : undefined,
     });
   }
 
   for (const tool of BUILTIN_TOOL_CATALOG) {
     if (disabled.has(normalizeUniversalName(tool.name, tool.name))) continue;
+    const schemaName = toSchemaToolName(tool.name) || tool.name;
+    const aliasSet = new Set<string>(TOOL_ALIASES[tool.name] || []);
+    aliasSet.add(schemaName);
+    aliasSet.delete(tool.name);
     combinedTools.push({
       name: tool.name,
       description: tool.description,
       kind: 'tool',
-      toolName: tool.name,
-      aliases: TOOL_ALIASES[tool.name],
+      toolName: schemaName,
+      requiresArgs: TOOLS_REQUIRING_ARGS.has(schemaName),
+      requiresBuildMode:
+        BUILD_ONLY_SCHEMA_TOOLS.has(schemaName) ||
+        (tool.modes.length === 1 && tool.modes[0] === 'build'),
+      aliases: Array.from(aliasSet),
     });
   }
 

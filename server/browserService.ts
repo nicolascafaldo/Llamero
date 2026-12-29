@@ -303,6 +303,7 @@ export function launchUrlInBrowser(
         stdio: 'ignore',
         shell: false,
       });
+      child.on('error', () => {});
       child.unref();
       return {
         launched: true,
@@ -316,6 +317,7 @@ export function launchUrlInBrowser(
   // Default path: open with the user's OS default browser without invoking a shell.
   if (process.platform === 'darwin') {
     const child = spawn('open', [safeUrl], { detached: true, stdio: 'ignore', shell: false });
+    child.on('error', () => {});
     child.unref();
   } else if (process.platform === 'win32') {
     const child = spawn('rundll32', ['url.dll,FileProtocolHandler', safeUrl], {
@@ -323,9 +325,11 @@ export function launchUrlInBrowser(
       stdio: 'ignore',
       shell: false,
     });
+    child.on('error', () => {});
     child.unref();
   } else {
     const child = spawn('xdg-open', [safeUrl], { detached: true, stdio: 'ignore', shell: false });
+    child.on('error', () => {});
     child.unref();
   }
 

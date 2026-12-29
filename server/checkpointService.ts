@@ -7,7 +7,7 @@ import type { SessionCheckpoint } from '../shared/harnessTypes.ts';
 
 const TREE_SHA_RE = /^[0-9a-f]{40}$/i;
 
-function runGit(
+function runGitRaw(
   cwd: string,
   args: string[],
   envExtra?: Record<string, string>,
@@ -20,7 +20,21 @@ function runGit(
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: timeoutMs,
     maxBuffer: 10 * 1024 * 1024,
-  }).trim();
+  });
+}
+
+function runGit(
+  cwd: string,
+  args: string[],
+  envExtra?: Record<string, string>,
+  timeoutMs = 15_000
+): string {
+  return runGitRaw(cwd, args, envExtra, timeoutMs).trim();
+}
+
+function isProtectedRuntimePath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  return normalized === '.llamad' || normalized.startsWith('.llamad/');
 }
 
 function isGitWorkspace(workspacePath: string): boolean {
@@ -71,7 +85,10 @@ export function captureWorkspaceCheckpoint(
     } catch {
       // Unborn HEAD (brand-new repo with no commits yet) — empty temp index is fine
     }
-    runGit(workspacePath, ['add', '-A'], { GIT_INDEX_FILE: tmpIndex });
+    // Exclude .llamad runtime state so rewinding never overwrites session JSON or attachments
+    runGit(workspacePath, ['add', '-A', '--', '.', ':(exclude).llamad'], {
+      GIT_INDEX_FILE: tmpIndex,
+    });
     const treeSha = runGit(workspacePath, ['write-tree'], { GIT_INDEX_FILE: tmpIndex });
 
     return {
@@ -129,12 +146,12 @@ export function restoreWorkspaceCheckpoint(
   );
   try {
     // 1. Collect files that exist in the target snapshot
-    const targetListRaw = runGit(workspacePath, ['ls-tree', '-r', '--name-only', '-z', treeSha]);
+    const targetListRaw = runGitRaw(workspacePath, ['ls-tree', '-r', '--name-only', '-z', treeSha]);
     const targetFiles = new Set(targetListRaw.split('\0').filter(Boolean));
 
     // 2. Collect currently present non-ignored working tree files (tracked + untracked)
-    const currentTrackedRaw = runGit(workspacePath, ['ls-files', '-z']);
-    const currentUntrackedRaw = runGit(workspacePath, [
+    const currentTrackedRaw = runGitRaw(workspacePath, ['ls-files', '-z']);
+    const currentUntrackedRaw = runGitRaw(workspacePath, [
       'ls-files',
       '--others',
       '--exclude-standard',
@@ -145,15 +162,16 @@ export function restoreWorkspaceCheckpoint(
       ...currentUntrackedRaw.split('\0').filter(Boolean),
     ]);
 
-    // 3. Remove files that were created AFTER the checkpoint
+    // 3. Remove files (including symlinks) that were created AFTER the checkpoint, skipping .llamad
     const resolvedRoot = path.resolve(workspacePath);
     let removedFiles = 0;
     for (const rel of currentFiles) {
-      if (targetFiles.has(rel)) continue;
+      if (targetFiles.has(rel) || isProtectedRuntimePath(rel)) continue;
       const full = path.resolve(resolvedRoot, rel);
       if (!full.startsWith(resolvedRoot + path.sep)) continue;
       try {
-        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        const st = fs.lstatSync(full);
+        if (st.isFile() || st.isSymbolicLink()) {
           fs.unlinkSync(full);
           removedFiles += 1;
         }

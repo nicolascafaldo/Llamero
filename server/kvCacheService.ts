@@ -37,6 +37,28 @@ function getBinFilename(sessionId: string): string {
   return `${safeFileBase(sessionId)}.slot.bin`;
 }
 
+export function resolveSafeCacheBinPath(dir: string, filename: unknown): string | null {
+  if (typeof filename !== 'string') return null;
+  const trimmed = filename.trim();
+  if (
+    !trimmed ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('\0') ||
+    path.basename(trimmed) !== trimmed
+  ) {
+    return null;
+  }
+  const resolvedDir = path.resolve(dir);
+  const resolvedBin = path.resolve(resolvedDir, trimmed);
+  if (!resolvedBin.startsWith(resolvedDir + path.sep)) {
+    return null;
+  }
+  return resolvedBin;
+}
+
 export function getSessionKvCacheStatus(
   sessionId: string,
   currentModelAlias?: string
@@ -47,8 +69,8 @@ export function getSessionKvCacheStatus(
   }
   try {
     const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as KvCacheSnapshotMeta;
-    const binPath = path.join(getKvCacheDir(), meta.filename);
-    if (!fs.existsSync(binPath)) {
+    const binPath = resolveSafeCacheBinPath(getKvCacheDir(), meta.filename);
+    if (!binPath || !fs.existsSync(binPath)) {
       return { available: false, matchesModel: false, meta: null };
     }
     const stat = fs.statSync(binPath);
@@ -68,8 +90,8 @@ export function listKvCacheSnapshots(): KvCacheSnapshotMeta[] {
       if (!file.endsWith('.meta.json')) continue;
       try {
         const meta = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8')) as KvCacheSnapshotMeta;
-        const binPath = path.join(dir, meta.filename);
-        if (fs.existsSync(binPath)) {
+        const binPath = resolveSafeCacheBinPath(dir, meta.filename);
+        if (binPath && fs.existsSync(binPath)) {
           meta.sizeBytes = fs.statSync(binPath).size;
           out.push(meta);
         }

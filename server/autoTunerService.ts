@@ -608,7 +608,7 @@ export function computeAutoTuneRecommendation(
 
         const vramForMoeExpertsGb = vramForWeightsAndKvGb - nonExpertGb - chosenKvGb;
 
-        if (vramForMoeExpertsGb >= perMoeLayerExpertGb) {
+        if (moeLayers > 1 && vramForMoeExpertsGb >= perMoeLayerExpertGb) {
           const gpuMoeLayers = Math.min(
             moeLayers - 1,
             Math.max(1, Math.floor(vramForMoeExpertsGb / perMoeLayerExpertGb))
@@ -818,6 +818,14 @@ export function computeAutoTuneRecommendation(
   for (const [otherAlias, entry] of Object.entries(config.models)) {
     if (otherAlias === target.alias) continue;
     if (!entry.ggufPath) continue;
+    if (
+      entry.capabilities?.includes('embeddings') ||
+      entry.capabilities?.includes('image') ||
+      entry.llamaArgs?.embeddings ||
+      /(?:^|[-_./\\])mmproj(?:$|[-_./\\])/i.test(`${otherAlias} ${entry.ggufPath}`)
+    ) {
+      continue;
+    }
     const { sizeGb: otherSizeGb } = measureModelSizeAndMetadata(entry, config.modelsDir);
     // Draft model must be meaningfully smaller (<= 35% of target size and <= 4.5 GB)
     if (otherSizeGb >= estimatedModelGb * 0.35 || otherSizeGb > 4.5) continue;

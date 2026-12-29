@@ -291,16 +291,16 @@ function scanBinarySliceForThreats(
 
   // 3. Validated Mach-O executable magic (at offset 0 of region or unaccounted region)
   if (isUnaccountedRegion || region === 'head') {
-    const machoMagics = [
-      Buffer.from([0xfe, 0xed, 0xfa, 0xce]),
-      Buffer.from([0xfe, 0xed, 0xfa, 0xcf]),
-      Buffer.from([0xce, 0xfa, 0xed, 0xfe]),
-      Buffer.from([0xcf, 0xfa, 0xed, 0xfe]),
+    const machoMagics: Array<{ magic: Buffer; bigEndian: boolean }> = [
+      { magic: Buffer.from([0xfe, 0xed, 0xfa, 0xce]), bigEndian: true },
+      { magic: Buffer.from([0xfe, 0xed, 0xfa, 0xcf]), bigEndian: true },
+      { magic: Buffer.from([0xce, 0xfa, 0xed, 0xfe]), bigEndian: false },
+      { magic: Buffer.from([0xcf, 0xfa, 0xed, 0xfe]), bigEndian: false },
     ];
-    for (const magic of machoMagics) {
+    for (const { magic, bigEndian } of machoMagics) {
       const idx = buf.indexOf(magic);
       if (idx !== -1 && idx + 28 <= buf.length) {
-        const fileType = buf.readUInt32LE(idx + 12);
+        const fileType = bigEndian ? buf.readUInt32BE(idx + 12) : buf.readUInt32LE(idx + 12);
         // Mach-O MH_EXECUTE(2), MH_DYLIB(6), MH_BUNDLE(8)
         if (fileType >= 1 && fileType <= 12) {
           pushUnique({

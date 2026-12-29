@@ -152,12 +152,18 @@ export function scanLocalGgufFiles(config: DaemonConfig): {
 
   // Auto-pair sibling mmproj*.gguf files in the same directory with their vision model GGUF
   const mmprojByDir = new Map<string, LocalGgufFile[]>();
+  const modelFamilyCountByDir = new Map<string, number>();
   for (const f of found) {
+    const dir = path.dirname(f.relativePath);
     if (f.quant === 'MMPROJ') {
-      const dir = path.dirname(f.relativePath);
       const list = mmprojByDir.get(dir) || [];
       list.push(f);
       mmprojByDir.set(dir, list);
+    } else {
+      const shardMatch = f.filename.match(/-(\d{5})-of-\d{5}\.gguf$/i);
+      if (!shardMatch || Number.parseInt(shardMatch[1], 10) <= 1) {
+        modelFamilyCountByDir.set(dir, (modelFamilyCountByDir.get(dir) || 0) + 1);
+      }
     }
   }
   for (const f of found) {
@@ -180,7 +186,8 @@ export function scanLocalGgufFiles(config: DaemonConfig): {
         best = cand;
       }
     }
-    if (best && (bestScore >= 1 || candidates.length === 1)) {
+    const dirModelFamilies = modelFamilyCountByDir.get(dir) || 0;
+    if (best && (bestScore >= 1 || (candidates.length === 1 && dirModelFamilies <= 1))) {
       f.detectedMmprojPath = best.relativePath;
       const reDetected = detectModelCapabilities({
         alias: f.suggestedAlias,

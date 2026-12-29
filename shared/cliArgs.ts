@@ -89,11 +89,11 @@ export function formatCliToken(token: string): string {
   if (/^[a-zA-Z0-9_./:=+,-]+$/.test(token)) {
     return token;
   }
-  // Prefer single quotes when token contains double quotes (e.g. JSON in --chat-template-kwargs)
-  if (token.includes('"') && !token.includes("'")) {
+  // Prefer single quotes when token contains double quotes or shell expansion chars ($, `)
+  if ((token.includes('"') || token.includes('$') || token.includes('`')) && !token.includes("'")) {
     return `'${token}'`;
   }
-  return `"${token.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  return `"${token.replace(/([\\"$`])/g, '\\$1')}"`;
 }
 
 export function formatCliArgv(argv: string[]): string {
@@ -126,7 +126,10 @@ export function filterProxyManagedFlags(extraArgs: string[]): string[] {
     const tok = extraArgs[i].trim();
     if (!tok) continue;
     if (tok === '--host' || tok === '--port') {
-      i += 1; // skip value
+      const next = extraArgs[i + 1]?.trim() || '';
+      if (next && !next.startsWith('-')) {
+        i += 1; // skip value only if it isn't another flag
+      }
       continue;
     }
     if (tok.startsWith('--host=') || tok.startsWith('--port=')) {

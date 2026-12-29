@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { MarkdownContent } from '../ui/MarkdownContent';
 import {
   FileText,
@@ -165,6 +165,18 @@ export function ArtifactsWorkbench({
   const [loadingFile, setLoadingFile] = useState(false);
   const [savingFile, setSavingFile] = useState(false);
   const [fileFeedback, setFileFeedback] = useState<string | null>(null);
+  const fileOpenSeqRef = useRef(0);
+
+  // Reset editor and tree state when switching workspaces so stale files are never saved to a new folder
+  useEffect(() => {
+    fileOpenSeqRef.current += 1;
+    setExpandedDirs({});
+    setOpenFilePath(null);
+    setFileContent('');
+    setFileDirty(false);
+    setLoadingFile(false);
+    setFileFeedback(null);
+  }, [workspacePath]);
 
   // Inline comment composer state
   const [commentTarget, setCommentTarget] = useState<{
@@ -189,6 +201,7 @@ export function ArtifactsWorkbench({
   const taskCount = session?.artifacts.taskItems.length || 0;
 
   const openWorkspaceFile = async (relativePath: string) => {
+    const seq = ++fileOpenSeqRef.current;
     setLoadingFile(true);
     setFileFeedback(null);
     try {
@@ -196,14 +209,18 @@ export function ArtifactsWorkbench({
         `/api/workspace/file?path=${encodeURIComponent(relativePath)}&workspace=${encodeURIComponent(workspacePath)}`
       );
       const data = await res.json();
+      if (seq !== fileOpenSeqRef.current) return;
       if (!res.ok) throw new Error(data.error || 'Could not read file');
       setOpenFilePath(data.relativePath);
       setFileContent(data.content);
       setFileDirty(false);
     } catch (err) {
+      if (seq !== fileOpenSeqRef.current) return;
       setFileFeedback(err instanceof Error ? err.message : 'Failed to open file');
     } finally {
-      setLoadingFile(false);
+      if (seq === fileOpenSeqRef.current) {
+        setLoadingFile(false);
+      }
     }
   };
 

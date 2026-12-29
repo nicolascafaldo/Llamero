@@ -69,6 +69,16 @@ export function StorePanel({ onToast, onCatalogMutated }: StorePanelProps) {
   const [newRegUrl, setNewRegUrl] = useState('');
   const [savingRegistries, setSavingRegistries] = useState(false);
 
+  const readJsonSafe = async (res: Response): Promise<Record<string, unknown>> => {
+    const text = await res.text();
+    if (!text) return {};
+    try {
+      return JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      return { error: text.slice(0, 200) };
+    }
+  };
+
   const loadCatalog = async (forceRefresh = false) => {
     if (forceRefresh) setRefreshing(true);
     else setLoading(true);
@@ -76,9 +86,13 @@ export function StorePanel({ onToast, onCatalogMutated }: StorePanelProps) {
       const res = await fetch(forceRefresh ? '/api/store/refresh' : '/api/store/catalog', {
         method: forceRefresh ? 'POST' : 'GET',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load llamero-store catalog.');
-      setCatalog(data as StoreCatalogSnapshot);
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        throw new Error(
+          typeof data.error === 'string' ? data.error : 'Failed to load llamero-store catalog.'
+        );
+      }
+      setCatalog(data as unknown as StoreCatalogSnapshot);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Could not load store catalog', 'error');
     } finally {
@@ -117,9 +131,11 @@ export function StorePanel({ onToast, onCatalogMutated }: StorePanelProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ packageId: pkg.id, registryId: pkg.registryId }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not inspect package.');
-      setInspection(data as StoreInspectResponse);
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        throw new Error(typeof data.error === 'string' ? data.error : 'Could not inspect package.');
+      }
+      setInspection(data as unknown as StoreInspectResponse);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Package inspection failed', 'error');
     } finally {
@@ -141,8 +157,10 @@ export function StorePanel({ onToast, onCatalogMutated }: StorePanelProps) {
           enableMcpImmediately,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Installation failed.');
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        throw new Error(typeof data.error === 'string' ? data.error : 'Installation failed.');
+      }
       if (data.catalog) setCatalog(data.catalog as StoreCatalogSnapshot);
       onToast(`Installed ${inspection.manifest.name} v${inspection.manifest.version}`);
       setInspection(null);
@@ -160,8 +178,10 @@ export function StorePanel({ onToast, onCatalogMutated }: StorePanelProps) {
       const res = await fetch(`/api/store/installed/${encodeURIComponent(pkg.id)}`, {
         method: 'DELETE',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Uninstall failed.');
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        throw new Error(typeof data.error === 'string' ? data.error : 'Uninstall failed.');
+      }
       if (data.catalog) setCatalog(data.catalog as StoreCatalogSnapshot);
       onToast(`Uninstalled ${pkg.name}`);
       await onCatalogMutated?.();
@@ -180,8 +200,10 @@ export function StorePanel({ onToast, onCatalogMutated }: StorePanelProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ registries: nextList }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not save registries.');
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        throw new Error(typeof data.error === 'string' ? data.error : 'Could not save registries.');
+      }
       if (data.catalog) setCatalog(data.catalog as StoreCatalogSnapshot);
       onToast('Updated llamero-store registries');
     } catch (err) {
@@ -195,10 +217,18 @@ export function StorePanel({ onToast, onCatalogMutated }: StorePanelProps) {
     e.preventDefault();
     if (!catalog || !newRegUrl.trim()) return;
     const name = newRegName.trim() || 'Community Registry';
-    const id = name
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || `registry-${catalog.registries.length + 1}`;
+    const baseId =
+      name
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '') || `registry-${catalog.registries.length + 1}`;
+    const existingIds = new Set(catalog.registries.map((r) => r.id));
+    let id = baseId;
+    let suffix = 2;
+    while (existingIds.has(id)) {
+      id = `${baseId}-${suffix}`;
+      suffix += 1;
+    }
     await handleSaveRegistries([
       ...catalog.registries,
       { id, name, url: newRegUrl.trim(), enabled: true },

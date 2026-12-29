@@ -56,10 +56,13 @@ const MODERN_TOOLS_NAME_RE =
 export function detectModelCapabilities(
   input: CapabilityDetectionInput
 ): DetectedModelCapabilities {
+  const ggufBasename = input.ggufPath
+    ? input.ggufPath.replace(/\\/g, '/').split('/').filter(Boolean).pop()
+    : undefined;
   const combinedText = [
     input.alias,
     input.filename,
-    input.ggufPath,
+    ggufBasename,
     input.hfRepo,
     input.hfFile,
     input.modelName,

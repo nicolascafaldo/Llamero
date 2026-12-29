@@ -84,6 +84,46 @@ export function compareAlphaNum(a: string, b: string): number {
   return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
 }
 
+export function toSchemaToolName(raw: string): string {
+  const cleaned = raw.trim();
+  if (!cleaned) return '';
+  if (cleaned.startsWith('mcp__')) return cleaned;
+  return cleaned
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+export function normalizeWorkspaceKey(workspacePath?: string | null): string {
+  const raw = (workspacePath || '').trim().replace(/\\/g, '/');
+  if (!raw) return '';
+  if (raw === '/') return '/';
+  return raw.replace(/\/+$/, '');
+}
+
+export function pickSessionForWorkspace<T extends { id: string; workspacePath?: string }>(
+  sessions: T[],
+  activeWorkspace: string,
+  preferredSessionId?: string | null
+): T | null {
+  const targetKey = normalizeWorkspaceKey(activeWorkspace);
+  if (!targetKey) {
+    if (preferredSessionId) {
+      const pref = sessions.find((s) => s.id === preferredSessionId);
+      if (pref) return pref;
+    }
+    return sessions[0] || null;
+  }
+  const matching = sessions.filter((s) => normalizeWorkspaceKey(s.workspacePath) === targetKey);
+  if (matching.length === 0) return null;
+  if (preferredSessionId) {
+    const pref = matching.find((s) => s.id === preferredSessionId);
+    if (pref) return pref;
+  }
+  return matching[0];
+}
+
 export interface BuiltinToolCatalogItem {
   name: string;
   category: 'File Editing & Shell' | 'Planning & Artifacts' | 'Workspace Read & Search';

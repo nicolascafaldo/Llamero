@@ -876,6 +876,7 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
     sessionId: string,
     patch: {
       title?: string;
+      workspacePath?: string;
       agentId?: string;
       mode?: AgentMode;
       personaId?: string | null;
@@ -938,13 +939,26 @@ export default function App({ onOpenPublicSite }: AppProps = {}) {
     }
   };
 
-  const handleInitAgentsMd = async (sessionId: string) => {
+  const handleInitAgentsMd = async (sessionId: string, workspacePath?: string) => {
     const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/init-agents`, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(workspacePath ? { workspacePath } : {}),
     });
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
       pushToast(data.error || 'Could not create AGENTS.md', 'error');
+      return;
+    }
+    if (data.session) {
+      const updated = data.session as AgentSession;
+      setSessions((prev) => {
+        const idx = prev.findIndex((s) => s.id === updated.id);
+        if (idx === -1) return [updated, ...prev];
+        const copy = [...prev];
+        copy[idx] = updated;
+        return copy.sort((a, b) => b.updatedAt - a.updatedAt);
+      });
     }
   };
 

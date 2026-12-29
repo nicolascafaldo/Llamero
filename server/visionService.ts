@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { resolveAppPath } from './appRoot.ts';
 import { findBinaryInPath, getEnrichedEnv } from './hostEnvironment.ts';
-import { resolveConfinedWorkspacePath } from './workspaceService.ts';
+import { resolveWorkspacePath } from './workspaceService.ts';
 
 export const UPLOAD_REF_PREFIX = '@upload/';
 export const MAX_UPLOAD_ATTACHMENT_BYTES = 20 * 1024 * 1024; // 20 MB per uploaded attachment
@@ -172,7 +172,8 @@ export function deleteSessionAttachments(sessionId: string): void {
  */
 export function resolveAttachmentPath(
   workspacePath: string,
-  targetPath: string
+  targetPath: string,
+  allowOutsideWorkspace = false
 ): { absolutePath: string; relativePath: string; isUploaded: boolean } {
   if (isUploadedAttachmentRef(targetPath)) {
     const sub = targetPath.slice(UPLOAD_REF_PREFIX.length);
@@ -198,7 +199,10 @@ export function resolveAttachmentPath(
       isUploaded: true,
     };
   }
-  const resolved = resolveConfinedWorkspacePath(workspacePath, targetPath, false);
+  const resolved = resolveWorkspacePath(workspacePath, targetPath, {
+    allowNewFile: false,
+    allowOutsideWorkspace: Boolean(allowOutsideWorkspace),
+  });
   return {
     absolutePath: resolved.absolutePath,
     relativePath: resolved.relativePath,
@@ -502,11 +506,12 @@ function tryDownscaleImageOnHost(
 export function loadWorkspaceImageForVision(
   workspacePath: string,
   targetPath: string,
-  options?: { maxLongEdge?: number }
+  options?: { maxLongEdge?: number; allowOutsideWorkspace?: boolean }
 ): LoadedVisionImage {
   const { absolutePath, relativePath } = resolveAttachmentPath(
     workspacePath,
-    targetPath
+    targetPath,
+    options?.allowOutsideWorkspace
   );
   const stat = fs.statSync(absolutePath);
   if (!stat.isFile()) {
@@ -663,13 +668,15 @@ export function findSiblingMmprojPath(modelAbsPath: string): string | null {
     }
 
     if (candidates.length === 1) {
-      const otherModels = entries.filter(
-        (e) =>
-          (e.isFile() || e.isSymbolicLink()) &&
-          e.name.toLowerCase().endsWith('.gguf') &&
-          !e.name.toLowerCase().includes('mmproj') &&
-          !/-\d{5}-of-\d{5}\.gguf$/i.test(e.name) // ignore extra shards
-      );
+      const otherModels = entries.filter((e) => {
+        if (!(e.isFile() || e.isSymbolicLink())) return false;
+        const lower = e.name.toLowerCase();
+        if (!lower.endsWith('.gguf') || lower.includes('mmproj')) return false;
+        const shardMatch = e.name.match(/-(\d{5})-of-\d{5}\.gguf$/i);
+        // Count shard 00001 as one model family; skip only secondary shards (>1)
+        if (shardMatch && Number.parseInt(shardMatch[1], 10) > 1) return false;
+        return true;
+      });
       if (otherModels.length <= 1) {
         return path.join(dir, bestName);
       }
