@@ -246,8 +246,32 @@ const MUTANTS = [
     replace: 'if (false && terminalPolicy === \'auto\' && !SHELL_CHAIN_OR_REDIRECT_PATTERN.test(normalized)) {',
     tests: ['tests/js/codebaseAuditRegressions.test.ts', 'tests/js/agentExecutionIntegrity.test.ts'],
   },
+  {
+    id: 'harnessStore:outside-workspace-gate',
+    file: 'server/harnessStore.ts',
+    description: 'Bypass outside-workspace approval gate for wildcard read/edit rules',
+    find: '  if (\n    isOutsideWorkspace &&\n    (action === \'read\' || action === \'edit\') &&\n    effect === \'allow\' &&\n    matchedRuleResource.trim() === \'*\'\n  ) {',
+    replace: '  if (false && isOutsideWorkspace) {',
+    tests: ['tests/js/agentExecutionIntegrity.test.ts'],
+  },
 
   // --- 6. server/workspaceService.ts ---
+  {
+    id: 'workspace:default-confined',
+    file: 'server/workspaceService.ts',
+    description: 'Default resolveWorkspacePath to allow outside-workspace paths even when opt-in is false',
+    find: '  const allowOutside = Boolean(options?.allowOutsideWorkspace);',
+    replace: '  const allowOutside = true;',
+    tests: ['tests/js/agentExecutionIntegrity.test.ts'],
+  },
+  {
+    id: 'workspace:rg-crlf-strip',
+    file: 'server/workspaceService.ts',
+    description: 'Stop normalizing CRLF in ripgrep stdout before regex line matching',
+    find: "const lines = (res.stdout || '').replace(/\\r\\n/g, '\\n').split('\\n').filter(Boolean);",
+    replace: "const lines = (res.stdout || '').split('\\n').filter(Boolean);",
+    tests: ['tests/js/codebaseAuditRegressions.test.ts'],
+  },
   {
     id: 'workspace:single-file-search',
     file: 'server/workspaceService.ts',

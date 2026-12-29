@@ -30,6 +30,7 @@ import { isLoopbackIp } from '../../server/networkManager.ts';
 import { convertOpenAiMessagesToAnthropic } from '../../server/providerRouter.ts';
 import { findSiblingMmprojPath } from '../../server/visionService.ts';
 import {
+  findWorkspaceFiles,
   getWorkspaceGitInfo,
   patchWorkspaceFile,
   searchWorkspaceText,
@@ -142,6 +143,9 @@ test('searchWorkspaceText finds matches when subPath is a single file and patchW
   try {
     const filePath = path.join(dir, 'sample.ts');
     fs.writeFileSync(filePath, 'const a = 1;\r\nconst targetNeedle = 42;\r\n', 'utf8');
+
+    const foundSingle = findWorkspaceFiles(dir, { subPath: 'sample.ts' });
+    assert.deepEqual(foundSingle.matches, ['sample.ts']);
 
     const hits = searchWorkspaceText(dir, 'targetNeedle', { subPath: 'sample.ts' });
     assert.equal(hits.length, 1);

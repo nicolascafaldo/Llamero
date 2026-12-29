@@ -34,11 +34,17 @@ import {
   convertOpenAiMessagesToAnthropic,
   convertOpenAiToolsToAnthropic,
 } from '../../server/providerRouter.ts';
-import { BUILTIN_AGENTS, evaluatePermission } from '../../server/harnessStore.ts';
+import { BUILTIN_AGENTS, DEFAULT_PERMISSIONS, evaluatePermission } from '../../server/harnessStore.ts';
 import { getHostEnvironmentSummary } from '../../server/hostEnvironment.ts';
 import {
+  findWorkspaceFiles,
+  isPathOutsideWorkspace,
+  listWorkspaceDirectory,
   patchWorkspaceFile,
+  readWorkspaceFile,
   resolveConfinedWorkspacePath,
+  searchWorkspaceText,
+  writeWorkspaceFile,
 } from '../../server/workspaceService.ts';
 
 describe('extractFallbackTextToolCalls multi-model recovery', () => {
@@ -920,4 +926,141 @@ describe('Workspace-bound sessions, /init, and manual tool invocations', () => {
     assert.equal(completedInit, null);
   });
 });
+
+describe('permission-gated external file access', () => {
+  it('detects outside-workspace paths and confines tools unless allowOutsideWorkspace is true', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'llamero-ext-'));
+    const wsDir = path.join(tmpBase, 'workspace');
+    const extDir = path.join(tmpBase, 'external');
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'inside.txt'), 'inside\n', 'utf8');
+    const extFile = path.join(extDir, 'notes.txt');
+    fs.writeFileSync(extFile, 'external needle line\n', 'utf8');
+
+    try {
+      const insideCheck = isPathOutsideWorkspace(wsDir, 'inside.txt');
+      assert.equal(insideCheck.outside, false);
+      assert.equal(insideCheck.resolvedPath, 'inside.txt');
+
+      const outsideCheck = isPathOutsideWorkspace(wsDir, extFile);
+      assert.equal(outsideCheck.outside, true);
+      assert.equal(outsideCheck.resolvedPath, fs.realpathSync(extFile).split(path.sep).join('/'));
+
+      // Default confined mode blocks external access
+      assert.throws(() => listWorkspaceDirectory(wsDir, { subPath: extDir }), /Access denied/);
+      assert.throws(() => findWorkspaceFiles(wsDir, { subPath: extDir }), /Access denied/);
+      assert.throws(() => readWorkspaceFile(wsDir, extFile), /Access denied/);
+      assert.throws(() => searchWorkspaceText(wsDir, 'needle', { subPath: extDir }), /Access denied/);
+      assert.throws(() => writeWorkspaceFile(wsDir, path.join(extDir, 'new.txt'), 'hi'), /Access denied/);
+      assert.throws(() => patchWorkspaceFile(wsDir, extFile, 'needle', 'updated'), /Access denied/);
+
+      // Opt-in allowOutsideWorkspace succeeds across all file tools
+      const listed = listWorkspaceDirectory(wsDir, { subPath: extDir, allowOutsideWorkspace: true });
+      assert.ok(listed.entries.some((e) => e.path.endsWith('/notes.txt')));
+
+      const found = findWorkspaceFiles(wsDir, { subPath: extDir, pattern: '*.txt', allowOutsideWorkspace: true });
+      assert.equal(found.matches.length, 1);
+      assert.ok(found.matches[0].endsWith('/notes.txt'));
+
+      const read = readWorkspaceFile(wsDir, extFile, { allowOutsideWorkspace: true });
+      assert.equal(read.isOutsideWorkspace, true);
+      assert.match(read.content, /external needle line/);
+
+      const hits = searchWorkspaceText(wsDir, 'needle', { subPath: extDir, allowOutsideWorkspace: true });
+      assert.equal(hits.length, 1);
+      assert.ok(hits[0].file.endsWith('/notes.txt'));
+
+      const patched = patchWorkspaceFile(wsDir, extFile, 'needle', 'patched', {
+        allowOutsideWorkspace: true,
+      });
+      assert.equal(patched.isOutsideWorkspace, true);
+      assert.match(fs.readFileSync(extFile, 'utf8'), /external patched line/);
+
+      const createdExt = path.join(extDir, 'created.txt');
+      const written = writeWorkspaceFile(wsDir, createdExt, 'hello external\n', {
+        allowOutsideWorkspace: true,
+      });
+      assert.equal(written.isOutsideWorkspace, true);
+      assert.equal(written.created, true);
+      assert.equal(fs.readFileSync(createdExt, 'utf8'), 'hello external\n');
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it('gates outside-workspace read and edit behind ask unless explicitly allowed by rule or session', () => {
+    // Inside workspace uses default wildcard allow
+    const insideRead = evaluatePermission({
+      action: 'read',
+      resource: 'src/index.ts',
+      rules: DEFAULT_PERMISSIONS,
+      terminalPolicy: 'auto',
+      sessionAllowedKeys: new Set(),
+      isOutsideWorkspace: false,
+    });
+    assert.equal(insideRead.effect, 'allow');
+
+    // Outside workspace downgrades wildcard allow to ask
+    const outsideRead = evaluatePermission({
+      action: 'read',
+      resource: '/home/user/Downloads/notes.txt',
+      rules: DEFAULT_PERMISSIONS,
+      terminalPolicy: 'auto',
+      sessionAllowedKeys: new Set(),
+      isOutsideWorkspace: true,
+    });
+    assert.equal(outsideRead.effect, 'ask');
+    assert.equal(outsideRead.matchedRule, 'outside-workspace (read)');
+
+    const outsideEdit = evaluatePermission({
+      action: 'edit',
+      resource: '/home/user/Downloads/notes.txt',
+      rules: DEFAULT_PERMISSIONS,
+      terminalPolicy: 'turbo',
+      sessionAllowedKeys: new Set(),
+      isOutsideWorkspace: true,
+    });
+    assert.equal(outsideEdit.effect, 'ask');
+    assert.equal(outsideEdit.matchedRule, 'outside-workspace (edit)');
+
+    // Explicit deny still wins over outside-workspace ask
+    const outsideEnv = evaluatePermission({
+      action: 'read',
+      resource: '/home/user/other/.env',
+      rules: DEFAULT_PERMISSIONS,
+      terminalPolicy: 'auto',
+      sessionAllowedKeys: new Set(),
+      isOutsideWorkspace: true,
+    });
+    assert.equal(outsideEnv.effect, 'deny');
+
+    // Session-level approval allows subsequent external access to that resource
+    const sessionAllowed = evaluatePermission({
+      action: 'read',
+      resource: '/home/user/Downloads/notes.txt',
+      rules: DEFAULT_PERMISSIONS,
+      terminalPolicy: 'auto',
+      sessionAllowedKeys: new Set(['read:/home/user/Downloads/notes.txt']),
+      isOutsideWorkspace: true,
+    });
+    assert.equal(sessionAllowed.effect, 'allow');
+    assert.equal(sessionAllowed.matchedRule, 'session-allowed');
+
+    // Explicit non-wildcard allow rule permits external path without prompting
+    const explicitRuleAllow = evaluatePermission({
+      action: 'read',
+      resource: '/home/user/Downloads/notes.txt',
+      rules: [
+        ...DEFAULT_PERMISSIONS,
+        { id: 'allow-dl', action: 'read', resource: '/home/user/Downloads/**', effect: 'allow' },
+      ],
+      terminalPolicy: 'auto',
+      sessionAllowedKeys: new Set(),
+      isOutsideWorkspace: true,
+    });
+    assert.equal(explicitRuleAllow.effect, 'allow');
+  });
+});
+
 

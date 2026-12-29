@@ -57,6 +57,7 @@ import {
   flattenWorkspaceFiles,
   generateAgentsMdDraft,
   getWorkspaceOrientationSummary,
+  isPathOutsideWorkspace,
   listWorkspaceDirectory,
   listWorkspaceTree,
   patchWorkspaceFile,
@@ -4318,13 +4319,13 @@ export class AgentOrchestrator extends EventEmitter {
         function: {
           name: 'list_files',
           description:
-            'List subdirectories and files in the active workspace root or inside any specified subdirectory path.',
+            'List subdirectories and files in the active workspace root, a subdirectory, or an external directory path (~/... or absolute path, permission-gated).',
           parameters: {
             type: 'object',
             properties: {
               path: {
                 type: 'string',
-                description: 'Optional relative subdirectory path inside the workspace (defaults to workspace root ".")',
+                description: 'Optional directory path (workspace-relative, "~/...", or absolute path; defaults to workspace root ".")',
               },
               depth: {
                 type: 'number',
@@ -4339,7 +4340,7 @@ export class AgentOrchestrator extends EventEmitter {
         function: {
           name: 'find_files',
           description:
-            'Deeply find files anywhere in the workspace by glob pattern (e.g. "*.tsx", "**/mcp*") or filename/path substring.',
+            'Deeply find files in the workspace or an external directory (~/... or absolute path, permission-gated) by glob pattern (e.g. "*.tsx", "**/mcp*") or filename/path substring.',
           parameters: {
             type: 'object',
             properties: {
@@ -4349,7 +4350,7 @@ export class AgentOrchestrator extends EventEmitter {
               },
               path: {
                 type: 'string',
-                description: 'Optional subdirectory to restrict the search to',
+                description: 'Optional directory to search (workspace-relative, "~/...", or absolute path such as "~" or "~/Downloads")',
               },
               max_results: {
                 type: 'number',
@@ -4364,11 +4365,11 @@ export class AgentOrchestrator extends EventEmitter {
         function: {
           name: 'read_file',
           description:
-            'Read a workspace file with line numbers (supports optional start_line and end_line). Also visually inspects image files (.jpg, .jpeg, .png, .webp, .gif, .bmp) directly when vision is enabled.',
+            'Read a file with line numbers (supports optional start_line and end_line, workspace-relative or ~/.../absolute paths outside the workspace). Also visually inspects image files (.jpg, .jpeg, .png, .webp, .gif, .bmp) directly when vision is enabled.',
           parameters: {
             type: 'object',
             properties: {
-              path: { type: 'string', description: 'Relative file path inside the workspace' },
+              path: { type: 'string', description: 'File path (workspace-relative, "~/...", or absolute path outside the workspace)' },
               start_line: { type: 'number', description: 'Optional 1-indexed starting line number (text files only)' },
               end_line: { type: 'number', description: 'Optional 1-indexed ending line number (inclusive, text files only)' },
             },
@@ -4381,18 +4382,18 @@ export class AgentOrchestrator extends EventEmitter {
         function: {
           name: 'view_image',
           description:
-            'Visually inspect one or more image files (.jpg, .jpeg, .png, .webp, .gif, .bmp) inside the workspace. Loads the image(s) directly into your multimodal vision input so you can see photos, diagrams, UI screenshots, and text inside images without needing OCR.',
+            'Visually inspect one or more image files (.jpg, .jpeg, .png, .webp, .gif, .bmp) in the workspace or at an external path. Loads the image(s) directly into your multimodal vision input so you can see photos, diagrams, UI screenshots, and text inside images without needing OCR.',
           parameters: {
             type: 'object',
             properties: {
               path: {
                 type: 'string',
-                description: 'Relative path to a single image file inside the workspace',
+                description: 'Path to a single image file (workspace-relative, "~/...", or absolute path)',
               },
               paths: {
                 type: 'array',
                 items: { type: 'string' },
-                description: 'Optional list of up to 6 relative image file paths to inspect together in one turn',
+                description: 'Optional list of up to 6 image file paths to inspect together in one turn',
               },
             },
           },
@@ -4403,12 +4404,12 @@ export class AgentOrchestrator extends EventEmitter {
         function: {
           name: 'search_files',
           description:
-            'Deeply search text or regex patterns across the entire workspace (returns file:line:text matches). Supports optional subdirectory and glob filters.',
+            'Deeply search text or regex patterns across the workspace or an external directory (returns file:line:text matches). Supports optional directory path and glob filters.',
           parameters: {
             type: 'object',
             properties: {
-              query: { type: 'string', description: 'Text substring or regex pattern to search for across workspace files' },
-              path: { type: 'string', description: 'Optional subdirectory path to narrow the search' },
+              query: { type: 'string', description: 'Text substring or regex pattern to search for across files' },
+              path: { type: 'string', description: 'Optional directory or file path (workspace-relative, "~/...", or absolute path)' },
               glob: { type: 'string', description: 'Optional filename glob filter (for example "*.ts" or "*.py")' },
               regex: { type: 'boolean', description: 'Set true to force regex matching or false for literal matching' },
             },
@@ -4736,11 +4737,11 @@ export class AgentOrchestrator extends EventEmitter {
           function: {
             name: 'write_file',
             description:
-              'Create or overwrite a file on disk inside the active workspace. ALWAYS call write_file or patch_file to apply code changes directly to files instead of pasting code blocks into your chat response.',
+              'Create or overwrite a file on disk (workspace-relative or ~/.../absolute path outside the workspace, permission-gated). ALWAYS call write_file or patch_file to apply code changes directly to files instead of pasting code blocks into your chat response.',
             parameters: {
               type: 'object',
               properties: {
-                path: { type: 'string', description: 'Relative path inside the workspace' },
+                path: { type: 'string', description: 'File path (workspace-relative, "~/...", or absolute path)' },
                 content: { type: 'string', description: 'Full file contents to write' },
               },
               required: ['path', 'content'],
@@ -4752,11 +4753,11 @@ export class AgentOrchestrator extends EventEmitter {
           function: {
             name: 'patch_file',
             description:
-              'Edit an existing workspace file on disk by replacing an exact text snippet (omit "N: " line numbers from read_file). ALWAYS call patch_file directly instead of pasting updated code or diffs in chat.',
+              'Edit an existing file on disk by replacing an exact text snippet (omit "N: " line numbers from read_file; supports workspace-relative or ~/.../absolute paths, permission-gated). ALWAYS call patch_file directly instead of pasting updated code or diffs in chat.',
             parameters: {
               type: 'object',
               properties: {
-                path: { type: 'string', description: 'Relative path inside the workspace' },
+                path: { type: 'string', description: 'File path (workspace-relative, "~/...", or absolute path)' },
                 oldText: { type: 'string', description: 'Exact existing snippet to match (without line numbers)' },
                 newText: { type: 'string', description: 'Replacement text' },
               },
@@ -4922,10 +4923,10 @@ export class AgentOrchestrator extends EventEmitter {
             '## Real Computer & Tool Execution Contract (CRITICAL)',
             `- You are running LIVE on ${host.username}@${host.hostname} (${host.osName}, home ${host.homeDir}). Plain text in your reply NEVER runs commands or changes files.`,
             '- ACT FIRST via tools: do NOT narrate "Let me run..." and stop, do NOT paste bash snippets instead of calling `run_command`, and NEVER dump code blocks, diffs, or file contents into chat for the user to copy-paste when you can edit the file directly.',
-            '- EDIT FILES ON DISK: for every requested code or config change, call `patch_file` or `write_file` directly (or `run_command` for files outside the active workspace), then summarize concisely what you changed. Never ask the user to manually replace code in a file.',
+            '- EDIT FILES ON DISK: for every requested code or config change, call `patch_file` or `write_file` directly (supports workspace-relative paths as well as `~/...` or absolute paths outside the workspace, subject to approval), then summarize concisely what you changed. Never ask the user to manually replace code in a file.',
             '- NEVER claim you ran a command, checked a file/directory, moved/created/edited/deleted/installed something, or verified an output unless a tool call in this conversation actually executed and returned that output.',
             '- FOLLOW THROUGH end-to-end: chain multiple tool calls until the full task is actually done AND verified on the real machine (e.g., verify file moves with `ls`, edits with tests/diagnostics, services with status checks), then report only observed exit codes and outputs.',
-            `- Scope of tools: \`list_files\`, \`find_files\`, \`search_files\`, \`read_file\`, \`write_file\`, and \`patch_file\` operate inside Active Workspace (\`${workspacePath}\`). Use \`run_command\` (with optional \`cwd\`, e.g. \`~/Downloads\` or \`~/llamero\`) for anything outside the workspace, shell pipelines, git, moving/copying files, system services, or hardware inspection.`,
+            `- Scope of tools: \`list_files\`, \`find_files\`, \`search_files\`, \`read_file\`, \`view_image\`, \`write_file\`, and \`patch_file\` default to Active Workspace (\`${workspacePath}\`) and also accept \`~/...\` or absolute paths outside the workspace when needed (permission-gated). Use \`run_command\` (with optional \`cwd\`, e.g. \`~/Downloads\` or \`~/llamero\`) for shell pipelines, git, moving/copying files, system services, or hardware inspection.`,
             '- Shell rules: `run_command` is non-interactive (`/bin/bash -lc` with enriched PATH). Never run interactive TTY commands (`vim`, `less`, `top` without `-b -n1`, password-prompting `sudo`); use non-interactive flags (`--no-pager`, `-y`, `sudo -n` to check passwordless sudo).',
             '',
             '## Autonomous Decision-Making & Stop-When-Done Discipline',
@@ -7069,20 +7070,65 @@ export class AgentOrchestrator extends EventEmitter {
 
   private mapToolToPermission(
     resolved: ReturnType<AgentOrchestrator['resolveToolTarget']>,
-    args: Record<string, unknown>
-  ): { action: PermissionAction; resource: string } | null {
+    args: Record<string, unknown>,
+    workspacePath: string
+  ): { action: PermissionAction; resource: string; isOutsideWorkspace?: boolean } | null {
+    const checkPath = (rawTarget: string): { resource: string; outside: boolean } => {
+      const trimmed = rawTarget.trim();
+      if (!trimmed || trimmed === '.' || trimmed === './') {
+        return { resource: '*', outside: false };
+      }
+      if (isUploadedAttachmentRef(trimmed)) {
+        return { resource: trimmed, outside: false };
+      }
+      try {
+        const res = isPathOutsideWorkspace(workspacePath, trimmed);
+        return {
+          resource: res.resolvedPath || trimmed,
+          outside: res.outside,
+        };
+      } catch {
+        return { resource: trimmed, outside: false };
+      }
+    };
+
     const key = resolved.canonicalKey;
     if (key === 'read-file' || key === 'view-image') {
-      const firstPath =
-        Array.isArray(args.paths) && args.paths.length > 0
-          ? String(args.paths[0])
-          : String(args.path || args.file_path || args.image_path || '*');
-      return { action: 'read', resource: firstPath };
+      const candidatePaths: string[] = [];
+      if (Array.isArray(args.paths)) {
+        for (const p of args.paths) {
+          const s = String(p || '').trim();
+          if (s) candidatePaths.push(s);
+        }
+      }
+      const single = String(
+        args.path || args.file_path || args.image_path || args.filename || ''
+      ).trim();
+      if (single && !candidatePaths.includes(single)) {
+        candidatePaths.unshift(single);
+      }
+      if (candidatePaths.length === 0) {
+        return { action: 'read', resource: '*', isOutsideWorkspace: false };
+      }
+      const checked = candidatePaths.map(checkPath);
+      const firstOutside = checked.find((c) => c.outside);
+      if (firstOutside) {
+        return { action: 'read', resource: firstOutside.resource, isOutsideWorkspace: true };
+      }
+      return { action: 'read', resource: checked[0].resource, isOutsideWorkspace: false };
+    }
+    if (key === 'list-files' || key === 'find-files' || key === 'search-files') {
+      const subPath = String(
+        args.path || args.file_path || args.filename || args.dir || args.directory || '.'
+      ).trim();
+      const checked = checkPath(subPath);
+      return {
+        action: 'read',
+        resource: checked.resource,
+        isOutsideWorkspace: checked.outside,
+      };
     }
     if (
-      key === 'list-files' ||
-      key === 'find-files' ||
-      key === 'search-files' ||
       key === 'check-installed' ||
       key === 'manage-mcp' ||
       key === 'use-skill'
@@ -7090,7 +7136,16 @@ export class AgentOrchestrator extends EventEmitter {
       return { action: 'read', resource: '*' };
     }
     if (key === 'write-file' || key === 'patch-file') {
-      return { action: 'edit', resource: String(args.path || args.file_path || '*') };
+      const target = String(args.path || args.file_path || args.filename || '').trim();
+      if (!target) {
+        return { action: 'edit', resource: '*', isOutsideWorkspace: false };
+      }
+      const checked = checkPath(target);
+      return {
+        action: 'edit',
+        resource: checked.resource,
+        isOutsideWorkspace: checked.outside,
+      };
     }
     if (key === 'run-command') {
       return { action: 'shell', resource: String(args.command || args.cmd || args.script || '*') };
@@ -7179,7 +7234,7 @@ export class AgentOrchestrator extends EventEmitter {
       }
     }
 
-    const permTarget = this.mapToolToPermission(resolved, args);
+    const permTarget = this.mapToolToPermission(resolved, args, session.workspacePath);
     if (permTarget) {
       const sessionAllowed = this.sessionAllowedPermissions.get(session.id) || new Set<string>();
       const verdict = evaluatePermission({
@@ -7188,6 +7243,7 @@ export class AgentOrchestrator extends EventEmitter {
         rules: this.config.permissions,
         terminalPolicy: this.config.terminalPolicy,
         sessionAllowedKeys: sessionAllowed,
+        isOutsideWorkspace: permTarget.isOutsideWorkspace,
       });
 
       rec.matchedRule = verdict.matchedRule;
@@ -7274,6 +7330,7 @@ export class AgentOrchestrator extends EventEmitter {
         const listed = listWorkspaceDirectory(session.workspacePath, {
           subPath: filePathArg || '.',
           depth: Number.isFinite(depthNum) ? depthNum : undefined,
+          allowOutsideWorkspace: true,
         });
         const body = listed.entries.map((e) => e.path).join('\n');
         const footer = listed.truncated
@@ -7293,6 +7350,7 @@ export class AgentOrchestrator extends EventEmitter {
           pattern,
           subPath,
           maxResults,
+          allowOutsideWorkspace: true,
         });
         if (found.matches.length === 0) {
           rec.output = `No files matched "${pattern || '*'}" under "${found.baseRelative}" (scanned ${found.scannedFiles} files).`;
@@ -7318,7 +7376,7 @@ export class AgentOrchestrator extends EventEmitter {
           rawPaths.unshift(singlePath);
         }
         if (rawPaths.length === 0) {
-          throw new Error('view_image requires "path" (string) or "paths" (array of relative image paths).');
+          throw new Error('view_image requires "path" (string) or "paths" (array of image paths).');
         }
 
         const targetPaths = rawPaths.slice(0, 6);
@@ -7334,7 +7392,11 @@ export class AgentOrchestrator extends EventEmitter {
         const errors: string[] = [];
         for (const p of targetPaths) {
           try {
-            loaded.push(loadWorkspaceImageForVision(session.workspacePath, p));
+            loaded.push(
+              loadWorkspaceImageForVision(session.workspacePath, p, {
+                allowOutsideWorkspace: true,
+              })
+            );
           } catch (imgErr) {
             errors.push(`${p}: ${imgErr instanceof Error ? imgErr.message : String(imgErr)}`);
           }
@@ -7391,6 +7453,7 @@ export class AgentOrchestrator extends EventEmitter {
           : readWorkspaceFile(session.workspacePath, filePathArg, {
               startLine: Number.isFinite(startLine) ? startLine : undefined,
               endLine: Number.isFinite(endLine) ? endLine : undefined,
+              allowOutsideWorkspace: true,
             });
         const maxOutputChars = 24000;
         const lines = read.content.split('\n');
@@ -7425,6 +7488,7 @@ export class AgentOrchestrator extends EventEmitter {
           glob,
           regex,
           maxMatches: 80,
+          allowOutsideWorkspace: true,
         });
         rec.output =
           hits.length > 0
@@ -7550,7 +7614,8 @@ export class AgentOrchestrator extends EventEmitter {
         const res = writeWorkspaceFile(
           session.workspacePath,
           filePathArg,
-          rawContent
+          rawContent,
+          { allowOutsideWorkspace: true }
         );
         if (!session.touchedFiles.includes(res.relativePath)) {
           session.touchedFiles.push(res.relativePath);
@@ -7570,7 +7635,9 @@ export class AgentOrchestrator extends EventEmitter {
         const newStr = String(
           args.newText ?? args.new_text ?? args.new_string ?? args.replace ?? args.replacement ?? ''
         );
-        const res = patchWorkspaceFile(session.workspacePath, filePathArg, oldStr, newStr);
+        const res = patchWorkspaceFile(session.workspacePath, filePathArg, oldStr, newStr, {
+          allowOutsideWorkspace: true,
+        });
         if (!session.touchedFiles.includes(res.relativePath)) {
           session.touchedFiles.push(res.relativePath);
         }

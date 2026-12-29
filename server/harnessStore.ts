@@ -723,19 +723,22 @@ export function evaluatePermission(params: {
   rules: PermissionRule[];
   terminalPolicy: TerminalPolicy;
   sessionAllowedKeys: Set<string>;
+  isOutsideWorkspace?: boolean;
 }): { effect: PermissionEffect; matchedRule: string } {
-  const { action, resource, rules, terminalPolicy, sessionAllowedKeys } = params;
+  const { action, resource, rules, terminalPolicy, sessionAllowedKeys, isOutsideWorkspace } = params;
   const normalized = resource.trim();
 
   // Last matching Llamero rule wins
   let effect: PermissionEffect = action === 'read' ? 'allow' : 'ask';
   let matchedRule = 'default';
+  let matchedRuleResource = '*';
 
   for (const rule of rules) {
     if (rule.action !== action) continue;
     if (globMatches(rule.resource, normalized)) {
       effect = rule.effect;
       matchedRule = `${rule.action}:${rule.resource} -> ${rule.effect}`;
+      matchedRuleResource = rule.resource;
     }
   }
 
@@ -750,6 +753,17 @@ export function evaluatePermission(params: {
     sessionAllowedKeys.has(`${action}:${normalized}`)
   ) {
     return { effect: 'allow', matchedRule: 'session-allowed' };
+  }
+
+  // External / outside-workspace file access requires explicit approval unless
+  // an explicit non-wildcard rule (or session override) allowed it.
+  if (
+    isOutsideWorkspace &&
+    (action === 'read' || action === 'edit') &&
+    effect === 'allow' &&
+    matchedRuleResource.trim() === '*'
+  ) {
+    return { effect: 'ask', matchedRule: `outside-workspace (${action})` };
   }
 
   // Llamero Terminal Execution Policy modulation

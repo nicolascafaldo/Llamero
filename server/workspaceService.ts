@@ -822,7 +822,7 @@ export function searchWorkspaceText(
         maxBuffer: 2 * 1024 * 1024,
       });
       if ((res.status === 0 || res.status === 1) && !res.error) {
-        const lines = (res.stdout || '').split('\n').filter(Boolean);
+        const lines = (res.stdout || '').replace(/\r\n/g, '\n').split('\n').filter(Boolean);
         const hits: Array<{ file: string; line: number; text: string }> = [];
         for (const line of lines) {
           if (hits.length >= maxMatches) break;
