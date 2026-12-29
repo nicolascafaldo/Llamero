@@ -58,6 +58,23 @@ export function resolveModelParallelSlots(params: {
   return Math.max(1, Math.min(32, Math.floor(raw)));
 }
 
+function computeAutoCompactThreshold(
+  maxTokens: number,
+  minReserve: number,
+  maxReserve: number
+): number {
+  const clampedMinReserve = Math.min(minReserve, Math.floor(maxTokens * 0.25));
+  const outputReserve = Math.min(
+    maxReserve,
+    Math.max(clampedMinReserve, Math.floor(maxTokens * 0.15))
+  );
+  const rawThreshold = Math.min(
+    Math.floor(maxTokens * AUTO_COMPACT_CONTEXT_RATIO),
+    maxTokens - outputReserve
+  );
+  return Math.max(128, rawThreshold);
+}
+
 export function resolveContextBudget(params: {
   autoCompactEnabled: boolean;
   isRemote: boolean;
@@ -74,14 +91,7 @@ export function resolveContextBudget(params: {
   if (isRemote) {
     const maxContextTokens =
       params.remoteCtxSize && params.remoteCtxSize > 0 ? params.remoteCtxSize : 128000;
-    const outputReserve = Math.min(16384, Math.max(2048, Math.floor(maxContextTokens * 0.15)));
-    const autoCompactThresholdTokens = Math.max(
-      1024,
-      Math.min(
-        Math.floor(maxContextTokens * AUTO_COMPACT_CONTEXT_RATIO),
-        maxContextTokens - outputReserve
-      )
-    );
+    const autoCompactThresholdTokens = computeAutoCompactThreshold(maxContextTokens, 2048, 16384);
     return {
       maxContextTokens,
       baseModelContextTokens: maxContextTokens,
@@ -110,7 +120,7 @@ export function resolveContextBudget(params: {
   if (explicitCtx !== null) {
     const configuredPerSlot =
       parallelSlots > 1
-        ? Math.max(1024, Math.floor(explicitCtx / parallelSlots))
+        ? Math.min(explicitCtx, Math.max(256, Math.floor(explicitCtx / parallelSlots)))
         : explicitCtx;
     const effectiveMax =
       detected.runtimeCtxSize &&
@@ -118,14 +128,7 @@ export function resolveContextBudget(params: {
       detected.runtimeCtxSize < configuredPerSlot
         ? detected.runtimeCtxSize
         : configuredPerSlot;
-    const outputReserve = Math.min(8192, Math.max(1024, Math.floor(effectiveMax * 0.15)));
-    const autoCompactThresholdTokens = Math.max(
-      1024,
-      Math.min(
-        Math.floor(effectiveMax * AUTO_COMPACT_CONTEXT_RATIO),
-        effectiveMax - outputReserve
-      )
-    );
+    const autoCompactThresholdTokens = computeAutoCompactThreshold(effectiveMax, 1024, 8192);
     return {
       maxContextTokens: effectiveMax,
       baseModelContextTokens: detected.baseModelCtxSize,
@@ -143,7 +146,10 @@ export function resolveContextBudget(params: {
   const rawBasePerSlot =
     detected.baseModelCtxSize && detected.baseModelCtxSize >= 256
       ? parallelSlots > 1
-        ? Math.max(1024, Math.floor(detected.baseModelCtxSize / parallelSlots))
+        ? Math.min(
+            detected.baseModelCtxSize,
+            Math.max(256, Math.floor(detected.baseModelCtxSize / parallelSlots))
+          )
         : detected.baseModelCtxSize
       : null;
   const detectedBase = detected.baseModelCtxSize || detected.runtimeCtxSize || null;
@@ -155,12 +161,7 @@ export function resolveContextBudget(params: {
       : DEFAULT_BASE_CONTEXT_FALLBACK;
   const source: ContextSourceKind =
     hasProbedRuntime || rawBasePerSlot !== null ? 'base_model' : 'fallback';
-  const outputReserve = Math.min(8192, Math.max(1024, Math.floor(maxContextTokens * 0.15)));
-  const rawThreshold = Math.min(
-    Math.floor(maxContextTokens * AUTO_COMPACT_CONTEXT_RATIO),
-    maxContextTokens - outputReserve
-  );
-  const autoCompactThresholdTokens = Math.max(1024, rawThreshold);
+  const autoCompactThresholdTokens = computeAutoCompactThreshold(maxContextTokens, 1024, 8192);
 
   return {
     maxContextTokens,

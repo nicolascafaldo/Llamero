@@ -753,10 +753,13 @@ export class McpManager extends EventEmitter {
     headers: Record<string, string>,
     method: string,
     params: Record<string, unknown>,
-    timeoutMs = 15000
+    timeoutMs = 15000,
+    signal?: AbortSignal
   ): Promise<unknown> {
     const id = this.httpNextId++;
     const sessionId = this.httpSessions.get(url);
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
     let res: Response;
     try {
       res = await fetch(url, {
@@ -768,7 +771,7 @@ export class McpManager extends EventEmitter {
           ...headers,
         },
         body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: combinedSignal,
       });
     } catch (err) {
       const cause = (err as { cause?: { code?: string; message?: string } })?.cause;
@@ -971,7 +974,8 @@ export class McpManager extends EventEmitter {
             await this.buildHttpHeaders(cfg),
             'tools/call',
             { name: wireName, arguments: args },
-            execTimeout
+            execTimeout,
+            signal
           );
 
     const result = signal

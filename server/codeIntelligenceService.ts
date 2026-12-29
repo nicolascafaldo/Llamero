@@ -170,7 +170,7 @@ export function generateRepoMap(
   const targetDir = options?.subPath
     ? path.resolve(root, options.subPath)
     : root;
-  if (!targetDir.startsWith(root)) {
+  if (targetDir !== root && !targetDir.startsWith(root + path.sep)) {
     throw new Error('subPath escapes workspace root.');
   }
   if (!fs.existsSync(targetDir)) {
@@ -218,10 +218,17 @@ export function findSymbolInWorkspace(
   if (!needle) throw new Error('find_symbol requires a non-empty symbol name.');
   const root = path.resolve(workspacePath);
   const targetDir = options?.subPath ? path.resolve(root, options.subPath) : root;
-  if (!targetDir.startsWith(root)) throw new Error('subPath escapes workspace root.');
+  if (targetDir !== root && !targetDir.startsWith(root + path.sep)) {
+    throw new Error('subPath escapes workspace root.');
+  }
+  if (!fs.existsSync(targetDir)) {
+    throw new Error(`Path not found: ${options?.subPath || workspacePath}`);
+  }
 
   const maxResults = Math.max(1, Math.min(60, options?.maxResults ?? 25));
-  const files = walkSourceFiles(root, targetDir, 400);
+  const files = fs.statSync(targetDir).isFile()
+    ? [targetDir]
+    : walkSourceFiles(root, targetDir, 400);
   const defs: string[] = [];
   for (const f of files) {
     const rel = path.relative(root, f);
@@ -240,6 +247,7 @@ export function findSymbolInWorkspace(
       rgBin,
       [
         '-n',
+        '--with-filename',
         '--word-regexp',
         '--no-heading',
         '--glob',
@@ -360,7 +368,9 @@ export function runWorkspaceDiagnostics(
   // Single-file fast check if subPath is a file
   if (options?.subPath) {
     const full = path.resolve(root, options.subPath);
-    if (!full.startsWith(root)) throw new Error('subPath escapes workspace root.');
+    if (full !== root && !full.startsWith(root + path.sep)) {
+      throw new Error('subPath escapes workspace root.');
+    }
     if (fs.existsSync(full) && fs.statSync(full).isFile()) {
       const quick = runQuickFileSyntaxCheck(root, options.subPath);
       if (quick) return quick;

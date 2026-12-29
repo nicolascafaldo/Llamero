@@ -253,6 +253,7 @@ export function isValidComputeBackend(value: unknown): value is ComputeBackendId
 export class BackendBuilder extends EventEmitter {
   private state: BackendBuildState;
   private activeChild: ReturnType<typeof spawn> | null = null;
+  private cancelled = false;
 
   constructor(initialLlamaBin: string, preferredBackend?: ComputeBackendId) {
     super();
@@ -392,6 +393,7 @@ export class BackendBuilder extends EventEmitter {
     const buildDir = path.join(sourceDir, `build-${params.targetBackend}`);
     const binName = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server';
 
+    this.cancelled = false;
     this.state = {
       ...this.state,
       status: 'running',
@@ -507,14 +509,20 @@ export class BackendBuilder extends EventEmitter {
       this.emit('update', this.getState());
       return this.getState();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Backend build failed.';
+      const msg = this.cancelled
+        ? 'Backend build cancelled by user.'
+        : err instanceof Error
+          ? err.message
+          : 'Backend build failed.';
       this.state = {
         ...this.state,
         status: 'failed',
         completedAt: Date.now(),
         error: msg,
       };
-      this.appendLog(`[llamero:error] ${msg}`);
+      if (!this.cancelled) {
+        this.appendLog(`[llamero:error] ${msg}`);
+      }
       this.emit('update', this.getState());
       return this.getState();
     }
@@ -522,6 +530,7 @@ export class BackendBuilder extends EventEmitter {
 
   public cancelBuild(): void {
     if (this.activeChild && !this.activeChild.killed) {
+      this.cancelled = true;
       this.activeChild.kill('SIGTERM');
       this.activeChild = null;
       this.state.status = 'failed';

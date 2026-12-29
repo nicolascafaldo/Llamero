@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Search,
   Download,
@@ -88,29 +88,37 @@ export function HuggingFaceView({
   const [pullChoice, setPullChoice] = useState<PullChoice>('download');
   const [useHfCli, setUseHfCli] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const searchSeqRef = useRef(0);
+  const inspectSeqRef = useRef(0);
 
   const runSearch = async (q: string, s: 'downloads' | 'likes' | 'lastModified') => {
+    const seq = ++searchSeqRef.current;
     setSearching(true);
     setSearchError(null);
     try {
       const params = new URLSearchParams({ q, sort: s });
       const res = await fetch(`/api/hf/search?${params.toString()}`);
       const data = await res.json();
+      if (seq !== searchSeqRef.current) return;
       if (!res.ok) throw new Error(data.error || 'Search failed');
       setResults(data.models || []);
       if (data.models?.length > 0 && !selectedRepo) {
         void inspectRepo(data.models[0].id);
       }
     } catch (err) {
+      if (seq !== searchSeqRef.current) return;
       setSearchError(err instanceof Error ? err.message : 'Failed to query Hugging Face Hub.');
     } finally {
-      setSearching(false);
+      if (seq === searchSeqRef.current) {
+        setSearching(false);
+      }
     }
   };
 
   const inspectRepo = async (repoId: string) => {
     const cleaned = repoId.trim();
     if (!cleaned) return;
+    const seq = ++inspectSeqRef.current;
     setSelectedRepo(cleaned);
     setLoadingFiles(true);
     setFilesError(null);
@@ -118,13 +126,17 @@ export function HuggingFaceView({
     try {
       const res = await fetch(`/api/hf/files?repo=${encodeURIComponent(cleaned)}`);
       const data = await res.json();
+      if (seq !== inspectSeqRef.current) return;
       if (!res.ok) throw new Error(data.error || 'Could not inspect repo files');
       const nextFiles = (data.files || []) as HfFileWithAlias[];
       setFiles(nextFiles);
     } catch (err) {
+      if (seq !== inspectSeqRef.current) return;
       setFilesError(err instanceof Error ? err.message : 'Could not load GGUF files.');
     } finally {
-      setLoadingFiles(false);
+      if (seq === inspectSeqRef.current) {
+        setLoadingFiles(false);
+      }
     }
   };
 

@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { LLAMERO_APP_ROOT, resolveAppPath, resolveModelsDir } from '../../server/appRoot.ts';
+import {
+  detectLlameroAppRoot,
+  LLAMERO_APP_ROOT,
+  resolveAppPath,
+  resolveModelsDir,
+} from '../../server/appRoot.ts';
 import { CONFIG_FILE_PATH, resolveLocalModelPath } from '../../server/configStore.ts';
 
 test('models.yaml and relative modelsDir stay anchored to LLAMERO_APP_ROOT regardless of cwd', () => {
@@ -26,4 +31,15 @@ test('models.yaml and relative modelsDir stay anchored to LLAMERO_APP_ROOT regar
 test('resolveModelsDir expands ~/ and preserves absolute paths', () => {
   assert.equal(resolveModelsDir('~/gguf-models'), path.join(os.homedir(), 'gguf-models'));
   assert.equal(resolveModelsDir('/mnt/nvme/models'), path.resolve('/mnt/nvme/models'));
+});
+
+test('detectLlameroAppRoot honors LLAMERO_APP_DIR environment override', () => {
+  const prev = process.env.LLAMERO_APP_DIR;
+  try {
+    process.env.LLAMERO_APP_DIR = '~/custom-llamero-root';
+    assert.equal(detectLlameroAppRoot(), path.resolve(os.homedir(), 'custom-llamero-root'));
+  } finally {
+    if (prev === undefined) delete process.env.LLAMERO_APP_DIR;
+    else process.env.LLAMERO_APP_DIR = prev;
+  }
 });

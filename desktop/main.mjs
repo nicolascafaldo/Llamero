@@ -358,7 +358,11 @@ async function createDesktopWindow(port) {
     }
   });
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    if (!targetUrl.startsWith(localOrigin)) {
+    try {
+      if (new URL(targetUrl).origin !== localOrigin) {
+        event.preventDefault();
+      }
+    } catch {
       event.preventDefault();
     }
   });
@@ -519,8 +523,8 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  stopLocalDaemon();
   if (process.platform !== 'darwin') {
+    stopLocalDaemon();
     app.quit();
   }
 });

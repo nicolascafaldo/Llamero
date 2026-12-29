@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Terms of Service — Llamero</title>
+    <meta name="description" content="Terms of Service for Llamero local software, standalone releases, documentation, and downloads portal." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg-canvas: #101215;
+        --bg-surface: #171a1f;
+        --border-subtle: #272c35;
+        --text-primary: #f8fafc;
+        --text-secondary: #cbd5e1;
+        --text-muted: #8b95a5;
+        --accent: #e63946;
+        --accent-hover: #cf2e3b;
+        --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+        --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+        --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      *, *::before, *::after { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg-canvas);
+        color: var(--text-primary);
+        font-family: var(--font-sans);
+        font-size: 15px;
+        line-height: 1.7;
+        letter-spacing: 0.01em;
+      }
+      a { color: inherit; text-decoration: none; }
+      .container { width: 100%; max-width: 860px; margin: 0 auto; padding: 0 24px; }
+      header.topbar {
+        position: sticky;
+        top: 0;
+        z-index: 40;
+        background: rgba(16, 18, 21, 0.94);
+        backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--border-subtle);
+      }
+      .topbar-inner {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 0 24px;
+        height: 60px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 32px;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: 18px;
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+      .nav-links { display: flex; gap: 28px; font-size: 14px; font-weight: 500; }
+      .nav-links a {
+        color: var(--text-muted);
+        white-space: nowrap;
+        padding: 4px 0;
+        border-bottom: 2px solid transparent;
+      }
+      .nav-links a:hover, .nav-links a.active { color: var(--text-primary); }
+      .nav-links a.active { border-bottom-color: var(--accent); }
+      .btn-primary {
+        padding: 9px 18px;
+        min-height: 40px;
+        display: inline-flex;
+        align-items: center;
+        background: var(--accent);
+        color: #fff;
+        font-size: 14px;
+        font-weight: 600;
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+      .btn-primary:hover { background: var(--accent-hover); }
+      main { padding: 64px 0 96px; }
+      .meta-line { font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); }
+      h1, h2 { font-family: var(--font-display); letter-spacing: -0.025em; text-wrap: balance; }
+      h1 { font-size: clamp(2rem, 3.6vw, 3rem); margin: 12px 0 14px; }
+      h2 {
+        font-size: 20px;
+        margin: 36px 0 10px;
+        padding-top: 24px;
+        border-top: 1px solid var(--border-subtle);
+      }
+      p, li { color: var(--text-secondary); }
+      ul { padding-left: 20px; }
+      li + li { margin-top: 6px; }
+      code { font-family: var(--font-mono); font-size: 13px; color: var(--text-primary); }
+      footer {
+        border-top: 1px solid var(--border-subtle);
+        padding: 32px 0;
+        color: var(--text-muted);
+        font-size: 13px;
+      }
+      .footer-inner {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 0 24px;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 16px;
+      }
+      .footer-links { display: flex; flex-wrap: wrap; gap: 20px; }
+      .footer-links a:hover { color: var(--text-primary); }
+      @media (max-width: 920px) { .nav-links { display: none; } }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="./index.html">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="20" height="20" stroke="#E63946" stroke-width="2" />
+            <path d="M7 17V7h3v7h7v3H7Z" fill="#F8FAFC" />
+          </svg>
+          <span>Llamero</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="./index.html">Overview</a>
+          <a href="./downloads.html">Downloads</a>
+          <a href="https://github.com/nicolascafaldo/llamero#documentation--legal">Docs</a>
+          <a href="./license.html">License</a>
+          <a href="./tos.html" class="active">Terms</a>
+        </nav>
+        <a class="btn-primary" href="./downloads.html">Download Release</a>
+      </div>
+    </header>
+
+    <main>
+      <div class="container">
+        <div class="meta-line">Legal / Terms of Service / Effective December 2026</div>
+        <h1>Terms of Service</h1>
+        <p>
+          By downloading, installing, compiling, running, or accessing Llamero, its release bundles
+          (<code>llamero.zip</code>), setup scripts (<code>setup-fedora45.sh</code>), documentation,
+          or project websites, you agree to these Terms of Service.
+        </p>
+
+        <h2>1. Open-Source License</h2>
+        <p>
+          The Llamero source code and bundled extensions are licensed under the
+          <a href="./license.html" style="color: var(--text-primary); text-decoration: underline">Apache License, Version 2.0</a>.
+          Nothing in these Terms limits or supersedes any rights granted to you under the Apache
+          License 2.0.
+        </p>
+
+        <h2>2. Local-First Operation &amp; Zero Telemetry</h2>
+        <ul>
+          <li>Llamero runs locally on your hardware with zero telemetry, analytics, or crash uploads.</li>
+          <li>No account is required to download or run Llamero locally.</li>
+          <li>Outbound network requests happen only when explicitly initiated by you (Hugging Face pulls, <code>llamero-store</code> index fetches, optional remote OAuth/MCP servers, or manually enabled network exposure).</li>
+        </ul>
+
+        <h2>3. Third-Party Model Weights</h2>
+        <p>
+          Llamero does not distribute third-party model weights. You are solely responsible for
+          complying with each model's license and acceptable-use terms and for independently
+          validating all model outputs before acting on them.
+        </p>
+
+        <h2>4. Coding Agent, Tool Execution &amp; Safety</h2>
+        <ul>
+          <li>You are responsible for configuring permission policies, <code>PreToolUse</code> hooks, and reviewing tool approvals prior to executing filesystem, shell, git, network, cloud, CAD, or hardware actions.</li>
+          <li>Shadow git checkpoints aid recovery but do not replace version control or off-machine backups.</li>
+          <li>Do not rely on unverified model outputs in safety-critical environments where failure could cause physical harm or major loss.</li>
+        </ul>
+
+        <h2>5. Community Extensions (<code>llamero-store</code>)</h2>
+        <p>
+          Pre-install SHA-256 verification, zip-slip checks, and static security auditing help
+          surface risk before installation but cannot guarantee that third-party packages are free
+          of defects or malicious behavior. Review package sources before enabling third-party MCP
+          servers or executable tools.
+        </p>
+
+        <h2>6. Disclaimer of Warranty &amp; Limitation of Liability</h2>
+        <p>
+          THE SOFTWARE, SCRIPTS, EXTENSIONS, DOCUMENTATION, AND WEBSITES ARE PROVIDED "AS IS" AND
+          "AS AVAILABLE", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. TO THE MAXIMUM EXTENT
+          PERMITTED BY LAW, THE LLAMERO AUTHORS AND CONTRIBUTORS SHALL NOT BE LIABLE FOR ANY
+          DIRECT, INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, OR EXEMPLARY DAMAGES ARISING FROM
+          USE OF OR INABILITY TO USE THE SOFTWARE.
+        </p>
+
+        <h2>7. Contact</h2>
+        <p>
+          For licensing, legal, or security inquiries, please see
+          <a href="https://github.com/nicolascafaldo/llamero/blob/main/SECURITY.md" style="color: var(--text-primary); text-decoration: underline">SECURITY.md</a>
+          or open an issue on GitHub.
+        </p>
+      </div>
+    </main>
+
+    <footer>
+      <div class="footer-inner">
+        <div>Copyright 2026 Llamero Contributors · Licensed under Apache License 2.0</div>
+        <div class="footer-links">
+          <a href="./index.html">Overview</a>
+          <a href="./downloads.html">Downloads</a>
+          <a href="./license.html">License</a>
+          <a href="./tos.html">Terms of Service</a>
+          <a href="https://github.com/nicolascafaldo/llamero">GitHub</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

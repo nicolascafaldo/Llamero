@@ -195,20 +195,30 @@ export function WebServerControlCard({ onToast }: WebServerControlCardProps) {
               {copied ? <Check className="h-3 w-3 text-status-ok" /> : <Copy className="h-3 w-3" />}
               {copied ? 'Copied' : 'Copy'}
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (window.llamadDesktop?.openExternal && status.url) {
-                  void window.llamadDesktop.openExternal(status.url);
-                } else if (status.url) {
-                  window.open(status.url, '_blank', 'noopener,noreferrer');
-                }
-              }}
-              className="inline-flex items-center gap-1 rounded-sm border border-border-subtle px-2 py-0.5 text-[10px] text-ink-secondary hover:border-accent hover:text-ink cursor-pointer"
-            >
-              <ExternalLink className="h-3 w-3" />
-              Open
-            </button>
+            {window.llamadDesktop?.openExternal ? (
+              <button
+                type="button"
+                onClick={() => {
+                  if (status.url) {
+                    void window.llamadDesktop?.openExternal?.(status.url);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-sm border border-border-subtle px-2 py-0.5 text-[10px] text-ink-secondary hover:border-accent hover:text-ink cursor-pointer"
+              >
+                <ExternalLink className="h-3 w-3" />
+                Open
+              </button>
+            ) : (
+              <a
+                href={status.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 rounded-sm border border-border-subtle px-2 py-0.5 text-[10px] text-ink-secondary hover:border-accent hover:text-ink cursor-pointer"
+              >
+                <ExternalLink className="h-3 w-3" />
+                Open
+              </a>
+            )}
           </div>
         </div>
       )}

@@ -1,10 +1,15 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import {
   compareAlphaNum,
   normalizeUniversalName,
+  normalizeWorkspaceKey,
+  toSchemaToolName,
   type AgentMessage,
   type AgentMode,
   type AgentProfile,
@@ -52,6 +57,7 @@ import {
   flattenWorkspaceFiles,
   generateAgentsMdDraft,
   getWorkspaceOrientationSummary,
+  isPathOutsideWorkspace,
   listWorkspaceDirectory,
   listWorkspaceTree,
   patchWorkspaceFile,
@@ -83,6 +89,17 @@ import {
   runWorkspaceDiagnostics,
 } from './codeIntelligenceService.ts';
 import { runLifecycleHooks } from './hooksService.ts';
+import { detectModelCapabilities } from '../shared/modelCapabilities.ts';
+import {
+  deleteSessionAttachments,
+  formatAttachmentDisplayName,
+  formatLoadedImageSummary,
+  isImageFilePath,
+  isUploadedAttachmentRef,
+  loadWorkspaceImageForVision,
+  readAttachmentTextFile,
+  type LoadedVisionImage,
+} from './visionService.ts';
 
 /**
  * Resolves total prompt tokens for a turn, including KV-cached prefix tokens.
@@ -298,6 +315,7 @@ function buildTextToolPromptFallback(tools: BuiltinToolSpec[]): string {
     '\n## Text Tool-Calling Fallback',
     'Native JSON tool calling was unavailable for this model template. When you need to call a tool, output a tag block using exact JSON:',
     '<tool_call>{"name": "tool_name", "arguments": {"arg": "value"}}</tool_call>',
+    'NEVER paste code blocks or shell commands into chat instead of calling patch_file, write_file, or run_command.',
     'Wait for the tool result before continuing. Available tools:',
     listed,
   ].join('\n');
@@ -592,12 +610,76 @@ function estimateTokens(messages: AgentMessage[]): number {
   return total;
 }
 
-function estimatePayloadTokens(payload: unknown): number {
+function estimateNodeTokens(node: unknown): number {
+  if (node === null || node === undefined) return 0;
+  if (typeof node === 'string') {
+    if (node.startsWith('data:image/')) {
+      return 768;
+    }
+    return estimateTextTokens(node);
+  }
+  if (typeof node === 'number' || typeof node === 'boolean') return 1;
+  if (Array.isArray(node)) {
+    let sum = 0;
+    for (const item of node) {
+      sum += estimateNodeTokens(item);
+    }
+    return sum;
+  }
+  if (typeof node === 'object') {
+    const rec = node as Record<string, unknown>;
+    if (rec.type === 'image_url') {
+      return 768;
+    }
+    let sum = 2;
+    for (const [k, v] of Object.entries(rec)) {
+      sum += estimateTextTokens(k) + estimateNodeTokens(v);
+    }
+    return sum;
+  }
+  return 0;
+}
+
+export function estimatePayloadTokens(payload: unknown): number {
   try {
-    return estimateTextTokens(JSON.stringify(payload));
+    return estimateNodeTokens(payload);
   } catch {
     return 0;
   }
+}
+
+export function isVisionUnsupportedError(errText: string): boolean {
+  return /image input is not supported|does not support image|vision (?:is )?not (?:enabled|supported)|no mmproj|mmproj.*(?:missing|required|not loaded)|multimodal.*not (?:enabled|supported)|image_url.*not supported|cannot process image|mtmd.*not|clip.*not (?:loaded|initialized)|media.*not supported/i.test(
+    errText
+  );
+}
+
+function stripImagesFromConversation(
+  conversation: Array<Record<string, unknown>>,
+  note?: string
+): Array<Record<string, unknown>> {
+  const replacementNote =
+    note ||
+    '[Image attachment omitted: the active llama-server instance does not have vision/mmproj enabled.]';
+  return conversation.map((msg) => {
+    if (!Array.isArray(msg.content)) return msg;
+    const textParts: string[] = [];
+    let strippedCount = 0;
+    for (const part of msg.content as Array<Record<string, unknown>>) {
+      if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+        textParts.push(part.text);
+      } else if (part?.type === 'image_url') {
+        strippedCount += 1;
+      }
+    }
+    if (strippedCount > 0) {
+      textParts.push(replacementNote);
+    }
+    return {
+      ...msg,
+      content: textParts.join('\n\n') || replacementNote,
+    };
+  });
 }
 
 export function isContextOverflowError(errText: string): boolean {
@@ -652,13 +734,37 @@ export function capToolOutputForContext(
   ].join('');
 }
 
+function resolveShellCommandCwd(workspacePath: string, explicitCwd?: string): string {
+  const wsRoot = resolveWorkspaceRoot(workspacePath);
+  const raw = typeof explicitCwd === 'string' ? explicitCwd.trim() : '';
+  if (!raw || raw === '.') return wsRoot;
+  if (raw === '~') return os.homedir();
+  if (raw.startsWith('~/')) return path.resolve(os.homedir(), raw.slice(2));
+  if (path.isAbsolute(raw)) return path.resolve(raw);
+  return path.resolve(wsRoot, raw);
+}
+
 function runWorkspaceShellCommand(
   workspacePath: string,
   command: string,
   timeoutMs = 120_000,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  explicitCwd?: string
 ): Promise<{ exitCode: number; output: string }> {
-  const cwd = resolveWorkspaceRoot(workspacePath);
+  const trimmedCmd = String(command || '').trim();
+  if (!trimmedCmd) {
+    return Promise.resolve({
+      exitCode: 2,
+      output: 'Error: run_command requires a non-empty shell command string.',
+    });
+  }
+  const cwd = resolveShellCommandCwd(workspacePath, explicitCwd);
+  if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+    return Promise.resolve({
+      exitCode: 1,
+      output: `Error: working directory does not exist: ${cwd}`,
+    });
+  }
   const env = getEnrichedEnv();
   if (signal?.aborted) {
     return Promise.resolve({ exitCode: 130, output: '[Cancelled before execution]' });
@@ -667,7 +773,9 @@ function runWorkspaceShellCommand(
   const hardCeilingMs = Math.max(idleLimitMs, 600_000);
   return new Promise((resolve) => {
     const isPosix = process.platform !== 'win32';
-    const child = spawn('/bin/bash', ['-lc', command], {
+    const shellBin = fs.existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh';
+    const shellArgs = shellBin.endsWith('bash') ? ['-lc', trimmedCmd] : ['-c', trimmedCmd];
+    const child = spawn(shellBin, shellArgs, {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
       env,
@@ -774,7 +882,13 @@ function runWorkspaceShellCommand(
 export function stripSpecialStopTokens(text: string): string {
   if (!text) return '';
   return text
-    .replace(/<\|(?:im_end|im_start|eot_id|endoftext|end|end_of_text|assistant|finetune_right_pad_id)\|>/gi, '')
+    .replace(
+      /<\|(?:im_end|im_start|eot_id|eom_id|endoftext|end|end_of_text|end_of_turn|turn|assistant|finetune_right_pad_id)\|>/gi,
+      ''
+    )
+    .replace(/<\|start_header_id\|>[^<]*<\|end_header_id\|>/gi, '')
+    .replace(/<turn\|>/gi, '')
+    .replace(/<[|｜]end▁of▁sentence[|｜]>/gi, '')
     .replace(/<\/?end_of_turn>/gi, '')
     .replace(/<\/s>\s*$/g, '')
     .trim();
@@ -782,15 +896,21 @@ export function stripSpecialStopTokens(text: string): string {
 
 /**
  * Extracts leaked inline reasoning blocks (`<think>...</think>`, `<thought>...</thought>`,
- * `<reasoning>...</reasoning>`, or unclosed `<think>...` truncated at `n_ctx`) from plain
- * content when a non-PEG-native GGUF template does not populate `delta.reasoning_content`.
+ * `<reasoning>...</reasoning>`, Gemma `<|thought|>...<|end_thought|>` / `<|channel>thought...<channel|>`,
+ * or unclosed thinking blocks truncated at `n_ctx`) from plain content when a non-PEG-native GGUF
+ * template does not populate `delta.reasoning_content`.
  */
 export function extractInlineReasoningTags(content: string): {
   reasoning: string;
   cleanedContent: string;
   hadUnclosedThink: boolean;
 } {
-  if (!content || !/<(?:think|thought|reasoning)\b/i.test(content)) {
+  if (
+    !content ||
+    (!/<(?:think|thought|reasoning)\b/i.test(content) &&
+      !content.includes('<|thought|>') &&
+      !content.includes('<|channel>thought'))
+  ) {
     return { reasoning: '', cleanedContent: content, hadUnclosedThink: false };
   }
   const chunks: string[] = [];
@@ -803,14 +923,37 @@ export function extractInlineReasoningTags(content: string): {
       return '';
     }
   );
-  // Handle unclosed <think> / <thought> / <reasoning> (common when hitting finish_reason=length)
-  const unclosedRe = /<(think|thought|reasoning)>([\s\S]*)$/i;
-  const unclosedMatch = cleaned.match(unclosedRe);
-  if (unclosedMatch) {
-    hadUnclosedThink = true;
-    const trimmed = unclosedMatch[2].trim();
-    if (trimmed) chunks.push(trimmed);
-    cleaned = cleaned.replace(unclosedRe, '');
+  // Gemma 4 style <|thought|>...<|end_thought|> and <|channel>thought\n...<channel|>
+  cleaned = cleaned.replace(
+    /<\|thought\|>([\s\S]*?)<\|end_thought\|>/gi,
+    (_full, inner: string) => {
+      const trimmed = inner.trim();
+      if (trimmed) chunks.push(trimmed);
+      return '';
+    }
+  );
+  cleaned = cleaned.replace(
+    /<\|channel>thought\b\s*([\s\S]*?)<channel\|>/gi,
+    (_full, inner: string) => {
+      const trimmed = inner.trim();
+      if (trimmed) chunks.push(trimmed);
+      return '';
+    }
+  );
+  // Handle unclosed <think> / <thought> / <reasoning> / <|thought|> / <|channel>thought (common when hitting finish_reason=length)
+  const unclosedPatterns = [
+    /<(think|thought|reasoning)>([\s\S]*)$/i,
+    /<\|thought\|>([\s\S]*)$/i,
+    /<\|channel>thought\b\s*([\s\S]*)$/i,
+  ];
+  for (const unclosedRe of unclosedPatterns) {
+    const unclosedMatch = cleaned.match(unclosedRe);
+    if (unclosedMatch) {
+      hadUnclosedThink = true;
+      const body = (unclosedMatch[2] ?? unclosedMatch[1] ?? '').trim();
+      if (body) chunks.push(body);
+      cleaned = cleaned.replace(unclosedRe, '');
+    }
   }
   return {
     reasoning: chunks.join('\n\n'),
@@ -820,8 +963,45 @@ export function extractInlineReasoningTags(content: string): {
 }
 
 /**
+ * Escapes literal control characters (newlines, carriage returns, tabs) that local LLMs
+ * occasionally emit unescaped inside double-quoted JSON string values.
+ */
+function escapeControlCharsInJsonStrings(src: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inString = false;
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') inString = true;
+      out += ch;
+    }
+  }
+  return out;
+}
+
+/**
  * Resilient JSON argument parser for local models: handles double-encoded JSON strings,
- * stray markdown code fences, and trailing commas before closing braces/brackets.
+ * stray markdown code fences, trailing commas, and unescaped literal newlines inside strings.
  */
 export function tryParseToolArgsJson(
   rawText: string
@@ -862,13 +1042,207 @@ export function tryParseToolArgsJson(
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
-  const repaired = unfenced.replace(/,\s*([}\]])/g, '$1');
-  if (repaired !== trimmed) {
-    const second = attempt(repaired);
+
+  // First try escaping unescaped literal newlines/tabs inside JSON strings without mutating code contents
+  const escapedCtrlDirect = escapeControlCharsInJsonStrings(unfenced);
+  if (escapedCtrlDirect !== trimmed) {
+    const second = attempt(escapedCtrlDirect);
     if (second.ok) return second;
   }
 
+  // Next strip trailing commas outside quoted JSON strings (safe for code containing `,}` or `,]`)
+  const strippedCommas = stripTrailingCommasOutsideJsonStrings(escapedCtrlDirect);
+  if (strippedCommas !== escapedCtrlDirect) {
+    const third = attempt(strippedCommas);
+    if (third.ok) return third;
+  }
+
   return direct;
+}
+
+/**
+ * Strips trailing commas before `}` or `]` strictly outside JSON string literals
+ * so code payloads containing `,}` or `,]` inside string arguments are never corrupted.
+ */
+function stripTrailingCommasOutsideJsonStrings(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < raw.length && /\s/.test(raw[j])) j += 1;
+      if (raw[j] === '}' || raw[j] === ']') {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Scans a balanced `{...}` or `[...]` block starting at `startIdx`, respecting
+ * JSON double-quoted strings and Gemma `<|"|>` string delimiters so nested braces
+ * or brackets inside code payloads never truncate tool arguments.
+ */
+function findBalancedBlockEnd(
+  text: string,
+  startIdx: number,
+  openChar: '{' | '[',
+  closeChar: '}' | ']'
+): number {
+  if (text[startIdx] !== openChar) return -1;
+  let depth = 0;
+  let inDoubleQuote = false;
+  let inGemmaQuote = false;
+  let escaped = false;
+
+  for (let i = startIdx; i < text.length; i += 1) {
+    if (inGemmaQuote) {
+      if (text.startsWith('<|"|>', i)) {
+        inGemmaQuote = false;
+        i += 4;
+      }
+      continue;
+    }
+    const ch = text[i];
+    if (inDoubleQuote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (text.startsWith('<|"|>', i)) {
+      inGemmaQuote = true;
+      i += 4;
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+export interface AccumulatedToolCall {
+  id: string;
+  name: string;
+  argsText: string;
+  hasExplicitId?: boolean;
+}
+
+/**
+ * Safely accumulates OpenAI streaming `tool_calls` deltas across heterogeneous backends
+ * (llama-server, OpenAI, Gemini, Anthropic proxy, Ollama, OpenRouter):
+ * - Prevents colliding multiple tool calls when `index` is omitted or reused with a new `id`.
+ * - Avoids duplicating `function.name` when a server repeats the full name on every chunk.
+ * - Handles object-typed `function.arguments` without stringifying to "[object Object]".
+ */
+export function accumulateStreamToolCallDeltas(
+  tcAccum: Map<number, AccumulatedToolCall>,
+  deltas: Array<{
+    index?: number;
+    id?: string;
+    function?: { name?: string; arguments?: unknown };
+  }>,
+  idFactory: () => string = () => makeId('tc')
+): string {
+  let latestToolName = '';
+  for (let pos = 0; pos < deltas.length; pos += 1) {
+    const tc = deltas[pos];
+    const incomingId = typeof tc.id === 'string' && tc.id.trim() ? tc.id.trim() : '';
+    let slotIdx: number;
+
+    if (typeof tc.index === 'number' && Number.isInteger(tc.index) && tc.index >= 0) {
+      slotIdx = tc.index;
+      const existingAtIdx = tcAccum.get(slotIdx);
+      if (
+        existingAtIdx &&
+        incomingId &&
+        existingAtIdx.hasExplicitId &&
+        existingAtIdx.id !== incomingId &&
+        existingAtIdx.name
+      ) {
+        // Server emitted a distinct tool call reusing index 0 — place it in a fresh slot
+        let matchedKey: number | null = null;
+        for (const [k, v] of tcAccum.entries()) {
+          if (v.id === incomingId) {
+            matchedKey = k;
+            break;
+          }
+        }
+        slotIdx = matchedKey !== null ? matchedKey : tcAccum.size;
+      }
+    } else if (incomingId) {
+      let matchedKey: number | null = null;
+      for (const [k, v] of tcAccum.entries()) {
+        if (v.id === incomingId) {
+          matchedKey = k;
+          break;
+        }
+      }
+      slotIdx = matchedKey !== null ? matchedKey : tcAccum.size;
+    } else {
+      slotIdx = tcAccum.has(pos) ? pos : tcAccum.size > 0 && deltas.length === 1 ? tcAccum.size - 1 : pos;
+    }
+
+    const curr: AccumulatedToolCall = tcAccum.get(slotIdx) || {
+      id: incomingId || idFactory(),
+      name: '',
+      argsText: '',
+      hasExplicitId: Boolean(incomingId),
+    };
+    if (incomingId) {
+      curr.id = incomingId;
+      curr.hasExplicitId = true;
+    }
+    if (typeof tc.function?.name === 'string' && tc.function.name.length > 0) {
+      const incomingName = tc.function.name;
+      if (!curr.name) {
+        curr.name = incomingName;
+      } else if (curr.name !== incomingName) {
+        curr.name += incomingName;
+      }
+    }
+    const rawArgs = tc.function?.arguments;
+    if (typeof rawArgs === 'string' && rawArgs.length > 0) {
+      curr.argsText += rawArgs;
+    } else if (rawArgs && typeof rawArgs === 'object') {
+      curr.argsText = JSON.stringify(rawArgs);
+    }
+    tcAccum.set(slotIdx, curr);
+    if (curr.name) latestToolName = curr.name;
+  }
+  return latestToolName;
 }
 
 function parseXmlParametersBlock(body: string): Record<string, unknown> | null {
@@ -901,32 +1275,186 @@ function parseXmlParametersBlock(body: string): Record<string, unknown> | null {
   return found > 0 ? params : null;
 }
 
+const DEFAULT_KNOWN_FALLBACK_TOOL_NAMES = new Set([
+  'list_files',
+  'list_dir',
+  'find_files',
+  'glob',
+  'read_file',
+  'view_file',
+  'view_image',
+  'view_images',
+  'inspect_image',
+  'search_files',
+  'grep',
+  'check_installed',
+  'repo_map',
+  'find_symbol',
+  'get_diagnostics',
+  'manage_mcp',
+  'write_file',
+  'patch_file',
+  'edit_file',
+  'run_command',
+  'bash',
+  'shell',
+  'execute_command',
+  'terminal',
+  'use_skill',
+  'update_task_list',
+  'save_implementation_plan',
+  'save_walkthrough',
+  'ask_question',
+  'post_message',
+  'read_board',
+  'swarm_wait',
+  'swarm_status',
+  'swarm_merge',
+  'swarm_add_member',
+  'swarm_create_channel',
+]);
+
+function parseLooseObjectArgs(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  const strict = tryParseToolArgsJson(trimmed);
+  if (strict.ok) return strict.value;
+  // Support Gemma-style unquoted keys & <|"|> string delimiters: {command:<|"|>ls -la<|"|>, timeout_sec:30}
+  let normalized = '';
+  let inGemma = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed.startsWith('<|"|>', i)) {
+      inGemma = !inGemma;
+      normalized += '"';
+      i += 4;
+      continue;
+    }
+    const ch = trimmed[i];
+    if (inGemma) {
+      if (ch === '\\') normalized += '\\\\';
+      else if (ch === '"') normalized += '\\"';
+      else if (ch === '\n') normalized += '\\n';
+      else if (ch === '\r') normalized += '\\r';
+      else if (ch === '\t') normalized += '\\t';
+      else normalized += ch;
+    } else {
+      normalized += ch;
+    }
+  }
+  // Quote unquoted object keys only outside string literals
+  let quotedKeys = '';
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i];
+    if (inStr) {
+      quotedKeys += ch;
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      quotedKeys += ch;
+      continue;
+    }
+    if (ch === '{' || ch === ',') {
+      quotedKeys += ch;
+      const rest = normalized.slice(i + 1);
+      const m = rest.match(/^(\s*)([a-zA-Z_][a-zA-Z0-9_-]*)(\s*:)/);
+      if (m) {
+        quotedKeys += `${m[1]}"${m[2]}"${m[3]}`;
+        i += m[0].length;
+      }
+      continue;
+    }
+    quotedKeys += ch;
+  }
+  const second = tryParseToolArgsJson(stripTrailingCommasOutsideJsonStrings(quotedKeys));
+  return second.ok ? second.value : null;
+}
+
+function parseInvokeParametersXml(body: string): Record<string, unknown> | null {
+  const params: Record<string, unknown> = {};
+  let found = 0;
+  const rx = /<parameter\s+name=["']([^"']+)["']\s*>([\s\S]*?)<\/parameter>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = rx.exec(body)) !== null) {
+    const key = m[1].trim();
+    const rawVal = m[2].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+    if (!key) continue;
+    found += 1;
+    const trimmed = rawVal.trim();
+    if (
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+      trimmed === 'true' ||
+      trimmed === 'false' ||
+      /^-?\d+(?:\.\d+)?$/.test(trimmed)
+    ) {
+      try {
+        params[key] = JSON.parse(trimmed);
+        continue;
+      } catch {
+        // fall back to string
+      }
+    }
+    params[key] = rawVal;
+  }
+  return found > 0 ? params : null;
+}
+
 /**
- * Fallback parser for local GGUF models (Qwen3/Qwen3-Coder, Llama 3/4, Hermes, Mistral, DeepSeek,
- * and custom non-PEG-native fine-tunes) that emit XML/JSON tool calls in assistant text content
- * when llama-server chat templates do not extract them into structured delta.tool_calls.
+ * Fallback parser for local GGUF models (Qwen3/Qwen3-Coder, Gemma 3/4, Llama 3/4, Hermes,
+ * Mistral, DeepSeek, and custom non-PEG-native fine-tunes) that emit XML/JSON/tag tool calls
+ * in assistant text content when llama-server chat templates do not extract delta.tool_calls.
  */
 export function extractFallbackTextToolCalls(
-  content: string
+  content: string,
+  allowedToolNames?: ReadonlySet<string>
 ): {
   calls: Array<{ id: string; name: string; argsText: string }>;
   cleanedContent: string;
 } {
-  if (
-    !content ||
-    (!content.includes('<tool_call') &&
-      !content.includes('[TOOL_CALLS]') &&
-      !content.includes('<function=') &&
-      !content.includes('<|tool_call_start|>') &&
-      !content.includes('```tool_call'))
-  ) {
+  if (!content) {
+    return { calls: [], cleanedContent: content };
+  }
+  const hasExplicitTag =
+    content.includes('<tool_call') ||
+    content.includes('[TOOL_CALLS]') ||
+    content.includes('<function=') ||
+    content.includes('<|tool_call_start|>') ||
+    content.includes('<|call:') ||
+    content.includes('<call:') ||
+    content.includes('<invoke ') ||
+    content.includes('tool▁call▁begin') ||
+    content.includes('```tool_call') ||
+    content.includes('```tool_code');
+
+  const hasPotentialJsonCall =
+    content.includes('```json') ||
+    (content.trim().startsWith('{') && content.trim().endsWith('}')) ||
+    (content.trim().startsWith('[') && content.trim().endsWith(']'));
+
+  if (!hasExplicitTag && !hasPotentialJsonCall) {
     return { calls: [], cleanedContent: content };
   }
 
   const calls: Array<{ id: string; name: string; argsText: string }> = [];
   let cleaned = content;
 
-  const pushParsed = (obj: unknown) => {
+  const isKnownToolName = (name: string): boolean => {
+    const trimmed = name.trim();
+    if (!trimmed) return false;
+    const snake = toSnakeToolName(trimmed);
+    if (allowedToolNames && allowedToolNames.size > 0) {
+      if (allowedToolNames.has(trimmed) || allowedToolNames.has(snake)) return true;
+    }
+    return DEFAULT_KNOWN_FALLBACK_TOOL_NAMES.has(snake) || trimmed.startsWith('mcp__');
+  };
+
+  const pushParsed = (obj: unknown, requireKnownToolName = false) => {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
     const rec = obj as Record<string, unknown>;
     const fnObj =
@@ -936,17 +1464,23 @@ export function extractFallbackTextToolCalls(
     const rawName =
       typeof rec.name === 'string'
         ? rec.name.trim()
-        : typeof fnObj?.name === 'string'
-          ? fnObj.name.trim()
-          : '';
+        : typeof rec.tool === 'string'
+          ? rec.tool.trim()
+          : typeof rec.tool_name === 'string'
+            ? rec.tool_name.trim()
+            : typeof fnObj?.name === 'string'
+              ? fnObj.name.trim()
+              : '';
     if (!rawName || rawName.length > 120) return;
+    if (requireKnownToolName && !isKnownToolName(rawName)) return;
     const rawArgs =
       rec.arguments ??
       fnObj?.arguments ??
       rec.parameters ??
       rec.params ??
       rec.args ??
-      {};
+      rec.input;
+    if (requireKnownToolName && rawArgs === undefined) return;
     const argsText =
       typeof rawArgs === 'string'
         ? rawArgs.trim() || '{}'
@@ -954,20 +1488,29 @@ export function extractFallbackTextToolCalls(
     calls.push({ id: makeId('tc'), name: rawName, argsText });
   };
 
-  const tryParseJsonBlock = (raw: string): boolean => {
-    const candidate = raw.trim().replace(/,\s*([}\]])/g, '$1');
-    try {
-      const parsed = JSON.parse(candidate);
-      const before = calls.length;
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) pushParsed(item);
-      } else {
-        pushParsed(parsed);
+  const tryParseJsonBlock = (raw: string, requireKnownToolName = false): boolean => {
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    const candidates = [
+      trimmed,
+      escapeControlCharsInJsonStrings(trimmed),
+      stripTrailingCommasOutsideJsonStrings(escapeControlCharsInJsonStrings(trimmed)),
+    ];
+    for (const candidate of candidates) {
+      try {
+        const parsed = JSON.parse(candidate);
+        const before = calls.length;
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) pushParsed(item, requireKnownToolName);
+        } else {
+          pushParsed(parsed, requireKnownToolName);
+        }
+        return calls.length > before;
+      } catch {
+        // try next repair pass
       }
-      return calls.length > before;
-    } catch {
-      return false;
     }
+    return false;
   };
 
   // 1. <tool_call>...</tool_call> (supports JSON and Qwen3-Coder <function=name><parameter=k>v</parameter></function>)
@@ -991,8 +1534,13 @@ export function extractFallbackTextToolCalls(
     return full;
   });
 
-  // 2. ```tool_call ... ``` fenced blocks
-  cleaned = cleaned.replace(/```tool_call\s*\n([\s\S]*?)```/gi, (full, inner: string) => {
+  // 1b. Unclosed trailing <tool_call>...</tool_call> truncated by a stop token
+  cleaned = cleaned.replace(/<tool_call>\s*(\{[\s\S]*\})\s*$/i, (full, inner: string) => {
+    return tryParseJsonBlock(inner) ? '' : full;
+  });
+
+  // 2. ```tool_call ... ``` or ```tool_code ... ``` fenced blocks
+  cleaned = cleaned.replace(/```(?:tool_call|tool_code)\s*\n([\s\S]*?)```/gi, (full, inner: string) => {
     return tryParseJsonBlock(inner) ? '' : full;
   });
 
@@ -1002,12 +1550,95 @@ export function extractFallbackTextToolCalls(
     (full, inner: string) => (tryParseJsonBlock(inner) ? '' : full)
   );
 
-  // 4. [TOOL_CALLS] [...]
-  cleaned = cleaned.replace(/\[TOOL_CALLS\]\s*(\[[\s\S]*?\])/g, (full, arrText: string) => {
-    return tryParseJsonBlock(arrText) ? '' : full;
-  });
+  // 4. [TOOL_CALLS] [...] (balanced bracket scan so `]` inside code payloads never truncates)
+  if (cleaned.includes('[TOOL_CALLS]')) {
+    let out = '';
+    let cursor = 0;
+    while (cursor < cleaned.length) {
+      const idx = cleaned.indexOf('[TOOL_CALLS]', cursor);
+      if (idx === -1) {
+        out += cleaned.slice(cursor);
+        break;
+      }
+      let arrStart = idx + '[TOOL_CALLS]'.length;
+      while (arrStart < cleaned.length && /\s/.test(cleaned[arrStart])) arrStart += 1;
+      const arrEnd =
+        arrStart < cleaned.length && cleaned[arrStart] === '['
+          ? findBalancedBlockEnd(cleaned, arrStart, '[', ']')
+          : -1;
+      if (arrEnd !== -1 && tryParseJsonBlock(cleaned.slice(arrStart, arrEnd + 1))) {
+        out += cleaned.slice(cursor, idx);
+        cursor = arrEnd + 1;
+      } else {
+        out += cleaned.slice(cursor, idx + '[TOOL_CALLS]'.length);
+        cursor = idx + '[TOOL_CALLS]'.length;
+      }
+    }
+    cleaned = out;
+  }
 
-  // 5. Standalone <function=name>...</function> (JSON or XML <parameter=...>)
+  // 5. Gemma 3 / Gemma 4 native call syntax: <|call:name{...}|> or <call:name{...}>
+  //    Uses balanced brace scanning so `}` inside code payloads never truncates.
+  if (cleaned.includes('<|call:') || cleaned.includes('<call:')) {
+    const startRe = /<\|?call:([a-zA-Z0-9_.:/-]+)\s*(?=\{)/gi;
+    let out = '';
+    let cursor = 0;
+    let match: RegExpExecArray | null;
+    while ((match = startRe.exec(cleaned)) !== null) {
+      const matchStart = match.index;
+      if (matchStart < cursor) continue;
+      const braceStart = matchStart + match[0].length;
+      const braceEnd = findBalancedBlockEnd(cleaned, braceStart, '{', '}');
+      if (braceEnd === -1) continue;
+      const tail = cleaned.slice(braceEnd + 1);
+      const closeMatch = tail.match(/^\s*\|?>/);
+      if (!closeMatch) continue;
+      const fullEnd = braceEnd + 1 + closeMatch[0].length;
+      const body = cleaned.slice(braceStart, braceEnd + 1);
+      const parsedArgs = parseLooseObjectArgs(body);
+      if (parsedArgs) {
+        pushParsed({ name: match[1].trim(), arguments: parsedArgs });
+        out += cleaned.slice(cursor, matchStart);
+        cursor = fullEnd;
+        startRe.lastIndex = fullEnd;
+      }
+    }
+    out += cleaned.slice(cursor);
+    cleaned = out;
+  }
+
+  // 6. DeepSeek R1/V3 tool call tags
+  cleaned = cleaned.replace(
+    /<[|｜]tool▁call▁begin[|｜]>[^<]*?<[|｜]tool▁sep[|｜]>([a-zA-Z0-9_.:/-]+)\s*(?:```json\s*)?([\s\S]*?)(?:```)?\s*<[|｜]tool▁call▁end[|｜]>/gi,
+    (full, name: string, body: string) => {
+      const parsedArgs = parseLooseObjectArgs(body);
+      if (parsedArgs) {
+        pushParsed({ name: name.trim(), arguments: parsedArgs });
+        return '';
+      }
+      return full;
+    }
+  );
+
+  // 7. XML <invoke name="tool_name"><parameter name="k">v</parameter></invoke>
+  cleaned = cleaned.replace(
+    /<invoke\s+name=["']([a-zA-Z0-9_.:/-]+)["']\s*>([\s\S]*?)<\/invoke>/gi,
+    (full, name: string, body: string) => {
+      const xmlParams = parseInvokeParametersXml(body) || parseXmlParametersBlock(body);
+      if (xmlParams) {
+        pushParsed({ name: name.trim(), arguments: xmlParams });
+        return '';
+      }
+      const parsedArgs = parseLooseObjectArgs(body);
+      if (parsedArgs) {
+        pushParsed({ name: name.trim(), arguments: parsedArgs });
+        return '';
+      }
+      return full;
+    }
+  );
+
+  // 8. Standalone <function=name>...</function> (JSON or XML <parameter=...>)
   cleaned = cleaned.replace(
     /<function=([a-zA-Z0-9_.:/-]+)>([\s\S]*?)<\/function>/gi,
     (full, name: string, body: string) => {
@@ -1026,7 +1657,603 @@ export function extractFallbackTextToolCalls(
     }
   );
 
+  // 9. Strict tool-name-verified ```json { "name": "run_command", "arguments": {...} } ``` fallback
+  if (calls.length === 0 && cleaned.includes('```json')) {
+    cleaned = cleaned.replace(/```json\s*\n([\s\S]*?)```/gi, (full, inner: string) => {
+      return tryParseJsonBlock(inner, true) ? '' : full;
+    });
+  }
+
+  // 10. Bare top-level JSON tool call object (only when the entire reply is a JSON tool call for a known tool)
+  if (calls.length === 0) {
+    const trimmed = cleaned.trim();
+    if (
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ) {
+      if (tryParseJsonBlock(trimmed, true)) {
+        cleaned = '';
+      }
+    }
+  }
+
   return { calls, cleanedContent: cleaned.trim() };
+}
+
+export interface UnbackedActionDetection {
+  reason: 'phantom_claim' | 'stalled_intent' | 'narrated_shell' | 'narrated_code' | 'manual_tool_skipped';
+  detail: string;
+}
+
+export interface ManualToolDirective {
+  kind: 'tool' | 'init';
+  toolName?: string;
+}
+
+const MANUAL_TOOL_HEADER_RX = /^\s*\[Manual Tool Call:\s*`([^`]+)`\]/i;
+const MANUAL_TOOL_INVOKE_RX = /^\s*Invoke the `([^`]+)` tool\b/i;
+const MANUAL_INIT_HEADER_RX = /^\s*\[Manual Slash Command:\s*\/init\]/i;
+
+export function parseManualToolDirective(userPrompt: string): ManualToolDirective | null {
+  const trimmed = (userPrompt || '').trim();
+  if (!trimmed) return null;
+  if (MANUAL_INIT_HEADER_RX.test(trimmed)) {
+    return { kind: 'init', toolName: 'write_file' };
+  }
+  const headerMatch = MANUAL_TOOL_HEADER_RX.exec(trimmed);
+  if (headerMatch?.[1]) {
+    const raw = headerMatch[1].trim();
+    return {
+      kind: 'tool',
+      toolName: raw.startsWith('mcp__') ? raw : toSchemaToolName(raw) || raw,
+    };
+  }
+  const invokeMatch = MANUAL_TOOL_INVOKE_RX.exec(trimmed);
+  if (invokeMatch?.[1]) {
+    const raw = invokeMatch[1].trim();
+    return {
+      kind: 'tool',
+      toolName: raw.startsWith('mcp__') ? raw : toSchemaToolName(raw) || raw,
+    };
+  }
+  return null;
+}
+
+export function resolveWorkspaceForManualAction(
+  session: Pick<AgentSession, 'workspacePath' | 'messages'> | null | undefined,
+  activeWorkspace: string,
+  requestedWorkspace?: string | null
+): { workspacePath: string; shouldRebindSession: boolean } {
+  const explicit = (requestedWorkspace || '').trim();
+  const active = (activeWorkspace || '').trim();
+  const sessWs = (session?.workspacePath || '').trim();
+  const isEmptySession = Boolean(session && session.messages.length === 0);
+
+  if (explicit) {
+    return {
+      workspacePath: explicit,
+      shouldRebindSession: Boolean(
+        session && isEmptySession && normalizeWorkspaceKey(sessWs) !== normalizeWorkspaceKey(explicit)
+      ),
+    };
+  }
+
+  if (session && isEmptySession && active && normalizeWorkspaceKey(sessWs) !== normalizeWorkspaceKey(active)) {
+    return {
+      workspacePath: active,
+      shouldRebindSession: true,
+    };
+  }
+
+  return {
+    workspacePath: sessWs || active,
+    shouldRebindSession: false,
+  };
+}
+
+const NEGATIVE_CLAIM_PREFIX_RX =
+  /\b(?:haven't|have not|did not|didn't|cannot|can't|could not|couldn't|unable to|wasn't able to|not yet|won't|will not|don't|do not|would need to|if i)\s+(?:actually\s+)?$/i;
+
+const MUTATION_CLAIM_RX =
+  /\b(?:i(?:'ve| have)?|just)\s+(?:successfully\s+)?(?:ran|executed|moved|copied|deleted|removed|installed|uninstalled|restarted|started|stopped|killed|built|compiled|created|wrote|written|edited|modified|updated|patched|fixed|changed|configured|applied|migrated|synced|committed|pushed|pulled)\b/i;
+
+const COMPLETION_CLAIM_RX =
+  /\b(?:done[!.]|all set[!.]|successfully)\s+(?:i(?:'ve| have)?\s+)?(?:moved|installed|created|updated|edited|fixed|ran|executed|built|compiled|deleted|removed|restarted|copied|configured|patched)\b/i;
+
+const INSPECTION_CLAIM_RX =
+  /\b(?:i(?:'ve| have)?|just)\s+(?:checked|inspected|verified|searched|listed|examined|scanned|looked at|read)\s+(?:the|your|this|these|all|current)\s+(?:files?|directory|directories|folder|folders|system|machine|computer|gpu|logs?|config|status|packages?|services?|processes?|repo|repository|codebase|workspace|setup)\b/i;
+
+const STALLED_INTENT_RX =
+  /^(?:let me|i(?:'ll| will| am going to|'m going to)|now\s+(?:let(?:'s| me)|i(?:'ll| will))|first,?\s*(?:let me|i(?:'ll| will))|next,?\s*(?:let me|i(?:'ll| will))|going to)\s+(?:first\s+)?(?:check|inspect|run|execute|list|look|read|search|find|open|move|copy|edit|update|patch|write|create|fix|install|build|test|verify|examine|investigate|start by|re-?run)\b/i;
+
+const USER_WANTS_EXPLANATION_ONLY_RX =
+  /^\s*(?:how do i|how can i|how to|what command|which command|show me (?:a |the |an )?(?:command|example|snippet|code)|give me (?:a |an )?(?:example|snippet)|write (?:a |an )?example|explain|can you explain|why does|don't (?:run|edit|modify|change)|do not (?:run|edit|modify|change)|just (?:tell|show) me|without (?:editing|modifying|changing|running))\b/i;
+
+const USER_ACTION_VERB_RX =
+  /\b(?:run|execute|check|inspect|verify|fix|install|uninstall|move|copy|delete|remove|create|write|edit|update|patch|build|compile|rebuild|restart|start|stop|kill|clean|cleanup|list|find|search|configure|set up|setup|test|debug|diagnose|migrate|sync|apply|do it|go ahead|make sure|ensure)\b/i;
+
+const USER_EDIT_INTENT_RX =
+  /\b(?:fix|edit|update|patch|modify|change|refactor|implement|add|remove|delete|replace|rewrite|create|write|build|make|wire|integrate|migrate|convert|port|upgrade|clean ?up|apply|rectify|resolve|save|set|enable|disable|rename|move|put)\b/i;
+
+const SHELL_FENCE_RX = /```(?:bash|sh|shell|zsh)\s*\n([\s\S]+?)```/i;
+
+const NON_CODE_FENCE_LANGS = new Set([
+  'bash',
+  'sh',
+  'shell',
+  'zsh',
+  'console',
+  'output',
+  'text',
+  'txt',
+  'plaintext',
+  'log',
+]);
+
+const CODE_DUMP_PROSE_RX =
+  /\b(?:here(?:'s| is) the (?:updated|modified|fixed|new|full|complete|corrected|revised) (?:code|file|implementation|version|snippet|function|component|config|script)|here(?:'s| is) the fix|replace (?:it|this|the|lines?|that|your)[\s\S]{0,60}\bwith\b|change (?:it|this|the|lines?)[\s\S]{0,60}\bto\b|update [^\n]{1,60} (?:to|with):|add (?:this|the following) to\b|paste (?:this|the following) into\b|you can (?:update|change|replace|edit|modify|add|paste|save))\b/i;
+
+const EXPLAINS_WHY_NOT_RUN_RX =
+  /\b(?:sudo|root password|interactive password|requires interactive|cannot run|can't run|cannot edit|can't edit|read-only|plan mode|switch to build|permission denied|denied by user)\b/i;
+
+function hasDumpedCodeBlock(assistantText: string, proseOnly: string): boolean {
+  const fenceRe = /```([a-zA-Z0-9_+#.-]*)\s*\n([\s\S]*?)```/g;
+  const hasCodeDumpProse = CODE_DUMP_PROSE_RX.test(proseOnly);
+  let match: RegExpExecArray | null;
+  while ((match = fenceRe.exec(assistantText)) !== null) {
+    const lang = (match[1] || '').trim().toLowerCase();
+    const body = (match[2] || '').trim();
+    if (!body) continue;
+    if (lang && NON_CODE_FENCE_LANGS.has(lang)) continue;
+    if (lang === 'diff' || lang === 'patch') return true;
+    const nonEmptyLines = body.split('\n').filter((l) => l.trim().length > 0).length;
+    if (nonEmptyLines >= 4 || body.length >= 140) return true;
+    if (hasCodeDumpProse && nonEmptyLines >= 1) return true;
+  }
+  return false;
+}
+
+/**
+ * Detects when a Build-mode model finishes a turn without executing the required tools:
+ * 1) hallucinating that it already ran commands / modified / checked the computer (`phantom_claim`),
+ * 2) announcing "Let me run / check..." and stopping without calling any tool (`stalled_intent`),
+ * 3) pasting bash commands for an action request instead of invoking `run_command` (`narrated_shell`), or
+ * 4) dumping code blocks / diffs into chat instead of editing files with `patch_file` / `write_file` (`narrated_code`).
+ */
+const USER_FOLLOWUP_STATUS_OR_QUESTION_RX =
+  /^\s*(?:what did you|what have you|did you|have you|can you summarize|summarize|recap|tell me what|which files? did you|why did you|what was changed|what changed|where did you)\b/i;
+
+const POLITE_CLOSING_OFFER_RX =
+  /\b(?:let me know if|if you(?:'d| would)? like me to|feel free to|want me to|should i proceed|ready when you are|happy to help)\b/i;
+
+export function detectUnbackedActionResponse(params: {
+  userPrompt: string;
+  assistantText: string;
+  mode: AgentMode;
+  hasShellTool: boolean;
+  hasEditTools?: boolean;
+  hasAnyTools?: boolean;
+  turnToolCallsExecuted: number;
+  turnMutatingOrShellCalls: number;
+  turnEditedFiles?: boolean;
+  hasPriorSessionToolCalls?: boolean;
+  hasPriorSessionMutations?: boolean;
+}): UnbackedActionDetection | null {
+  const text = params.assistantText.trim();
+  const proseOnly = text.replace(/```[\s\S]*?```/g, ' ').trim();
+
+  // 0. Explicit manual tool / slash command invocation (e.g. /read_file, /list_files, /run_command, /init):
+  // If the user explicitly invoked a tool or /init, the agent MUST actually invoke it instead of replying in prose.
+  const manualDirective = parseManualToolDirective(params.userPrompt);
+  const hasAnyTools =
+    params.hasAnyTools ?? (params.hasShellTool || Boolean(params.hasEditTools) || params.mode === 'plan');
+  if (manualDirective && hasAnyTools && !EXPLAINS_WHY_NOT_RUN_RX.test(proseOnly)) {
+    if (params.turnToolCallsExecuted === 0) {
+      return {
+        reason: 'manual_tool_skipped',
+        detail:
+          manualDirective.kind === 'init'
+            ? 'User invoked /init to inspect the current workspace and create/update AGENTS.md, but the model ran zero tools.'
+            : `User explicitly invoked tool \`${manualDirective.toolName}\`, but the model ran zero tools.`,
+      };
+    }
+    if (
+      manualDirective.kind === 'init' &&
+      params.mode === 'build' &&
+      (params.hasEditTools ?? params.hasShellTool) &&
+      !params.turnEditedFiles
+    ) {
+      return {
+        reason: 'manual_tool_skipped',
+        detail:
+          'User invoked /init to create/update AGENTS.md in the active workspace, but no write_file or patch_file call was executed.',
+      };
+    }
+  }
+
+  if (params.mode !== 'build' || (!params.hasShellTool && !params.hasEditTools)) return null;
+  if (!text) return null;
+
+  // If the user is asking a follow-up question about work already performed in earlier turns
+  // (e.g. "what did you change?" / "did you fix server.ts?"), do not force the agent to re-run it.
+  const isFollowUpAboutPriorWork =
+    USER_FOLLOWUP_STATUS_OR_QUESTION_RX.test(params.userPrompt) &&
+    Boolean(params.hasPriorSessionMutations || params.hasPriorSessionToolCalls);
+
+  const matchesUnnegated = (rx: RegExp, source: string): RegExpExecArray | null => {
+    const match = rx.exec(source);
+    if (!match) return null;
+    const prefix = source.slice(Math.max(0, match.index - 40), match.index);
+    if (NEGATIVE_CLAIM_PREFIX_RX.test(prefix)) return null;
+    return match;
+  };
+
+  // 1. Phantom completion / action claim without any mutating or shell tool actually running
+  if (params.turnMutatingOrShellCalls === 0 && !isFollowUpAboutPriorWork) {
+    const mutHit =
+      matchesUnnegated(MUTATION_CLAIM_RX, proseOnly) ||
+      matchesUnnegated(COMPLETION_CLAIM_RX, proseOnly);
+    if (mutHit) {
+      return {
+        reason: 'phantom_claim',
+        detail: `Model claimed "${mutHit[0]}" without running any shell or file-editing tool.`,
+      };
+    }
+  }
+
+  if (params.turnToolCallsExecuted === 0 && !isFollowUpAboutPriorWork) {
+    const inspectHit = matchesUnnegated(INSPECTION_CLAIM_RX, proseOnly);
+    if (inspectHit) {
+      return {
+        reason: 'phantom_claim',
+        detail: `Model claimed "${inspectHit[0]}" without invoking any inspection tool.`,
+      };
+    }
+  }
+
+  // 2. Stalled future-intent announcement ("Let me check..." / "I'll run..." with no tool call)
+  // Ignore polite closing offers ("Let me know if you want me to...") and completed turns that
+  // already ran mutating tools unless the final line explicitly cuts off with ':' or '...'.
+  const paragraphs = proseOnly
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const lastPara = paragraphs[paragraphs.length - 1] || '';
+  const endsWithCutOff = lastPara.endsWith(':') || lastPara.endsWith('...') || lastPara.endsWith('…');
+  if (
+    lastPara.length > 0 &&
+    lastPara.length <= 420 &&
+    !POLITE_CLOSING_OFFER_RX.test(lastPara) &&
+    STALLED_INTENT_RX.test(lastPara) &&
+    (endsWithCutOff || (params.turnMutatingOrShellCalls === 0 && paragraphs.length <= 2))
+  ) {
+    return {
+      reason: 'stalled_intent',
+      detail: `Model announced "${lastPara.slice(0, 90)}" and stopped without calling a tool.`,
+    };
+  }
+
+  // 3. Dumped code/diff blocks in chat instead of calling patch_file / write_file in Build mode
+  const canEdit = params.hasEditTools ?? params.hasShellTool;
+  const editedFiles = params.turnEditedFiles ?? false;
+  if (
+    canEdit &&
+    !editedFiles &&
+    !isFollowUpAboutPriorWork &&
+    !USER_WANTS_EXPLANATION_ONLY_RX.test(params.userPrompt) &&
+    USER_EDIT_INTENT_RX.test(params.userPrompt) &&
+    !EXPLAINS_WHY_NOT_RUN_RX.test(proseOnly) &&
+    hasDumpedCodeBlock(text, proseOnly)
+  ) {
+    return {
+      reason: 'narrated_code',
+      detail:
+        'Model dumped code or diff blocks into the chat reply instead of editing the file on disk with patch_file or write_file.',
+    };
+  }
+
+  // 4. Pasted bash commands instead of executing them when user requested an action in Build mode
+  // Triggers both on 0 tool calls AND when the model only ran read-only tools without executing any command/edit
+  if (
+    params.hasShellTool &&
+    params.turnMutatingOrShellCalls === 0 &&
+    !isFollowUpAboutPriorWork &&
+    !USER_WANTS_EXPLANATION_ONLY_RX.test(params.userPrompt) &&
+    USER_ACTION_VERB_RX.test(params.userPrompt) &&
+    SHELL_FENCE_RX.test(text) &&
+    !EXPLAINS_WHY_NOT_RUN_RX.test(proseOnly)
+  ) {
+    return {
+      reason: 'narrated_shell',
+      detail: 'Model printed a bash command block instead of invoking run_command in Build mode.',
+    };
+  }
+
+  return null;
+}
+
+export const MAX_AGENT_STEPS_PER_TURN = 40;
+export const MAX_SWARM_STEPS_PER_TURN = 25;
+
+export const READ_ONLY_CACHEABLE_TOOL_KEYS = new Set([
+  'list-files',
+  'find-files',
+  'read-file',
+  'search-files',
+  'repo-map',
+  'find-symbol',
+  'check-installed',
+  'view-image',
+]);
+
+export const MUTATING_TOOL_KEYS = new Set([
+  'write-file',
+  'patch-file',
+  'run-command',
+]);
+
+export function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeJsonValue(item));
+  }
+  if (value && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        sorted[key] = canonicalizeJsonValue(v);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function canonicalizeToolCallSignature(
+  canonicalToolKey: string,
+  parsedArgs: Record<string, unknown> | null,
+  fallbackRawArgs = ''
+): string {
+  const key = normalizeUniversalName(canonicalToolKey, canonicalToolKey);
+  if (parsedArgs && typeof parsedArgs === 'object') {
+    return `${key}:${JSON.stringify(canonicalizeJsonValue(parsedArgs))}`;
+  }
+  return `${key}:${fallbackRawArgs.replace(/\s+/g, ' ').trim()}`;
+}
+
+export interface ToolLoopDetectionResult {
+  action: 'allow' | 'warn' | 'stop';
+  kind?: 'consecutive_identical' | 'cycle_2' | 'cycle_3' | 'repeated_signature';
+  count: number;
+  reason?: string;
+}
+
+/**
+ * Detects repetitive tool-call loops across a turn:
+ * - Consecutive identical batches (warn at 2, stop at 3)
+ * - 2-step ping-pong cycles (A -> B -> A -> B)
+ * - 3-step cycles (A -> B -> C -> A -> B -> C)
+ * - Non-consecutive identical signature repetition (warn at 3, stop at 4)
+ */
+export function detectToolCallLoop(historyWithCurrent: string[]): ToolLoopDetectionResult {
+  const n = historyWithCurrent.length;
+  if (n === 0) return { action: 'allow', count: 0 };
+  const current = historyWithCurrent[n - 1];
+  if (!current) return { action: 'allow', count: 0 };
+
+  let consecutiveCount = 1;
+  for (let i = n - 2; i >= 0; i -= 1) {
+    if (historyWithCurrent[i] === current) {
+      consecutiveCount += 1;
+    } else {
+      break;
+    }
+  }
+
+  let totalCount = 0;
+  for (let i = 0; i < n; i += 1) {
+    if (historyWithCurrent[i] === current) totalCount += 1;
+  }
+
+  if (consecutiveCount >= 3) {
+    return {
+      action: 'stop',
+      kind: 'consecutive_identical',
+      count: consecutiveCount,
+      reason: `model called the exact same tool with identical arguments ${consecutiveCount} times in a row`,
+    };
+  }
+
+  if (n >= 4) {
+    const a = historyWithCurrent[n - 4];
+    const b = historyWithCurrent[n - 3];
+    if (a && b && a !== b && historyWithCurrent[n - 2] === a && historyWithCurrent[n - 1] === b) {
+      return {
+        action: 'stop',
+        kind: 'cycle_2',
+        count: 2,
+        reason: 'model alternated between the same two identical tool calls twice in a row (A -> B -> A -> B)',
+      };
+    }
+  }
+
+  if (n >= 6) {
+    const a = historyWithCurrent[n - 6];
+    const b = historyWithCurrent[n - 5];
+    const c = historyWithCurrent[n - 4];
+    if (
+      a &&
+      b &&
+      c &&
+      !(a === b && b === c) &&
+      historyWithCurrent[n - 3] === a &&
+      historyWithCurrent[n - 2] === b &&
+      historyWithCurrent[n - 1] === c
+    ) {
+      return {
+        action: 'stop',
+        kind: 'cycle_3',
+        count: 2,
+        reason: 'model repeated the same 3-step tool sequence twice in a row (A -> B -> C -> A -> B -> C)',
+      };
+    }
+  }
+
+  if (totalCount >= 4) {
+    return {
+      action: 'stop',
+      kind: 'repeated_signature',
+      count: totalCount,
+      reason: `model repeated the exact same tool call ${totalCount} times during a single turn`,
+    };
+  }
+
+  if (consecutiveCount === 2) {
+    return {
+      action: 'warn',
+      kind: 'consecutive_identical',
+      count: 2,
+      reason: 'model repeated the exact same tool call twice in a row',
+    };
+  }
+
+  if (totalCount === 3) {
+    return {
+      action: 'warn',
+      kind: 'repeated_signature',
+      count: 3,
+      reason: 'model has called this exact tool 3 times during this turn',
+    };
+  }
+
+  return { action: 'allow', count: consecutiveCount };
+}
+
+/**
+ * Tracks completed read-only tool calls within a turn and invalidates whenever
+ * any file mutation or shell/MCP/custom action runs. Prevents models from endlessly
+ * re-reading unchanged files or re-running identical searches.
+ */
+export class TurnReadDeduplicator {
+  private seen = new Map<string, { step: number; toolName: string }>();
+
+  public isCacheable(canonicalKey: string): boolean {
+    return READ_ONLY_CACHEABLE_TOOL_KEYS.has(canonicalKey);
+  }
+
+  public invalidateIfMutating(canonicalKey: string, sourceKind: ToolSourceKind): boolean {
+    if (
+      MUTATING_TOOL_KEYS.has(canonicalKey) ||
+      sourceKind === 'mcp' ||
+      sourceKind === 'custom'
+    ) {
+      if (this.seen.size > 0) {
+        this.seen.clear();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public checkDuplicate(
+    canonicalKey: string,
+    signature: string
+  ): { duplicate: true; priorStep: number; shortCircuitOutput: string } | { duplicate: false } {
+    if (!this.isCacheable(canonicalKey)) return { duplicate: false };
+    const hit = this.seen.get(signature);
+    if (!hit) return { duplicate: false };
+    return {
+      duplicate: true,
+      priorStep: hit.step,
+      shortCircuitOutput:
+        `[Already Executed at Step ${hit.step} — Unchanged] You already ran ${hit.toolName} with these exact arguments earlier in this turn and no workspace mutations have occurred since. ` +
+        `Use the result already in your conversation history—do NOT repeat this call. Move on to editing, running a different check, or giving your final response now.`,
+    };
+  }
+
+  public recordCompleted(
+    canonicalKey: string,
+    signature: string,
+    step: number,
+    toolName: string
+  ): void {
+    if (!this.isCacheable(canonicalKey)) return;
+    this.seen.set(signature, { step, toolName });
+  }
+}
+
+/**
+ * Serializes an assistant message containing recorded tool calls back into structured
+ * OpenAI tool_calls + role:"tool" pairs (or paired text <tool_call> + role:"user" results
+ * when native tools are disabled), preserving exact tool history across turns and rebuilds.
+ */
+export function serializeToolCallsToLlmMessages(
+  msg: AgentMessage,
+  options: { nativeToolsDisabled: boolean; keepFullOutputs: boolean }
+): Array<Record<string, unknown>> {
+  const calls = msg.toolCalls || [];
+  if (calls.length === 0) {
+    return msg.content.trim() ? [{ role: 'assistant', content: msg.content }] : [];
+  }
+
+  const formatOutput = (tc: ToolCallRecord): string => {
+    const raw = tc.output || (tc.status === 'completed' ? '(completed with no output)' : `(${tc.status})`);
+    if (tc.prunedOutput) {
+      return raw.slice(0, 260);
+    }
+    const maxLen = options.keepFullOutputs ? 6000 : 1200;
+    return raw.length > maxLen ? `${raw.slice(0, maxLen)}\n...[truncated]` : raw;
+  };
+
+  const resolveSchemaToolName = (tc: ToolCallRecord): string => {
+    if (tc.sourceKind === 'skill') return 'use_skill';
+    if (tc.sourceKind === 'mcp') return tc.name;
+    return tc.displayName || tc.name;
+  };
+
+  if (options.nativeToolsDisabled) {
+    const textCallBlocks = calls
+      .map((tc) => {
+        const name = resolveSchemaToolName(tc);
+        const safeArgsJson = JSON.stringify(tc.args || {});
+        return `<tool_call>{"name":${JSON.stringify(name)},"arguments":${safeArgsJson}}</tool_call>`;
+      })
+      .join('\n');
+    const resultsText = calls
+      .map((tc) => `[Tool Result: ${resolveSchemaToolName(tc)} (${tc.status})]\n${formatOutput(tc)}`)
+      .join('\n\n');
+    return [
+      {
+        role: 'assistant',
+        content: [msg.content.trim(), textCallBlocks].filter(Boolean).join('\n'),
+      },
+      {
+        role: 'user',
+        content: resultsText,
+      },
+    ];
+  }
+
+  const assistantEntry: Record<string, unknown> = {
+    role: 'assistant',
+    content: msg.content.trim() ? msg.content : null,
+    tool_calls: calls.map((tc) => ({
+      id: tc.id,
+      type: 'function',
+      function: {
+        name: resolveSchemaToolName(tc),
+        arguments: JSON.stringify(tc.args || {}),
+      },
+    })),
+  };
+
+  const toolEntries: Array<Record<string, unknown>> = calls.map((tc) => ({
+    role: 'tool',
+    tool_call_id: tc.id,
+    content: formatOutput(tc),
+  }));
+
+  return [assistantEntry, ...toolEntries];
 }
 
 export class AgentOrchestrator extends EventEmitter {
@@ -1158,6 +2385,24 @@ export class AgentOrchestrator extends EventEmitter {
       syncDisabledTools: patch.disabledTools !== undefined,
       syncHooks: patch.hooks !== undefined,
     });
+    if (patch.activeWorkspace) {
+      const resolvedKey = normalizeWorkspaceKey(this.config.activeWorkspace);
+      const lastId = this.config.workspacePrefs?.lastSessionId;
+      const lastSession = lastId ? this.sessions.get(lastId) : undefined;
+      if (
+        lastSession &&
+        lastSession.status === 'idle' &&
+        lastSession.messages.length === 0 &&
+        normalizeWorkspaceKey(lastSession.workspacePath) !== resolvedKey
+      ) {
+        lastSession.workspacePath = this.config.activeWorkspace;
+        lastSession.updatedAt = Date.now();
+        this.restoredKvBySession.delete(lastSession.id);
+        this.refreshSessionBudget(lastSession);
+        saveSessionToDisk(lastSession);
+        this.emit('session-update', lastSession);
+      }
+    }
     if (patch.autoCompact !== undefined) {
       for (const s of this.sessions.values()) {
         this.refreshSessionBudget(s);
@@ -1394,13 +2639,27 @@ export class AgentOrchestrator extends EventEmitter {
   public updateSessionMeta(
     sessionId: string,
     patch: Partial<
-      Pick<AgentSession, 'title' | 'agentId' | 'personaId' | 'mode' | 'modelAlias' | 'verification'>
+      Pick<
+        AgentSession,
+        'title' | 'workspacePath' | 'agentId' | 'personaId' | 'mode' | 'modelAlias' | 'verification'
+      >
     >
   ): AgentSession {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error('Session not found.');
 
     if (patch.title !== undefined) session.title = patch.title.trim() || session.title;
+    if (patch.workspacePath !== undefined && patch.workspacePath.trim()) {
+      const resolved = resolveWorkspaceRoot(patch.workspacePath);
+      if (
+        normalizeWorkspaceKey(session.workspacePath) !== normalizeWorkspaceKey(resolved) &&
+        session.messages.length === 0 &&
+        session.status === 'idle'
+      ) {
+        session.workspacePath = resolved;
+        this.restoredKvBySession.delete(session.id);
+      }
+    }
 
     // 1. Build / Plan mode updates ONLY affect mode & core agentId — never personaId
     if (patch.mode === 'build' || patch.mode === 'plan') {
@@ -1610,6 +2869,7 @@ export class AgentOrchestrator extends EventEmitter {
     this.sessions.delete(sessionId);
     this.sessionAllowedPermissions.delete(sessionId);
     deleteSessionKvCache(sessionId);
+    deleteSessionAttachments(sessionId);
     deleteSessionFromDisk(sessionId);
     this.emit('session-deleted', { id: sessionId });
   }
@@ -1770,7 +3030,7 @@ export class AgentOrchestrator extends EventEmitter {
         if (tc.output.length > 500) {
           const preview = tc.output.replace(/\s+/g, ' ').trim().slice(0, 140);
           const originalChars = tc.output.length;
-          tc.output = `${preview} ... [Tool output pruned (${originalChars.toLocaleString()} chars) during compaction — re-run ${tc.displayName || tc.name} if full contents are needed]`;
+          tc.output = `${preview} ... [Earlier output trimmed (${originalChars.toLocaleString()} chars) to save context — use what you already know; only re-read specific lines if strictly required for a new edit]`;
           tc.prunedOutput = true;
           prunedCount += 1;
           tokensSaved += Math.max(0, outTokens - estimateTextTokens(tc.output));
@@ -1982,10 +3242,91 @@ export class AgentOrchestrator extends EventEmitter {
     return sections.join('\n');
   }
 
+  private resolveSessionVisionStatus(
+    modelAlias: string,
+    isRemoteModel: boolean
+  ): { active: boolean; modelLooksVisionCapable: boolean; reason: string } {
+    if (isRemoteModel) {
+      return {
+        active: true,
+        modelLooksVisionCapable: true,
+        reason: 'remote provider',
+      };
+    }
+
+    const daemonCfg = this.lifecycle.getConfig();
+    const entry = daemonCfg.models[modelAlias];
+    const runtimeStatus = this.lifecycle.getStatus();
+    const liveVision = this.lifecycle.getActiveServerVision(modelAlias);
+    const cmdHasMmproj = Boolean(
+      runtimeStatus.activeAlias === modelAlias &&
+        runtimeStatus.lastCommand?.some((a) => /^--?mmproj(?:=|$)/i.test(a.trim()))
+    );
+    const flagMmproj =
+      typeof entry?.llamaArgs?.flags?.mmproj === 'string' &&
+      entry.llamaArgs.flags.mmproj.trim().length > 0;
+    const extraHasMmproj = Boolean(
+      entry?.llamaArgs?.extraArgs?.some((a) => /^--?mmproj(?:=|$)/i.test(a.trim()))
+    );
+    const noMmprojFlag =
+      entry?.llamaArgs?.flags?.noMmproj === true ||
+      Boolean(entry?.llamaArgs?.extraArgs?.some((a) => a.trim() === '--no-mmproj'));
+
+    const detected = entry
+      ? detectModelCapabilities({
+          alias: entry.alias,
+          ggufPath: entry.ggufPath,
+          hfRepo: entry.hfRepo,
+          hfFile: entry.hfFile,
+          architecture: entry.architecture,
+          mmproj: flagMmproj ? String(entry.llamaArgs.flags?.mmproj) : null,
+          extraArgs: entry.llamaArgs?.extraArgs,
+        })
+      : null;
+
+    const modelLooksVisionCapable = Boolean(
+      entry?.capabilities.includes('vision') || detected?.isVision || cmdHasMmproj || flagMmproj || extraHasMmproj
+    );
+
+    if (liveVision === true) {
+      return {
+        active: true,
+        modelLooksVisionCapable: true,
+        reason: 'llama-server /props confirmed modalities.vision=true',
+      };
+    }
+
+    if (liveVision === false) {
+      return {
+        active: false,
+        modelLooksVisionCapable,
+        reason: modelLooksVisionCapable
+          ? `llama-server started "${modelAlias}" with modalities.vision=false (no --mmproj projector loaded). Place the matching mmproj*.gguf file next to the model GGUF (Llamero auto-attaches it) or set --mmproj in Model Config and reload the model.`
+          : `Model "${modelAlias}" is running without a vision projector (modalities.vision=false).`,
+      };
+    }
+
+    // Fallback when /props did not report modalities (e.g. older llama-server or harness mode)
+    const inferredActive = !noMmprojFlag && (cmdHasMmproj || flagMmproj || extraHasMmproj || modelLooksVisionCapable);
+    return {
+      active: inferredActive,
+      modelLooksVisionCapable,
+      reason: inferredActive
+        ? 'inferred from --mmproj or vision capability'
+        : `Model "${modelAlias}" does not advertise vision capability.`,
+    };
+  }
+
   private buildConversationForLlm(
     session: AgentSession,
     systemPrompt: string,
-    options?: { midTurnContinuation?: boolean; recentToolCarryover?: string }
+    options?: {
+      midTurnContinuation?: boolean;
+      recentToolCarryover?: string;
+      visionEnabled?: boolean;
+      preserveLatestToolOutputs?: boolean;
+      nativeToolsDisabled?: boolean;
+    }
   ): Array<Record<string, unknown>> {
     const { checkpoint, postMessages } = getActiveWindowSlice(session.messages);
 
@@ -2009,49 +3350,160 @@ export class AgentOrchestrator extends EventEmitter {
       (m) =>
         !m.compactedIntoId &&
         m.role !== 'system' &&
-        (m.content.trim() || (m.toolCalls && m.toolCalls.length > 0))
+        (m.content.trim() ||
+          (m.toolCalls && m.toolCalls.length > 0) ||
+          (m.attachments && m.attachments.length > 0))
     );
 
-    for (const m of activePost) {
+    // Only embed base64 image attachments for the most recent 2 user messages that have images (max 6 images total)
+    const userMsgIdsWithLiveImages = new Set<string>();
+    if (options?.visionEnabled) {
+      let imageTurns = 0;
+      for (let i = activePost.length - 1; i >= 0 && imageTurns < 2; i -= 1) {
+        const msg = activePost[i];
+        if (msg.role === 'user' && msg.attachments?.some((a) => isImageFilePath(a))) {
+          userMsgIdsWithLiveImages.add(msg.id);
+          imageTurns += 1;
+        }
+      }
+    }
+    let remainingImageSlots = 6;
+
+    // Preserve fuller tool outputs for the most recent 2 assistant tool-call turns
+    const recentToolMsgIds = new Set<string>();
+    for (let i = activePost.length - 1; i >= 0 && recentToolMsgIds.size < 2; i -= 1) {
+      const msg = activePost[i];
+      if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
+        recentToolMsgIds.add(msg.id);
+      }
+    }
+
+    const nativeToolsDisabled = Boolean(options?.nativeToolsDisabled);
+    for (let msgIdx = 0; msgIdx < activePost.length; msgIdx += 1) {
+      const m = activePost[msgIdx];
+      const keepFullOutputs =
+        Boolean(options?.preserveLatestToolOutputs) || recentToolMsgIds.has(m.id);
       if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
-        const tcSummary = m.toolCalls
-          .map((tc) => {
-            const snippet = tc.output
-              ? tc.prunedOutput
-                ? tc.output.slice(0, 120)
-                : tc.output.slice(0, 240)
-              : '';
-            const cleanSnippet = snippet.replace(/\s+/g, ' ').trim();
-            return `• ${tc.displayName || tc.name} (${tc.status})${cleanSnippet ? `: ${cleanSnippet}` : ''}`;
-          })
-          .join('\n');
-        const combined = [m.content, tcSummary].filter(Boolean).join('\n\n');
+        const serialized = serializeToolCallsToLlmMessages(m, {
+          nativeToolsDisabled,
+          keepFullOutputs,
+        });
+        for (const entry of serialized) {
+          const prev = conversation[conversation.length - 1];
+          // Merge consecutive plain user messages in text-fallback mode to satisfy strict alternation templates
+          if (
+            entry.role === 'user' &&
+            prev &&
+            prev.role === 'user' &&
+            typeof prev.content === 'string' &&
+            typeof entry.content === 'string'
+          ) {
+            prev.content = `${prev.content}\n\n${entry.content}`;
+          } else {
+            conversation.push(entry);
+          }
+        }
+      } else if (
+        m.role === 'user' &&
+        userMsgIdsWithLiveImages.has(m.id) &&
+        remainingImageSlots > 0 &&
+        m.attachments &&
+        m.attachments.length > 0
+      ) {
+        const loadedImgs: LoadedVisionImage[] = [];
+        const nonImageAttachments: string[] = [];
+        for (const rel of m.attachments) {
+          if (!isImageFilePath(rel)) {
+            nonImageAttachments.push(rel);
+            continue;
+          }
+          if (remainingImageSlots <= 0) continue;
+          try {
+            loadedImgs.push(loadWorkspaceImageForVision(session.workspacePath, rel));
+            remainingImageSlots -= 1;
+          } catch {
+            // skip unreadable or deleted image attachment
+          }
+        }
+        const nonImgNote =
+          nonImageAttachments.length > 0
+            ? `\n[Attached file(s): ${nonImageAttachments.map((a) => formatAttachmentDisplayName(a)).join(', ')}]`
+            : '';
+        if (loadedImgs.length > 0) {
+          const imgSummary = loadedImgs.map((img) => formatLoadedImageSummary(img)).join(', ');
+          const textBody = m.content.trim()
+            ? `${m.content.trim()}${nonImgNote}\n\n[Attached image(s): ${imgSummary}]`
+            : `Please inspect the attached image(s): ${imgSummary}${nonImgNote}`;
+          const parts: Array<Record<string, unknown>> = [
+            { type: 'text', text: textBody },
+            ...loadedImgs.map((img) => ({
+              type: 'image_url',
+              image_url: { url: img.dataUrl },
+            })),
+          ];
+          const prev = conversation[conversation.length - 1];
+          if (prev && prev.role === 'user') {
+            if (Array.isArray(prev.content)) {
+              prev.content.push(...parts);
+            } else if (typeof prev.content === 'string') {
+              prev.content = [{ type: 'text', text: prev.content }, ...parts];
+            } else {
+              conversation.push({ role: 'user', content: parts });
+            }
+          } else {
+            conversation.push({ role: 'user', content: parts });
+          }
+          continue;
+        }
+        const userTextWithFiles = `${m.content}${nonImgNote}`.trim();
         const prev = conversation[conversation.length - 1];
-        if (prev && prev.role === 'assistant' && typeof prev.content === 'string') {
-          prev.content = `${prev.content}\n\n${combined}`;
+        if (prev && prev.role === 'user' && typeof prev.content === 'string') {
+          prev.content = `${prev.content}\n\n${userTextWithFiles}`;
         } else {
-          conversation.push({ role: 'assistant', content: combined });
+          conversation.push({ role: 'user', content: userTextWithFiles });
         }
       } else {
+        const attachHint =
+          m.role === 'user' && m.attachments && m.attachments.length > 0
+            ? `\n[Attached file(s): ${m.attachments.map((a) => `${formatAttachmentDisplayName(a)} (${a})`).join(', ')}]`
+            : '';
+        const textOut = `${m.content}${attachHint}`.trim();
         const prev = conversation[conversation.length - 1];
-        if (prev && prev.role === m.role && typeof prev.content === 'string') {
-          prev.content = `${prev.content}\n\n${m.content}`;
+        const prevHasToolCalls = Boolean(prev && Array.isArray(prev.tool_calls) && prev.tool_calls.length > 0);
+        if (prev && prev.role === m.role && !prevHasToolCalls && typeof prev.content === 'string') {
+          prev.content = `${prev.content}\n\n${textOut}`;
+        } else if (prev && prev.role === m.role && !prevHasToolCalls && Array.isArray(prev.content)) {
+          prev.content.push({ type: 'text', text: textOut });
         } else {
-          conversation.push({ role: m.role, content: m.content });
+          conversation.push({ role: m.role, content: textOut });
         }
       }
     }
 
     // Ensure every Jinja template sees at least one user message after system (e.g. mid-turn auto-compact)
+    // and never ends on a dangling `assistant` turn during mid-turn continuation/pruning.
     const hasUserAfterSystem = conversation.some((m, idx) => idx > 0 && m.role === 'user');
+    const tailMsg = conversation[conversation.length - 1];
     if ((options?.midTurnContinuation || !hasUserAfterSystem) && checkpoint) {
       const carryoverBlock = options?.recentToolCarryover?.trim()
         ? `\n\n## Most Recent Tool Output (Preserved Across Compaction)\n${options.recentToolCarryover.trim()}`
         : '';
+      const continuationText = `Context was automatically compacted above to stay within the model context window. Continue seamlessly from the compacted handoff summary and complete only the remaining work—do NOT repeat already-finished steps.${carryoverBlock}`;
+      if (tailMsg && tailMsg.role === 'user' && typeof tailMsg.content === 'string') {
+        tailMsg.content = `${tailMsg.content}\n\n${continuationText}`;
+      } else if (tailMsg && tailMsg.role === 'user' && Array.isArray(tailMsg.content)) {
+        tailMsg.content.push({ type: 'text', text: continuationText });
+      } else {
+        conversation.push({
+          role: 'user',
+          content: continuationText,
+        });
+      }
+    } else if (options?.midTurnContinuation && tailMsg && tailMsg.role === 'assistant') {
       conversation.push({
         role: 'user',
         content:
-          `Context was automatically compacted above to stay within the model context window. Continue seamlessly from the compacted handoff summary and complete the remaining work without repeating already-finished steps.${carryoverBlock}`,
+          'Continue from the completed tool results above without repeating finished steps, or provide your concise final response if the task is done.',
       });
     }
 
@@ -2466,26 +3918,61 @@ export class AgentOrchestrator extends EventEmitter {
     return session;
   }
 
-  public initAgentsMd(sessionId: string): { path: string; content: string } {
+  public initAgentsMd(
+    sessionId: string,
+    workspacePathOverride?: string
+  ): { path: string; content: string; workspacePath: string; session?: AgentSession } {
     const session = this.sessions.get(sessionId);
-    const workspace = session ? session.workspacePath : this.config.activeWorkspace;
+    const resolvedTarget = resolveWorkspaceForManualAction(
+      session,
+      this.config.activeWorkspace,
+      workspacePathOverride
+    );
+    const workspace = resolveWorkspaceRoot(resolvedTarget.workspacePath || this.config.activeWorkspace);
+    if (session && resolvedTarget.shouldRebindSession) {
+      session.workspacePath = workspace;
+      this.restoredKvBySession.delete(session.id);
+    }
     const draft = generateAgentsMdDraft(workspace);
     const written = writeWorkspaceFile(workspace, 'AGENTS.md', draft);
     if (session) {
+      const now = Date.now();
       if (!session.touchedFiles.includes('AGENTS.md')) {
         session.touchedFiles.push('AGENTS.md');
       }
+      if (session.messages.length === 0 && (session.title === 'New Session' || !session.title.trim())) {
+        session.title = `/init (${path.basename(workspace) || workspace})`;
+      }
+      session.messages.push({
+        id: makeId('msg'),
+        role: 'user',
+        timestamp: now,
+        content: `/init (workspace: ${workspace})`,
+      });
+      const toolCall: ToolCallRecord = {
+        id: makeId('tc'),
+        name: 'write_file',
+        sourceKind: 'builtin',
+        sourceLabel: 'Built-in Tool',
+        displayName: 'write_file',
+        args: { path: 'AGENTS.md', content: draft },
+        status: 'completed',
+        output: `Wrote ${written.relativePath} in ${workspace} (${draft.length} chars).`,
+        durationMs: 0,
+      };
       session.messages.push({
         id: makeId('msg'),
         role: 'assistant',
-        timestamp: Date.now(),
+        timestamp: now + 1,
         content: `Generated \`AGENTS.md\` in \`${workspace}\` with project layout, scripts, and safety guidelines.`,
+        toolCalls: [toolCall],
       });
-      session.updatedAt = Date.now();
+      session.updatedAt = now + 1;
+      this.refreshSessionBudget(session);
       saveSessionToDisk(session);
       this.emit('session-update', session);
     }
-    return { path: written.relativePath, content: draft };
+    return { path: written.relativePath, content: draft, workspacePath: workspace, session };
   }
 
   public async approvePlanAndBuild(sessionId: string): Promise<void> {
@@ -2531,8 +4018,17 @@ export class AgentOrchestrator extends EventEmitter {
   ): Promise<AgentSession> {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error('Session not found.');
-    const text = content.trim();
-    if (!text) throw new Error('Prompt cannot be empty.');
+    const rawText = content.trim();
+    if (!rawText && attachments.length === 0) {
+      throw new Error('Prompt cannot be empty.');
+    }
+    const text =
+      rawText ||
+      (attachments.every((a) => isImageFilePath(a))
+        ? attachments.length === 1
+          ? 'Please inspect this attached image.'
+          : `Please inspect these ${attachments.length} attached images.`
+        : 'Please inspect the attached file(s).');
 
     // Cancel any in-flight turn on this same session so two loops never race or contend for the GPU slot
     if (this.abortControllers.has(sessionId)) {
@@ -2540,7 +4036,14 @@ export class AgentOrchestrator extends EventEmitter {
     }
 
     if (session.messages.length === 0 && session.title === 'New Session') {
-      session.title = text.replace(/\s+/g, ' ').slice(0, 48);
+      const titleSource =
+        rawText ||
+        attachments
+          .slice(0, 2)
+          .map((a) => formatAttachmentDisplayName(a))
+          .join(', ') ||
+        text;
+      session.title = titleSource.replace(/\s+/g, ' ').slice(0, 48);
     }
 
     const userTokens = estimateTextTokens(text);
@@ -2769,8 +4272,9 @@ export class AgentOrchestrator extends EventEmitter {
               type: 'function' as const,
               function: {
                 name: 'ask_question',
-                description:
-                  'Ask the user one or more clarifying multiple-choice questions via an interactive popup. Provide 3 short options per question; the UI automatically includes a write-in Other option.',
+                description: isBuild
+                  ? 'LAST RESORT ONLY in Build mode: ask the user clarifying multiple-choice questions ONLY when requirements have genuinely ambiguous, mutually exclusive product meanings or irreversible destructive impact. Do NOT use for routine technical decisions, coding/architecture choices, or asking permission to execute the requested task—decide autonomously and act.'
+                  : 'Ask the user clarifying multiple-choice questions when planning requirements are underspecified. Provide 3 short options per question; the UI automatically includes a write-in Other option.',
                 parameters: {
                   type: 'object',
                   properties: {
@@ -2815,13 +4319,13 @@ export class AgentOrchestrator extends EventEmitter {
         function: {
           name: 'list_files',
           description:
-            'List subdirectories and files in the active workspace root or inside any specified subdirectory path.',
+            'List subdirectories and files in the active workspace root, a subdirectory, or an external directory path (~/... or absolute path, permission-gated).',
           parameters: {
             type: 'object',
             properties: {
               path: {
                 type: 'string',
-                description: 'Optional relative subdirectory path inside the workspace (defaults to workspace root ".")',
+                description: 'Optional directory path (workspace-relative, "~/...", or absolute path; defaults to workspace root ".")',
               },
               depth: {
                 type: 'number',
@@ -2836,7 +4340,7 @@ export class AgentOrchestrator extends EventEmitter {
         function: {
           name: 'find_files',
           description:
-            'Deeply find files anywhere in the workspace by glob pattern (e.g. "*.tsx", "**/mcp*") or filename/path substring.',
+            'Deeply find files in the workspace or an external directory (~/... or absolute path, permission-gated) by glob pattern (e.g. "*.tsx", "**/mcp*") or filename/path substring.',
           parameters: {
             type: 'object',
             properties: {
@@ -2846,7 +4350,7 @@ export class AgentOrchestrator extends EventEmitter {
               },
               path: {
                 type: 'string',
-                description: 'Optional subdirectory to restrict the search to',
+                description: 'Optional directory to search (workspace-relative, "~/...", or absolute path such as "~" or "~/Downloads")',
               },
               max_results: {
                 type: 'number',
@@ -2861,13 +4365,13 @@ export class AgentOrchestrator extends EventEmitter {
         function: {
           name: 'read_file',
           description:
-            'Read a workspace file with line numbers. Supports optional start_line and end_line for inspecting large files cleanly.',
+            'Read a file with line numbers (supports optional start_line and end_line, workspace-relative or ~/.../absolute paths outside the workspace). Also visually inspects image files (.jpg, .jpeg, .png, .webp, .gif, .bmp) directly when vision is enabled.',
           parameters: {
             type: 'object',
             properties: {
-              path: { type: 'string', description: 'Relative file path inside the workspace' },
-              start_line: { type: 'number', description: 'Optional 1-indexed starting line number' },
-              end_line: { type: 'number', description: 'Optional 1-indexed ending line number (inclusive)' },
+              path: { type: 'string', description: 'File path (workspace-relative, "~/...", or absolute path outside the workspace)' },
+              start_line: { type: 'number', description: 'Optional 1-indexed starting line number (text files only)' },
+              end_line: { type: 'number', description: 'Optional 1-indexed ending line number (inclusive, text files only)' },
             },
             required: ['path'],
           },
@@ -2876,14 +4380,36 @@ export class AgentOrchestrator extends EventEmitter {
       {
         type: 'function',
         function: {
-          name: 'search_files',
+          name: 'view_image',
           description:
-            'Deeply search text or regex patterns across the entire workspace (returns file:line:text matches). Supports optional subdirectory and glob filters.',
+            'Visually inspect one or more image files (.jpg, .jpeg, .png, .webp, .gif, .bmp) in the workspace or at an external path. Loads the image(s) directly into your multimodal vision input so you can see photos, diagrams, UI screenshots, and text inside images without needing OCR.',
           parameters: {
             type: 'object',
             properties: {
-              query: { type: 'string', description: 'Text substring or regex pattern to search for across workspace files' },
-              path: { type: 'string', description: 'Optional subdirectory path to narrow the search' },
+              path: {
+                type: 'string',
+                description: 'Path to a single image file (workspace-relative, "~/...", or absolute path)',
+              },
+              paths: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Optional list of up to 6 image file paths to inspect together in one turn',
+              },
+            },
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'search_files',
+          description:
+            'Deeply search text or regex patterns across the workspace or an external directory (returns file:line:text matches). Supports optional directory path and glob filters.',
+          parameters: {
+            type: 'object',
+            properties: {
+              query: { type: 'string', description: 'Text substring or regex pattern to search for across files' },
+              path: { type: 'string', description: 'Optional directory or file path (workspace-relative, "~/...", or absolute path)' },
               glob: { type: 'string', description: 'Optional filename glob filter (for example "*.ts" or "*.py")' },
               regex: { type: 'boolean', description: 'Set true to force regex matching or false for literal matching' },
             },
@@ -3045,18 +4571,22 @@ export class AgentOrchestrator extends EventEmitter {
                 },
               },
             },
-            {
-              type: 'function' as const,
-              function: {
-                name: 'save_implementation_plan',
-                description: 'Publish or update the structured implementation_plan.md artifact for human review.',
-                parameters: {
-                  type: 'object',
-                  properties: { markdown: { type: 'string' } },
-                  required: ['markdown'],
-                },
-              },
-            },
+            ...(!isBuild
+              ? [
+                  {
+                    type: 'function' as const,
+                    function: {
+                      name: 'save_implementation_plan',
+                      description: 'Publish or update the structured implementation_plan.md artifact for human review.',
+                      parameters: {
+                        type: 'object',
+                        properties: { markdown: { type: 'string' } },
+                        required: ['markdown'],
+                      },
+                    },
+                  },
+                ]
+              : []),
             {
               type: 'function' as const,
               function: {
@@ -3206,11 +4736,12 @@ export class AgentOrchestrator extends EventEmitter {
           type: 'function',
           function: {
             name: 'write_file',
-            description: 'Create or overwrite a file inside the active workspace.',
+            description:
+              'Create or overwrite a file on disk (workspace-relative or ~/.../absolute path outside the workspace, permission-gated). ALWAYS call write_file or patch_file to apply code changes directly to files instead of pasting code blocks into your chat response.',
             parameters: {
               type: 'object',
               properties: {
-                path: { type: 'string', description: 'Relative path inside the workspace' },
+                path: { type: 'string', description: 'File path (workspace-relative, "~/...", or absolute path)' },
                 content: { type: 'string', description: 'Full file contents to write' },
               },
               required: ['path', 'content'],
@@ -3221,12 +4752,13 @@ export class AgentOrchestrator extends EventEmitter {
           type: 'function',
           function: {
             name: 'patch_file',
-            description: 'Replace an exact text snippet inside an existing workspace file.',
+            description:
+              'Edit an existing file on disk by replacing an exact text snippet (omit "N: " line numbers from read_file; supports workspace-relative or ~/.../absolute paths, permission-gated). ALWAYS call patch_file directly instead of pasting updated code or diffs in chat.',
             parameters: {
               type: 'object',
               properties: {
-                path: { type: 'string', description: 'Relative path inside the workspace' },
-                oldText: { type: 'string', description: 'Exact existing snippet to match' },
+                path: { type: 'string', description: 'File path (workspace-relative, "~/...", or absolute path)' },
+                oldText: { type: 'string', description: 'Exact existing snippet to match (without line numbers)' },
                 newText: { type: 'string', description: 'Replacement text' },
               },
               required: ['path', 'oldText', 'newText'],
@@ -3237,11 +4769,15 @@ export class AgentOrchestrator extends EventEmitter {
           type: 'function',
           function: {
             name: 'run_command',
-            description: 'Run a shell command inside the active workspace directory (subject to workspace permissions & terminal policy). Automatically extends while output is streaming.',
+            description: 'Execute a real non-interactive bash shell command on this computer (starts in the active workspace by default, or in an optional cwd such as "~/Downloads" or any path). Use this to run builds, tests, git, file operations outside the workspace, package managers, and system inspection.',
             parameters: {
               type: 'object',
               properties: {
-                command: { type: 'string', description: 'Shell command to execute in workspace root' },
+                command: { type: 'string', description: 'Non-interactive shell command to execute' },
+                cwd: {
+                  type: 'string',
+                  description: 'Optional working directory (supports relative paths, "~/...", or absolute paths; defaults to active workspace)',
+                },
                 timeout_sec: {
                   type: 'number',
                   description: 'Optional idle timeout in seconds (10-600, default 120).',
@@ -3264,6 +4800,10 @@ export class AgentOrchestrator extends EventEmitter {
             type: 'object',
             properties: {
               command: { type: 'string', description: 'Verification shell command to execute' },
+              cwd: {
+                type: 'string',
+                description: 'Optional working directory (defaults to active workspace)',
+              },
               timeout_sec: {
                 type: 'number',
                 description: 'Optional idle timeout in seconds (10-600, default 120).',
@@ -3341,26 +4881,80 @@ export class AgentOrchestrator extends EventEmitter {
           parameters: sanitizeSchemaForLlama(t.function.parameters),
         },
       }))
-      .sort((a, b) => compareAlphaNum(a.function.name, b.function.name));
+      .sort((a, b) => {
+        // In Build mode, never place ask_question at index 0 where small models over-attend to it
+        if (isBuild) {
+          if (a.function.name === 'ask_question' && b.function.name !== 'ask_question') return 1;
+          if (b.function.name === 'ask_question' && a.function.name !== 'ask_question') return -1;
+        }
+        return compareAlphaNum(a.function.name, b.function.name);
+      });
   }
 
   private buildToolingManifestPrompt(
-    _tools: BuiltinToolSpec[],
+    tools: BuiltinToolSpec[],
     workspacePath: string,
-    maxContextTokens?: number
+    maxContextTokens?: number,
+    visionStatus?: { active: boolean; modelLooksVisionCapable: boolean; reason: string },
+    sessionMode: AgentMode = 'build'
   ): string {
+    const hasShellTool = tools.some((t) => t.function.name === 'run_command');
+    const host = getHostEnvironmentSummary();
+    const visionLines: string[] = [];
+    if (visionStatus?.active) {
+      visionLines.push(
+        '',
+        '## Multimodal Vision (Active)',
+        '- You HAVE native multimodal vision enabled and CAN directly see images (.jpg, .jpeg, .png, .webp, .gif, .bmp).',
+        '- Call `view_image({ path })` or `view_image({ paths: ["img1.jpg", "img2.jpg"] })` (or `read_file({ path })`) to visually inspect image files in the workspace. Never claim you cannot see images or fall back to OCR/tesseract when you can view them directly.'
+      );
+    } else if (visionStatus && !visionStatus.active && visionStatus.modelLooksVisionCapable) {
+      visionLines.push(
+        '',
+        '## Multimodal Vision (Projector Not Loaded)',
+        `- ${visionStatus.reason}`
+      );
+    }
+
+    const executionContractLines: string[] =
+      sessionMode === 'build' && hasShellTool
+        ? [
+            '',
+            '## Real Computer & Tool Execution Contract (CRITICAL)',
+            `- You are running LIVE on ${host.username}@${host.hostname} (${host.osName}, home ${host.homeDir}). Plain text in your reply NEVER runs commands or changes files.`,
+            '- ACT FIRST via tools: do NOT narrate "Let me run..." and stop, do NOT paste bash snippets instead of calling `run_command`, and NEVER dump code blocks, diffs, or file contents into chat for the user to copy-paste when you can edit the file directly.',
+            '- EDIT FILES ON DISK: for every requested code or config change, call `patch_file` or `write_file` directly (supports workspace-relative paths as well as `~/...` or absolute paths outside the workspace, subject to approval), then summarize concisely what you changed. Never ask the user to manually replace code in a file.',
+            '- NEVER claim you ran a command, checked a file/directory, moved/created/edited/deleted/installed something, or verified an output unless a tool call in this conversation actually executed and returned that output.',
+            '- FOLLOW THROUGH end-to-end: chain multiple tool calls until the full task is actually done AND verified on the real machine (e.g., verify file moves with `ls`, edits with tests/diagnostics, services with status checks), then report only observed exit codes and outputs.',
+            `- Scope of tools: \`list_files\`, \`find_files\`, \`search_files\`, \`read_file\`, \`view_image\`, \`write_file\`, and \`patch_file\` default to Active Workspace (\`${workspacePath}\`) and also accept \`~/...\` or absolute paths outside the workspace when needed (permission-gated). Use \`run_command\` (with optional \`cwd\`, e.g. \`~/Downloads\` or \`~/llamero\`) for shell pipelines, git, moving/copying files, system services, or hardware inspection.`,
+            '- Shell rules: `run_command` is non-interactive (`/bin/bash -lc` with enriched PATH). Never run interactive TTY commands (`vim`, `less`, `top` without `-b -n1`, password-prompting `sudo`); use non-interactive flags (`--no-pager`, `-y`, `sudo -n` to check passwordless sudo).',
+            '',
+            '## Autonomous Decision-Making & Stop-When-Done Discipline',
+            '- DECIDE AUTONOMOUSLY: Make reasonable engineering, architecture, naming, and implementation choices yourself using codebase conventions. Do NOT bounce routine technical decisions back to the user or ask permission to execute what the user already asked for. Only call `ask_question` when requirements have genuinely ambiguous, mutually exclusive goals or high-risk irreversible impact.',
+            '- DO NOT REPEAT COMPLETED WORK: Remember what you already inspected, edited, and verified in this conversation. Never re-read unchanged files, never repeat identical searches/directory listings, and never re-run passing builds or tests unless you made a new edit since the last run.',
+            '- STOP WHEN DONE: As soon as the requested work is complete and verified, stop calling tools immediately and deliver a concise summary of what changed and what passed.',
+          ]
+        : [
+            '',
+            '## Read-Only Mode Rules',
+            '- You are in READ-ONLY mode (`run_command`, `write_file`, and `patch_file` are disabled). Inspect files via read/search tools, and NEVER claim you ran shell commands or modified files—tell the user to switch to Build mode (`Tab`) if execution or edits are needed.',
+          ];
+
     if (maxContextTokens !== undefined && maxContextTokens <= 6144) {
       return [
         '## Environment (Compact Context Mode)',
-        `- Workspace: ${workspacePath}`,
-        `- Model context is ${maxContextTokens.toLocaleString()} tokens; verbose host inventory and MCP schemas are omitted to preserve working space. Use \`list_files\`, \`search_files\`, \`read_file\`, \`patch_file\`, and \`run_command\` concisely.`,
+        `- Machine: ${host.username}@${host.hostname} | OS: ${host.osName} (${host.arch}) | Home: ${host.homeDir} | Workspace: ${workspacePath}`,
+        `- Model context is ${maxContextTokens.toLocaleString()} tokens; verbose host inventory is omitted. Use \`list_files\`, \`search_files\`, \`read_file\`, \`view_image\`, \`patch_file\`, and \`run_command\` concisely.`,
+        ...executionContractLines,
+        ...visionLines,
       ].join('\n');
     }
-    const host = getHostEnvironmentSummary();
     const wsOrientation = getWorkspaceOrientationSummary(workspacePath);
     const lines: string[] = [
       '## Host & Workspace Environment',
-      `- OS: ${host.osName} (${host.arch}) | Display: ${host.displayServer} | Home: ${host.homeDir} | Shell: ${host.shell}`,
+      `- Machine: ${host.username}@${host.hostname} | OS: ${host.osName} (${host.arch}) | Display: ${host.displayServer}${host.desktopEnvironment ? ` (${host.desktopEnvironment})` : ''} | Home: ${host.homeDir} | Shell: ${host.shell}`,
+      ...(host.gpuSummary.length > 0 ? [`- GPUs: ${host.gpuSummary.join(' ; ')}`] : []),
+      ...(host.commonUserDirs.length > 0 ? [`- Existing Home Dirs: ${host.commonUserDirs.join(', ')}`] : []),
       ...(host.osPackageManagers.length > 0
         ? [`- OS Package Managers: ${host.osPackageManagers.join(', ')}`]
         : []),
@@ -3375,12 +4969,14 @@ export class AgentOrchestrator extends EventEmitter {
         : []),
       ...(host.runtimes.length > 0 ? [`- Core CLIs: ${host.runtimes.join(', ')}`] : []),
       ...(wsOrientation ? wsOrientation.split('\n').map((l) => `- ${l}`) : []),
+      ...executionContractLines,
       '',
       '## Package & Environment Disambiguation Rules',
       ...host.packageManagerGuide.map((rule) => `- ${rule}`),
       '- Never claim a file, app, binary, package, library, or MCP server is missing without checking first.',
       '- Always call `check_installed` first to verify installed software — it automatically inspects PATH binaries, OS packages (`rpm`/`dpkg`/`pacman`/`brew`), Flatpaks, Snaps, standalone `/opt` & AppImage installs, `.desktop` app launchers, Python venvs, Node `node_modules` / global npm, and native libraries in one call.',
-      '- Navigate workspace files with `find_files`, `list_files`, `search_files`, and `read_file` (with `start_line`/`end_line`).',
+      '- Navigate workspace files with `find_files`, `list_files`, `search_files`, `read_file` (with `start_line`/`end_line`), and `view_image` (for `.jpg`/`.png`/`.webp`/`.gif` files).',
+      ...visionLines,
     ];
 
     // Keep skills compact (names only) — full instructions load on demand via `use_skill`
@@ -3467,17 +5063,27 @@ export class AgentOrchestrator extends EventEmitter {
       const attachmentBlocks: string[] = [];
       const agentsMdCap = Math.min(4000, Math.floor(inlineCharBudget * 0.3));
       inlineCharBudget -= agentsMd.exists ? Math.min(agentsMd.content.length, agentsMdCap) : 0;
-      for (const rel of attachments.slice(0, 6)) {
+      for (const rel of attachments.slice(0, 8)) {
+        if (isImageFilePath(rel)) {
+          // Image attachments are delivered as multimodal image_url content parts, never dumped as UTF-8 bytes
+          continue;
+        }
         try {
-          const file = readWorkspaceFile(session.workspacePath, rel);
+          const file = isUploadedAttachmentRef(rel)
+            ? readAttachmentTextFile(session.workspacePath, rel)
+            : readWorkspaceFile(session.workspacePath, rel);
           const take = Math.min(8000, Math.max(0, inlineCharBudget));
           if (take < 300) break;
           inlineCharBudget -= Math.min(take, file.content.length);
-          attachmentBlocks.push(`### Attached File: ${file.relativePath}\n\`\`\`\n${file.content.slice(0, take)}\n\`\`\``);
+          const label = formatAttachmentDisplayName(file.relativePath);
+          attachmentBlocks.push(`### Attached File: ${label} (${file.relativePath})\n\`\`\`\n${file.content.slice(0, take)}\n\`\`\``);
         } catch {
           // skip unreadable attachment
         }
       }
+
+      const visionStatus = this.resolveSessionVisionStatus(modelAlias, isRemoteModel);
+      let visionRuntimeDisabled = !visionStatus.active;
 
       const personaBlock = persona
         ? [
@@ -3510,7 +5116,15 @@ export class AgentOrchestrator extends EventEmitter {
           this.config.terminalPolicy === 'turbo' || session.swarmContext
             ? 'Autonomous Execution: Active — do not pause to ask clarifying questions; execute and coordinate via tools.'
             : '',
-          this.buildToolingManifestPrompt(currentTools, session.workspacePath, preBudget.maxContextTokens),
+          this.buildToolingManifestPrompt(
+            currentTools,
+            session.workspacePath,
+            preBudget.maxContextTokens,
+            visionRuntimeDisabled
+              ? { ...visionStatus, active: false }
+              : visionStatus,
+            session.mode
+          ),
           agentsMdSnippet ? `\n## Workspace AGENTS.md\n${agentsMdSnippet}` : '',
           attachmentBlocks.length > 0 ? `\n## Referenced Files\n${attachmentBlocks.join('\n\n')}` : '',
         ]
@@ -3524,7 +5138,11 @@ export class AgentOrchestrator extends EventEmitter {
       const lastUserMsg = [...session.messages].reverse().find((m) => m.role === 'user');
 
       // Build active LLM conversation starting strictly from the latest compaction checkpoint
-      let conversation = this.buildConversationForLlm(session, systemPrompt);
+      let nativeToolsDisabled = false;
+      let conversation = this.buildConversationForLlm(session, systemPrompt, {
+        visionEnabled: !visionRuntimeDisabled,
+        nativeToolsDisabled,
+      });
       let toolSchemaTokens = estimatePayloadTokens(tools);
       const preTurnTokens = Math.max(
         session.usage?.contextTokens || 0,
@@ -3544,19 +5162,46 @@ export class AgentOrchestrator extends EventEmitter {
           signal: controller.signal,
         });
         budget = this.refreshSessionBudget(session);
-        conversation = this.buildConversationForLlm(session, systemPrompt);
+        conversation = this.buildConversationForLlm(session, systemPrompt, {
+          visionEnabled: !visionRuntimeDisabled,
+          nativeToolsDisabled,
+        });
       }
 
-      // Unlimited tool/skill/MCP calling loop — human Stop/Interrupt controls termination
+      // Inspect earlier turns in this session so follow-up questions ("what did you change?")
+      // are never misclassified as unbacked claims from Turn 1.
+      let hasPriorSessionToolCalls = false;
+      let hasPriorSessionMutations = false;
+      for (const priorMsg of session.messages) {
+        if (priorMsg.role !== 'assistant' || !priorMsg.toolCalls?.length) continue;
+        for (const tc of priorMsg.toolCalls) {
+          if (tc.status !== 'completed') continue;
+          hasPriorSessionToolCalls = true;
+          const resolvedPrior = this.resolveToolTarget(tc.name, tc.args || {});
+          if (
+            MUTATING_TOOL_KEYS.has(resolvedPrior.canonicalKey) ||
+            resolvedPrior.sourceKind === 'mcp' ||
+            resolvedPrior.sourceKind === 'custom'
+          ) {
+            hasPriorSessionMutations = true;
+          }
+        }
+      }
+
+      // Bounded tool/skill/MCP calling loop with loop-guard, cycle detection, and read deduplication
+      const maxTurnSteps = session.swarmContext ? MAX_SWARM_STEPS_PER_TURN : MAX_AGENT_STEPS_PER_TURN;
+      let turnStepCount = 0;
       let overflowRetries = 0;
       let stepsSinceLastCompact = 2;
-      let nativeToolsDisabled = false;
       let turnEditedFiles = false;
+      let turnToolCallsExecuted = 0;
+      let turnMutatingOrShellCalls = 0;
+      let executionGuardRetries = 0;
       let verifyAttempts = 0;
-      let lastToolSignature = '';
-      let consecutiveSameToolCount = 0;
       const recentToolSignatures: string[] = [];
+      const readDeduplicator = new TurnReadDeduplicator();
       let consecutiveErrorSteps = 0;
+      let forceNoToolsWrapUp = false;
       while (!controller.signal.aborted) {
         let holdsGpuSlot = false;
         let rawToolCalls: Array<{ id: string; name: string; argsText: string }> = [];
@@ -3564,6 +5209,7 @@ export class AgentOrchestrator extends EventEmitter {
         let exactOutputTokens: number | null = null;
         let overflowErrorText: string | null = null;
         let toolCompatFallbackReason: string | null = null;
+        let visionCompatFallbackReason: string | null = null;
         let capturedReasoning = '';
         let finishReason: string | null = null;
         let assistantMsg: AgentMessage | null = null;
@@ -3638,11 +5284,12 @@ export class AgentOrchestrator extends EventEmitter {
           session.messages.push(assistantMsg);
           this.emit('session-update', session);
 
-          const activeToolsPayload = nativeToolsDisabled || tools.length === 0 ? undefined : tools;
+          const activeToolsPayload =
+            forceNoToolsWrapUp || nativeToolsDisabled || tools.length === 0 ? undefined : tools;
           this.lifecycle.addLog(
             'info',
             'agent',
-            `Dispatching turn for "${modelAlias}" (messages=${conversation.length}, tools=${activeToolsPayload?.length ?? 0}${nativeToolsDisabled ? ' [text-fallback]' : ''}, estTokens=${estPromptTokens.toLocaleString()}, ctxLimit=${budget.maxContextTokens.toLocaleString()})`
+            `Dispatching turn for "${modelAlias}" (step=${turnStepCount + 1}/${maxTurnSteps}, messages=${conversation.length}, tools=${activeToolsPayload?.length ?? 0}${nativeToolsDisabled ? ' [text-fallback]' : ''}${forceNoToolsWrapUp ? ' [wrap-up]' : ''}, estTokens=${estPromptTokens.toLocaleString()}, ctxLimit=${budget.maxContextTokens.toLocaleString()})`
           );
 
           const requestPayload: Record<string, unknown> = {
@@ -3675,6 +5322,8 @@ export class AgentOrchestrator extends EventEmitter {
             const errTxt = (await res.readText().catch(() => `HTTP ${res.status}`)) || `HTTP ${res.status}`;
             if (isContextOverflowError(errTxt) && overflowRetries < 2) {
               overflowErrorText = errTxt;
+            } else if (!visionRuntimeDisabled && isVisionUnsupportedError(errTxt)) {
+              visionCompatFallbackReason = errTxt.slice(0, 260);
             } else if (
               !isRemoteModel &&
               !nativeToolsDisabled &&
@@ -3688,7 +5337,7 @@ export class AgentOrchestrator extends EventEmitter {
             }
           }
 
-          if (!overflowErrorText && !toolCompatFallbackReason) {
+          if (!overflowErrorText && !toolCompatFallbackReason && !visionCompatFallbackReason) {
             if (res.contentType.includes('application/json')) {
               // Handle non-streaming JSON responses cleanly instead of dropping them in the SSE parser
               const rawJson = await res.readText();
@@ -3717,6 +5366,8 @@ export class AgentOrchestrator extends EventEmitter {
                     : payload.error.message || JSON.stringify(payload.error);
                 if (isContextOverflowError(errMsg) && overflowRetries < 2) {
                   overflowErrorText = errMsg;
+                } else if (!visionRuntimeDisabled && isVisionUnsupportedError(errMsg)) {
+                  visionCompatFallbackReason = errMsg.slice(0, 260);
                 } else if (
                   !isRemoteModel &&
                   !nativeToolsDisabled &&
@@ -3778,17 +5429,26 @@ export class AgentOrchestrator extends EventEmitter {
                 if (Array.isArray(msg?.tool_calls)) {
                   rawToolCalls = msg.tool_calls
                     .filter((tc) => Boolean(tc.function?.name))
-                    .map((tc) => ({
-                      id: tc.id || makeId('tc'),
-                      name: tc.function?.name || '',
-                      argsText: tc.function?.arguments || '{}',
-                    }));
+                    .map((tc) => {
+                      const rawArgs = (tc.function as { arguments?: unknown } | undefined)?.arguments;
+                      const argsText =
+                        typeof rawArgs === 'string'
+                          ? rawArgs || '{}'
+                          : rawArgs && typeof rawArgs === 'object'
+                            ? JSON.stringify(rawArgs)
+                            : '{}';
+                      return {
+                        id: tc.id || makeId('tc'),
+                        name: tc.function?.name || '',
+                        argsText,
+                      };
+                    });
                 }
               }
             } else {
               const decoder = new TextDecoder();
               let buf = '';
-              const tcAccum = new Map<number, { id: string; name: string; argsText: string }>();
+              const tcAccum = new Map<number, AccumulatedToolCall>();
               let hasVisibleContent = false;
 
               const processSseLine = (line: string): boolean => {
@@ -3815,6 +5475,11 @@ export class AgentOrchestrator extends EventEmitter {
                       reasoning_content?: string;
                       reasoning?: string;
                       thinking?: string;
+                      tool_calls?: Array<{
+                        index?: number;
+                        id?: string;
+                        function?: { name?: string; arguments?: unknown };
+                      }>;
                     };
                     delta?: {
                       content?: string;
@@ -3824,7 +5489,7 @@ export class AgentOrchestrator extends EventEmitter {
                       tool_calls?: Array<{
                         index?: number;
                         id?: string;
-                        function?: { name?: string; arguments?: string };
+                        function?: { name?: string; arguments?: unknown };
                       }>;
                     };
                   }>;
@@ -3844,6 +5509,10 @@ export class AgentOrchestrator extends EventEmitter {
                     overflowRetries < 2
                   ) {
                     overflowErrorText = errMsg;
+                    return true;
+                  }
+                  if (!visionRuntimeDisabled && isVisionUnsupportedError(errMsg)) {
+                    visionCompatFallbackReason = errMsg.slice(0, 260);
                     return true;
                   }
                   if (
@@ -3929,21 +5598,13 @@ export class AgentOrchestrator extends EventEmitter {
                   });
                 }
 
-                if (Array.isArray(delta?.tool_calls)) {
-                  let latestToolName = '';
-                  for (const tc of delta.tool_calls) {
-                    const idx = tc.index ?? 0;
-                    const curr = tcAccum.get(idx) || {
-                      id: tc.id || makeId('tc'),
-                      name: '',
-                      argsText: '',
-                    };
-                    if (tc.id) curr.id = tc.id;
-                    if (tc.function?.name) curr.name += tc.function.name;
-                    if (tc.function?.arguments) curr.argsText += tc.function.arguments;
-                    tcAccum.set(idx, curr);
-                    if (curr.name) latestToolName = curr.name;
-                  }
+                const incomingToolCalls = Array.isArray(delta?.tool_calls)
+                  ? delta.tool_calls
+                  : Array.isArray(choice?.message?.tool_calls)
+                    ? choice.message.tool_calls
+                    : null;
+                if (incomingToolCalls && incomingToolCalls.length > 0) {
+                  const latestToolName = accumulateStreamToolCallDeltas(tcAccum, incomingToolCalls);
                   if (latestToolName) {
                     setActivity(`Preparing tool call: ${latestToolName}...`);
                   }
@@ -4040,7 +5701,14 @@ export class AgentOrchestrator extends EventEmitter {
                       break;
                     }
                   }
-                  if (shouldStop || overflowErrorText || toolCompatFallbackReason) break;
+                  if (
+                    shouldStop ||
+                    overflowErrorText ||
+                    toolCompatFallbackReason ||
+                    visionCompatFallbackReason
+                  ) {
+                    break;
+                  }
                 }
               } finally {
                 if (stallTimer) clearTimeout(stallTimer);
@@ -4055,7 +5723,12 @@ export class AgentOrchestrator extends EventEmitter {
                 );
               }
               buf += decoder.decode();
-              if (!overflowErrorText && !toolCompatFallbackReason && buf.trim()) {
+              if (
+                !overflowErrorText &&
+                !toolCompatFallbackReason &&
+                !visionCompatFallbackReason &&
+                buf.trim()
+              ) {
                 for (const line of buf.split('\n')) {
                   if (processSseLine(line)) break;
                 }
@@ -4076,7 +5749,8 @@ export class AgentOrchestrator extends EventEmitter {
             }
 
             if (rawToolCalls.length === 0 && assistantMsg.content) {
-              const fallback = extractFallbackTextToolCalls(assistantMsg.content);
+              const allowedNames = new Set(tools.map((t) => t.function.name));
+              const fallback = extractFallbackTextToolCalls(assistantMsg.content, allowedNames);
               if (fallback.calls.length > 0) {
                 rawToolCalls = fallback.calls;
                 assistantMsg.content = fallback.cleanedContent;
@@ -4088,6 +5762,7 @@ export class AgentOrchestrator extends EventEmitter {
             if (
               !overflowErrorText &&
               !toolCompatFallbackReason &&
+              !visionCompatFallbackReason &&
               !controller.signal.aborted &&
               finishReason === 'length' &&
               overflowRetries < 2
@@ -4107,6 +5782,7 @@ export class AgentOrchestrator extends EventEmitter {
             if (
               !overflowErrorText &&
               !toolCompatFallbackReason &&
+              !visionCompatFallbackReason &&
               rawToolCalls.length === 0 &&
               !assistantMsg.content.trim() &&
               capturedReasoning.trim()
@@ -4126,6 +5802,7 @@ export class AgentOrchestrator extends EventEmitter {
             if (
               !overflowErrorText &&
               !toolCompatFallbackReason &&
+              !visionCompatFallbackReason &&
               !controller.signal.aborted &&
               rawToolCalls.length === 0 &&
               !assistantMsg.content.trim() &&
@@ -4152,6 +5829,26 @@ export class AgentOrchestrator extends EventEmitter {
 
         if (!assistantMsg) break;
 
+        // Automatic fallback if upstream llama-server rejected image_url multimodal input (e.g. missing --mmproj)
+        if (visionCompatFallbackReason) {
+          visionRuntimeDisabled = true;
+          if (session.messages[session.messages.length - 1]?.id === assistantMsg.id) {
+            session.messages.pop();
+          }
+          this.lifecycle.addLog(
+            'warn',
+            'vision',
+            `Upstream rejected multimodal image input for "${modelAlias}" (${visionCompatFallbackReason}). Stripping image parts and retrying — verify --mmproj is configured for this model.`
+          );
+          const note =
+            `[Vision unavailable on active server: "${modelAlias}" rejected image input (${visionCompatFallbackReason}). ` +
+            `To enable direct image viewing, place the matching mmproj*.gguf alongside the model GGUF or configure --mmproj in Model Config and reload.]`;
+          conversation = stripImagesFromConversation(conversation, note);
+          session.activity = `Retrying ${modelAlias} without image input (missing --mmproj)...`;
+          this.emit('session-update', session);
+          continue;
+        }
+
         // Automatic fallback retry if llama-server rejected native tools/GBNF or emitted 0 tokens with tools
         if (toolCompatFallbackReason) {
           nativeToolsDisabled = true;
@@ -4166,6 +5863,8 @@ export class AgentOrchestrator extends EventEmitter {
           const fallbackSystem = `${systemPrompt}\n${buildTextToolPromptFallback(tools)}`;
           conversation = this.buildConversationForLlm(session, fallbackSystem, {
             midTurnContinuation: conversation.length > 2,
+            visionEnabled: !visionRuntimeDisabled,
+            nativeToolsDisabled: true,
           });
           session.activity = `Retrying ${modelAlias} in compatible tool mode...`;
           this.emit('session-update', session);
@@ -4193,8 +5892,13 @@ export class AgentOrchestrator extends EventEmitter {
             signal: controller.signal,
           });
           budget = this.refreshSessionBudget(session);
-          conversation = this.buildConversationForLlm(session, systemPrompt, {
+          const overflowSystem = nativeToolsDisabled
+            ? `${systemPrompt}\n${buildTextToolPromptFallback(tools)}`
+            : systemPrompt;
+          conversation = this.buildConversationForLlm(session, overflowSystem, {
             midTurnContinuation: true,
+            visionEnabled: !visionRuntimeDisabled,
+            nativeToolsDisabled,
           });
           continue;
         }
@@ -4230,7 +5934,97 @@ export class AgentOrchestrator extends EventEmitter {
         };
         session.tokenEstimate = session.usage.contextTokens;
 
-        if (rawToolCalls.length === 0) {
+        if (rawToolCalls.length === 0 || forceNoToolsWrapUp) {
+          // Execution Integrity & Follow-Through Guard: catch models that claim they ran commands/edits
+          // without calling tools, announce "Let me check..." and stop, dump code blocks instead of editing files,
+          // or paste bash instead of running it. Never fire during a forced loop/budget wrap-up turn.
+          const hasShellTool = tools.some((t) => t.function.name === 'run_command');
+          const hasEditTools = tools.some(
+            (t) => t.function.name === 'patch_file' || t.function.name === 'write_file'
+          );
+          const unbacked =
+            !forceNoToolsWrapUp && !controller.signal.aborted
+              ? detectUnbackedActionResponse({
+                  userPrompt: lastUserMsg?.content || '',
+                  assistantText: assistantMsg.content || '',
+                  mode: session.mode,
+                  hasShellTool,
+                  hasEditTools,
+                  hasAnyTools: tools.length > 0,
+                  turnToolCallsExecuted,
+                  turnMutatingOrShellCalls,
+                  turnEditedFiles,
+                  hasPriorSessionToolCalls,
+                  hasPriorSessionMutations,
+                })
+              : null;
+          if (unbacked) {
+            if (executionGuardRetries < 2) {
+              executionGuardRetries += 1;
+              this.lifecycle.addLog(
+                'warn',
+                'agent',
+                `Execution guard triggered (${unbacked.reason}, retry ${executionGuardRetries}/2) for "${modelAlias}": ${unbacked.detail}`
+              );
+              const discardedText = assistantMsg.content || '';
+              if (session.messages[session.messages.length - 1]?.id === assistantMsg.id) {
+                session.messages.pop();
+              }
+              conversation.push({ role: 'assistant', content: discardedText });
+              const manualDirective = parseManualToolDirective(lastUserMsg?.content || '');
+              const requestedToolName = manualDirective?.toolName || 'list_files';
+              const guardPrompt =
+                unbacked.reason === 'manual_tool_skipped'
+                  ? manualDirective?.kind === 'init'
+                    ? `[EXECUTION GUARD — /init MUST INSPECT & WRITE AGENTS.md] ${unbacked.detail} You are operating in \`${session.workspacePath}\`. Inspect the workspace with \`list_files\`/\`read_file\` if you have not already, then call \`write_file\` (or \`patch_file\`) right now to create or update \`AGENTS.md\` on disk in \`${session.workspacePath}\`.`
+                    : `[EXECUTION GUARD — MANUAL TOOL INVOCATION REQUIRED] ${unbacked.detail} The user explicitly invoked \`${requestedToolName}\` in \`${session.workspacePath}\`. Call the \`${requestedToolName}\` tool right now and report its actual output instead of replying in prose.`
+                  : unbacked.reason === 'phantom_claim'
+                    ? `[EXECUTION GUARD — NO TOOLS WERE ACTUALLY RUN] ${unbacked.detail} Writing text NEVER executes commands or modifies files on this computer. You MUST actually invoke your tools (run_command, read_file, patch_file, write_file, list_files, check_installed) right now to perform the requested work and verify the real result. Do NOT report completion until the tools have actually executed.`
+                    : unbacked.reason === 'stalled_intent'
+                      ? `[EXECUTION GUARD — FOLLOW THROUGH] ${unbacked.detail} Do not stop after announcing your next step—invoke the required tool right now and carry the task all the way to verified completion.`
+                      : unbacked.reason === 'narrated_code'
+                        ? `[EXECUTION GUARD — EDIT THE FILE DIRECTLY, DO NOT PASTE CODE] ${unbacked.detail} You are in Build mode with live patch_file and write_file tools. Do NOT dump code blocks or diffs into chat for the user to copy-paste. Call patch_file or write_file right now to apply your changes directly to the file on disk (or run_command if the file is outside the active workspace), then briefly report what you changed.`
+                        : `[EXECUTION GUARD — EXECUTE INSTEAD OF PRINTING] ${unbacked.detail} You are in Build mode with live run_command access on this computer. Invoke run_command right now to execute and verify the requested task instead of pasting shell commands for the user (unless interactive sudo/password input is genuinely required, in which case state that explicitly).`;
+              const fallbackTagHint =
+                unbacked.reason === 'manual_tool_skipped'
+                  ? `<tool_call>{"name":"${requestedToolName}","arguments":{...}}</tool_call>`
+                  : unbacked.reason === 'narrated_code'
+                    ? `<tool_call>{"name":"patch_file","arguments":{"path":"...","oldText":"...","newText":"..."}}</tool_call> (or write_file with {"path":"...","content":"..."})`
+                    : `<tool_call>{"name":"run_command","arguments":{"command":"..."}}</tool_call>`;
+              conversation.push({
+                role: 'user',
+                content:
+                  executionGuardRetries === 2 && !nativeToolsDisabled
+                    ? `${guardPrompt}\nIf native tool calls are not triggering, emit a tool call block directly like: ${fallbackTagHint}`
+                    : guardPrompt,
+              });
+              session.activity =
+                unbacked.reason === 'manual_tool_skipped'
+                  ? `Invoking ${requestedToolName} (${executionGuardRetries}/2)...`
+                  : unbacked.reason === 'narrated_code'
+                    ? `Applying code changes to disk (${executionGuardRetries}/2)...`
+                    : `Enforcing real tool execution (${executionGuardRetries}/2)...`;
+              this.emit('session-update', session);
+              continue;
+            }
+            if (
+              unbacked.reason === 'phantom_claim' ||
+              unbacked.reason === 'narrated_code' ||
+              unbacked.reason === 'manual_tool_skipped'
+            ) {
+              this.lifecycle.addLog(
+                'warn',
+                'agent',
+                `Execution guard exhausted retries for "${modelAlias}" (${unbacked.detail}); flagging response.`
+              );
+              const notice =
+                unbacked.reason === 'narrated_code'
+                  ? '> **Execution Notice:** Code was shown above, but no workspace files were actually modified on disk during this turn.'
+                  : '> **Execution Notice:** No shell commands or file edits were actually executed during this turn — verify before assuming any changes were applied.';
+              assistantMsg.content = `${assistantMsg.content}\n\n---\n${notice}`.trim();
+            }
+          }
+
           // Bounded "Fix-Until-Green" Verification Loop (Build mode only, after file edits)
           if (
             session.mode === 'build' &&
@@ -4320,56 +6114,67 @@ export class AgentOrchestrator extends EventEmitter {
           break;
         }
 
-        // Identical tool-call loop guard (prevents local models from spinning forever on the same call)
-        const batchSignature = rawToolCalls
-          .map((tc) => `${normalizeUniversalName(tc.name, tc.name)}:${(tc.argsText || '').trim()}`)
-          .join('|');
-        if (batchSignature && batchSignature === lastToolSignature) {
-          consecutiveSameToolCount += 1;
-        } else {
-          lastToolSignature = batchSignature;
-          consecutiveSameToolCount = 1;
-        }
+        // Pre-parse tool arguments FIRST so loop detection, read deduplication, and assistant.tool_calls
+        // all operate on canonical sorted-key JSON and normalized tool identities.
+        const preparedCalls = rawToolCalls.map((tc) => {
+          const parsedResult = tryParseToolArgsJson(tc.argsText || '{}');
+          const safeArgsJson = parsedResult.ok
+            ? JSON.stringify(parsedResult.value)
+            : JSON.stringify({ _invalid_json: (tc.argsText || '').slice(0, 300) });
+          const resolvedTool = this.resolveToolTarget(
+            tc.name,
+            parsedResult.ok ? parsedResult.value : {}
+          );
+          const callSignature = canonicalizeToolCallSignature(
+            resolvedTool.canonicalKey,
+            parsedResult.ok ? parsedResult.value : null,
+            tc.argsText || ''
+          );
+          return { tc, parsedResult, safeArgsJson, resolvedTool, callSignature };
+        });
+
+        turnStepCount += 1;
+
+        // Canonical loop, cycle (A->B->A->B, A->B->C->A->B->C), & turn-step ceiling guard
+        const batchSignature = preparedCalls.map((p) => p.callSignature).join('|');
         if (batchSignature) {
           recentToolSignatures.push(batchSignature);
-          if (recentToolSignatures.length > 8) recentToolSignatures.shift();
         }
-        const isPingPongLoop =
-          recentToolSignatures.length >= 6 &&
-          (() => {
-            const n = recentToolSignatures.length;
-            const a = recentToolSignatures[n - 6];
-            const b = recentToolSignatures[n - 5];
-            return (
-              a !== b &&
-              recentToolSignatures[n - 4] === a &&
-              recentToolSignatures[n - 3] === b &&
-              recentToolSignatures[n - 2] === a &&
-              recentToolSignatures[n - 1] === b
-            );
-          })();
-        if (consecutiveSameToolCount >= 6 || isPingPongLoop) {
-          const reasonLabel = isPingPongLoop
-            ? 'model alternated between the same two identical tool calls 3 times in a row'
-            : `model called the exact same tool with identical arguments ${consecutiveSameToolCount} times in a row`;
+        const loopCheck = detectToolCallLoop(recentToolSignatures);
+        const hitStepLimit = turnStepCount > maxTurnSteps;
+
+        if (loopCheck.action === 'stop' || hitStepLimit) {
+          const reasonLabel = hitStepLimit
+            ? `reached the ${maxTurnSteps}-step per-turn safety limit`
+            : loopCheck.reason || 'repeated tool call loop detected';
           this.lifecycle.addLog(
             'warn',
             'agent',
-            `Loop guard stopped session ${session.id}: ${reasonLabel} (${batchSignature.slice(0, 120)}).`
+            `Loop/step guard triggered for session ${session.id}: ${reasonLabel} (${batchSignature.slice(0, 120)}).`
           );
-          assistantMsg.content = `${assistantMsg.content}\n\n---\n**Stopped repeated tool loop**: ${reasonLabel}.`.trim();
-          session.status = 'idle';
-          session.activity = null;
-          session.updatedAt = Date.now();
-          saveSessionToDisk(session);
+          if (session.messages[session.messages.length - 1]?.id === assistantMsg.id) {
+            session.messages.pop();
+          }
+          forceNoToolsWrapUp = true;
+          const wrapPrompt = `[Harness Guard — Tools Disabled] Stopped further tool execution because: ${reasonLabel}. Do NOT attempt any more tool calls. Provide a concise, honest final response summarizing what was already completed, verified, or blocked.`;
+          const lastConv = conversation[conversation.length - 1];
+          if (lastConv && lastConv.role === 'user' && typeof lastConv.content === 'string') {
+            lastConv.content = `${lastConv.content}\n\n${wrapPrompt}`;
+          } else {
+            conversation.push({ role: 'user', content: wrapPrompt });
+          }
+          session.activity = 'Wrapping up final response...';
           this.emit('session-update', session);
-          break;
+          continue;
         }
 
-        // Execute requested tool calls with permission checks
+        // Execute requested tool calls with permission checks & unchanged-read deduplication
         if (nativeToolsDisabled) {
-          const textCallBlocks = rawToolCalls
-            .map((tc) => `<tool_call>{"name":${JSON.stringify(tc.name)},"arguments":${tc.argsText || '{}'}}<\/tool_call>`)
+          const textCallBlocks = preparedCalls
+            .map(
+              ({ tc, safeArgsJson }) =>
+                `<tool_call>{"name":${JSON.stringify(tc.name)},"arguments":${safeArgsJson}}<\/tool_call>`
+            )
             .join('\n');
           conversation.push({
             role: 'assistant',
@@ -4379,18 +6184,19 @@ export class AgentOrchestrator extends EventEmitter {
           conversation.push({
             role: 'assistant',
             content: assistantMsg.content || null,
-            tool_calls: rawToolCalls.map((tc) => ({
+            tool_calls: preparedCalls.map(({ tc, safeArgsJson }) => ({
               id: tc.id,
               type: 'function',
-              function: { name: tc.name, arguments: tc.argsText || '{}' },
+              function: { name: tc.name, arguments: safeArgsJson },
             })),
           });
         }
 
         let pausedForPlanReview = false;
-        for (const tc of rawToolCalls) {
+        const pendingBatchImages: LoadedVisionImage[] = [];
+        const fallbackUserResults: string[] = [];
+        for (const { tc, parsedResult, resolvedTool, callSignature } of preparedCalls) {
           if (controller.signal.aborted) break;
-          const parsedResult = tryParseToolArgsJson(tc.argsText || '{}');
           if (!parsedResult.ok) {
             const badRec: ToolCallRecord = {
               id: tc.id,
@@ -4402,31 +6208,76 @@ export class AgentOrchestrator extends EventEmitter {
             } as ToolCallRecord;
             assistantMsg.toolCalls = assistantMsg.toolCalls || [];
             assistantMsg.toolCalls.push(badRec);
-            conversation.push(
-              nativeToolsDisabled
-                ? { role: 'user', content: `[Tool Result: ${tc.name}]\n${badRec.output}` }
-                : { role: 'tool', tool_call_id: tc.id, content: badRec.output || '' }
-            );
+            if (nativeToolsDisabled) {
+              fallbackUserResults.push(`[Tool Result: ${tc.name}]\n${badRec.output}`);
+            } else {
+              conversation.push({ role: 'tool', tool_call_id: tc.id, content: badRec.output || '' });
+            }
             continue;
           }
+
           const parsedArgs = parsedResult.value;
-          const rec = await this.executeToolWithPolicy(session, assistantMsg, tc.id, tc.name, parsedArgs, controller.signal);
-          const normalizedCallName = normalizeUniversalName(tc.name, tc.name);
-          if (
-            rec.status === 'completed' &&
-            (normalizedCallName === 'write-file' || normalizedCallName === 'patch-file')
-          ) {
-            turnEditedFiles = true;
+          const dupCheck = readDeduplicator.checkDuplicate(resolvedTool.canonicalKey, callSignature);
+          let rec: ToolCallRecord;
+          if (dupCheck.duplicate) {
+            rec = {
+              id: tc.id,
+              name: tc.name,
+              displayName: resolvedTool.displayName,
+              sourceKind: resolvedTool.sourceKind,
+              sourceLabel: resolvedTool.sourceLabel,
+              args: parsedArgs,
+              status: 'completed',
+              output: dupCheck.shortCircuitOutput,
+              durationMs: 0,
+            };
+            assistantMsg.toolCalls = assistantMsg.toolCalls || [];
+            assistantMsg.toolCalls.push(rec);
+            this.emit('session-update', session);
+          } else {
+            rec = await this.executeToolWithPolicy(
+              session,
+              assistantMsg,
+              tc.id,
+              tc.name,
+              parsedArgs,
+              controller.signal,
+              pendingBatchImages,
+              !visionRuntimeDisabled
+            );
+            if (rec.status === 'completed') {
+              turnToolCallsExecuted += 1;
+              readDeduplicator.invalidateIfMutating(resolvedTool.canonicalKey, resolvedTool.sourceKind);
+              readDeduplicator.recordCompleted(
+                resolvedTool.canonicalKey,
+                callSignature,
+                turnStepCount,
+                resolvedTool.displayName
+              );
+              if (
+                MUTATING_TOOL_KEYS.has(resolvedTool.canonicalKey) ||
+                resolvedTool.sourceKind === 'mcp' ||
+                resolvedTool.sourceKind === 'custom'
+              ) {
+                turnMutatingOrShellCalls += 1;
+              }
+            }
+            if (
+              rec.status === 'completed' &&
+              (resolvedTool.canonicalKey === 'write-file' || resolvedTool.canonicalKey === 'patch-file')
+            ) {
+              turnEditedFiles = true;
+            }
           }
+
           const loopNudge =
-            consecutiveSameToolCount >= 4
-              ? `\n\n[Loop Guard Warning] You have called "${tc.name}" with identical arguments ${consecutiveSameToolCount} times in a row. Do NOT repeat the exact same call again — either change your approach/arguments or summarize your findings and finish.`
-              : '';
+            loopCheck.action === 'warn'
+              ? `\n\n[Loop Guard Warning] ${loopCheck.reason}. Do NOT repeat this exact call again — either take a different next action or deliver your concise final response now.`
+              : turnStepCount === maxTurnSteps - 1
+                ? '\n\n[Step Budget Notice] You have 1 tool step remaining in this turn. Wrap up and deliver your final response immediately after this.'
+                : '';
           if (nativeToolsDisabled) {
-            conversation.push({
-              role: 'user',
-              content: `[Tool Result: ${tc.name}]\n${rec.output || '(no output)'}${loopNudge}`,
-            });
+            fallbackUserResults.push(`[Tool Result: ${tc.name}]\n${rec.output || '(no output)'}${loopNudge}`);
           } else {
             conversation.push({
               role: 'tool',
@@ -4435,11 +6286,38 @@ export class AgentOrchestrator extends EventEmitter {
             });
           }
           if (
-            normalizedCallName === 'save-implementation-plan' &&
-            (session.mode === 'plan' || this.config.planReviewPolicy === 'request_review')
+            resolvedTool.canonicalKey === 'save-implementation-plan' &&
+            session.mode === 'plan'
           ) {
             pausedForPlanReview = true;
           }
+        }
+
+        if (nativeToolsDisabled && fallbackUserResults.length > 0) {
+          conversation.push({
+            role: 'user',
+            content: fallbackUserResults.join('\n\n'),
+          });
+        }
+
+        // Inject any images loaded by view_image / read_file in a single follow-up multimodal user turn
+        // (after all role:"tool" messages for this assistant batch, matching llama-server & OpenAI specs)
+        if (pendingBatchImages.length > 0 && !visionRuntimeDisabled) {
+          const cappedImgs = pendingBatchImages.slice(0, 6);
+          const summaryLines = cappedImgs.map((img) => `- ${formatLoadedImageSummary(img)}`).join('\n');
+          conversation.push({
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: `[Visual inspection — ${cappedImgs.length} image(s) loaded by your tool call above]\n${summaryLines}\n\nExamine the image(s) directly and continue answering the user's request.`,
+              },
+              ...cappedImgs.map((img) => ({
+                type: 'image_url',
+                image_url: { url: img.dataUrl },
+              })),
+            ],
+          });
         }
 
         const batchToolCalls = assistantMsg.toolCalls || [];
@@ -4448,19 +6326,23 @@ export class AgentOrchestrator extends EventEmitter {
         } else {
           consecutiveErrorSteps = 0;
         }
-        if (consecutiveErrorSteps >= 8) {
+        if (consecutiveErrorSteps >= 4) {
           this.lifecycle.addLog(
             'warn',
             'agent',
-            `Error-streak guard stopped session ${session.id}: ${consecutiveErrorSteps} consecutive tool batches failed.`
+            `Error-streak guard triggered for session ${session.id}: ${consecutiveErrorSteps} consecutive tool batches failed.`
           );
-          assistantMsg.content = `${assistantMsg.content}\n\n---\n**Stopped repeated tool errors**: ${consecutiveErrorSteps} consecutive tool calls failed without progress.`.trim();
-          session.status = 'idle';
-          session.activity = null;
-          session.updatedAt = Date.now();
+          forceNoToolsWrapUp = true;
+          const errWrapPrompt = `[Harness Guard — Tools Disabled] ${consecutiveErrorSteps} consecutive tool calls failed without progress. Stop calling tools and concisely report the blocker and what was already completed.`;
+          const lastConvErr = conversation[conversation.length - 1];
+          if (lastConvErr && lastConvErr.role === 'user' && typeof lastConvErr.content === 'string') {
+            lastConvErr.content = `${lastConvErr.content}\n\n${errWrapPrompt}`;
+          } else {
+            conversation.push({ role: 'user', content: errWrapPrompt });
+          }
           saveSessionToDisk(session);
           this.emit('session-update', session);
-          break;
+          continue;
         }
 
         // Refresh tools & system prompt manifest in case manage_mcp or lazy MCP execution connected new MCP tools mid-turn
@@ -4473,7 +6355,9 @@ export class AgentOrchestrator extends EventEmitter {
             ? `${systemPrompt}\n${buildTextToolPromptFallback(tools)}`
             : systemPrompt;
           if (conversation[0] && conversation[0].role === 'system') {
-            const rebuiltHead = this.buildConversationForLlm(session, effectiveSys)[0];
+            const rebuiltHead = this.buildConversationForLlm(session, effectiveSys, {
+              nativeToolsDisabled,
+            })[0];
             if (rebuiltHead) conversation[0] = rebuiltHead;
           }
         }
@@ -4519,9 +6403,38 @@ export class AgentOrchestrator extends EventEmitter {
           stepsSinceLastCompact = 0;
           const { activeMessages } = getActiveWindowSlice(session.messages);
           const { prunedCount } = this.pruneOldToolOutputs(activeMessages, budget);
+          const reattachPendingImages = (conv: Array<Record<string, unknown>>) => {
+            if (pendingBatchImages.length === 0 || visionRuntimeDisabled) return conv;
+            const cappedImgs = pendingBatchImages.slice(0, 6);
+            const summaryLines = cappedImgs.map((img) => `- ${formatLoadedImageSummary(img)}`).join('\n');
+            conv.push({
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: `[Visual inspection — ${cappedImgs.length} image(s) loaded by your tool call above]\n${summaryLines}\n\nExamine the image(s) directly and continue answering the user's request.`,
+                },
+                ...cappedImgs.map((img) => ({
+                  type: 'image_url',
+                  image_url: { url: img.dataUrl },
+                })),
+              ],
+            });
+            return conv;
+          };
+          const midTurnSys = nativeToolsDisabled
+            ? `${systemPrompt}\n${buildTextToolPromptFallback(tools)}`
+            : systemPrompt;
           if (prunedCount > 0) {
-            const rebuilt = this.buildConversationForLlm(session, systemPrompt);
-            const afterPruneTokens = estimatePayloadTokens(rebuilt) + toolSchemaTokens;
+            const rebuilt = reattachPendingImages(
+              this.buildConversationForLlm(session, midTurnSys, {
+                midTurnContinuation: true,
+                visionEnabled: !visionRuntimeDisabled,
+                preserveLatestToolOutputs: true,
+                nativeToolsDisabled,
+              })
+            );
+            const afterPruneTokens = estimatePayloadTokens(rebuilt) + (nativeToolsDisabled ? 0 : toolSchemaTokens);
             if (afterPruneTokens < Math.floor(budget.autoCompactThresholdTokens * 0.85)) {
               conversation = rebuilt;
               session.usage.contextTokens = afterPruneTokens;
@@ -4536,10 +6449,14 @@ export class AgentOrchestrator extends EventEmitter {
             signal: controller.signal,
           });
           budget = this.refreshSessionBudget(session);
-          conversation = this.buildConversationForLlm(session, systemPrompt, {
-            midTurnContinuation: true,
-            recentToolCarryover: latestToolCarryover,
-          });
+          conversation = reattachPendingImages(
+            this.buildConversationForLlm(session, midTurnSys, {
+              midTurnContinuation: true,
+              recentToolCarryover: latestToolCarryover,
+              visionEnabled: !visionRuntimeDisabled,
+              nativeToolsDisabled,
+            })
+          );
         }
 
         saveSessionToDisk(session);
@@ -4752,11 +6669,8 @@ export class AgentOrchestrator extends EventEmitter {
         await this.executeToolWithPolicy(session, assistantMsg, makeId('tc'), 'read_board', { last: 10 }, signal);
       }
 
-      // Update live Task Checklist artifact
-      const isPlanFlow =
-        !session.swarmContext &&
-        (session.mode === 'plan' ||
-          (this.config.planReviewPolicy === 'request_review' && !lower.includes('approved')));
+      // Update live Task Checklist artifact (only enter Plan Review halt in Plan mode)
+      const isPlanFlow = !session.swarmContext && session.mode === 'plan';
 
       const tasks: TaskChecklistItem[] = isPlanFlow
         ? [
@@ -4999,6 +6913,13 @@ export class AgentOrchestrator extends EventEmitter {
       read: { key: 'read-file', label: 'read_file' },
       view_file: { key: 'read-file', label: 'read_file' },
       cat: { key: 'read-file', label: 'read_file' },
+      view_image: { key: 'view-image', label: 'view_image' },
+      view_images: { key: 'view-image', label: 'view_image' },
+      inspect_image: { key: 'view-image', label: 'view_image' },
+      read_image: { key: 'view-image', label: 'view_image' },
+      see_image: { key: 'view-image', label: 'view_image' },
+      open_image: { key: 'view-image', label: 'view_image' },
+      show_image: { key: 'view-image', label: 'view_image' },
       search_files: { key: 'search-files', label: 'search_files' },
       grep: { key: 'search-files', label: 'search_files' },
       grep_search: { key: 'search-files', label: 'search_files' },
@@ -5149,16 +7070,65 @@ export class AgentOrchestrator extends EventEmitter {
 
   private mapToolToPermission(
     resolved: ReturnType<AgentOrchestrator['resolveToolTarget']>,
-    args: Record<string, unknown>
-  ): { action: PermissionAction; resource: string } | null {
+    args: Record<string, unknown>,
+    workspacePath: string
+  ): { action: PermissionAction; resource: string; isOutsideWorkspace?: boolean } | null {
+    const checkPath = (rawTarget: string): { resource: string; outside: boolean } => {
+      const trimmed = rawTarget.trim();
+      if (!trimmed || trimmed === '.' || trimmed === './') {
+        return { resource: '*', outside: false };
+      }
+      if (isUploadedAttachmentRef(trimmed)) {
+        return { resource: trimmed, outside: false };
+      }
+      try {
+        const res = isPathOutsideWorkspace(workspacePath, trimmed);
+        return {
+          resource: res.resolvedPath || trimmed,
+          outside: res.outside,
+        };
+      } catch {
+        return { resource: trimmed, outside: false };
+      }
+    };
+
     const key = resolved.canonicalKey;
-    if (key === 'read-file') {
-      return { action: 'read', resource: String(args.path || args.file_path || '*') };
+    if (key === 'read-file' || key === 'view-image') {
+      const candidatePaths: string[] = [];
+      if (Array.isArray(args.paths)) {
+        for (const p of args.paths) {
+          const s = String(p || '').trim();
+          if (s) candidatePaths.push(s);
+        }
+      }
+      const single = String(
+        args.path || args.file_path || args.image_path || args.filename || ''
+      ).trim();
+      if (single && !candidatePaths.includes(single)) {
+        candidatePaths.unshift(single);
+      }
+      if (candidatePaths.length === 0) {
+        return { action: 'read', resource: '*', isOutsideWorkspace: false };
+      }
+      const checked = candidatePaths.map(checkPath);
+      const firstOutside = checked.find((c) => c.outside);
+      if (firstOutside) {
+        return { action: 'read', resource: firstOutside.resource, isOutsideWorkspace: true };
+      }
+      return { action: 'read', resource: checked[0].resource, isOutsideWorkspace: false };
+    }
+    if (key === 'list-files' || key === 'find-files' || key === 'search-files') {
+      const subPath = String(
+        args.path || args.file_path || args.filename || args.dir || args.directory || '.'
+      ).trim();
+      const checked = checkPath(subPath);
+      return {
+        action: 'read',
+        resource: checked.resource,
+        isOutsideWorkspace: checked.outside,
+      };
     }
     if (
-      key === 'list-files' ||
-      key === 'find-files' ||
-      key === 'search-files' ||
       key === 'check-installed' ||
       key === 'manage-mcp' ||
       key === 'use-skill'
@@ -5166,10 +7136,19 @@ export class AgentOrchestrator extends EventEmitter {
       return { action: 'read', resource: '*' };
     }
     if (key === 'write-file' || key === 'patch-file') {
-      return { action: 'edit', resource: String(args.path || args.file_path || '*') };
+      const target = String(args.path || args.file_path || args.filename || '').trim();
+      if (!target) {
+        return { action: 'edit', resource: '*', isOutsideWorkspace: false };
+      }
+      const checked = checkPath(target);
+      return {
+        action: 'edit',
+        resource: checked.resource,
+        isOutsideWorkspace: checked.outside,
+      };
     }
     if (key === 'run-command') {
-      return { action: 'shell', resource: String(args.command || args.cmd || '*') };
+      return { action: 'shell', resource: String(args.command || args.cmd || args.script || '*') };
     }
     if (resolved.sourceKind === 'mcp') {
       return { action: 'mcp', resource: resolved.mcpTool?.namespacedName || key };
@@ -5187,7 +7166,9 @@ export class AgentOrchestrator extends EventEmitter {
     toolCallId: string,
     toolName: string,
     args: Record<string, unknown>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    pendingImages?: LoadedVisionImage[],
+    visionEnabledOverride?: boolean
   ): Promise<ToolCallRecord> {
     const resolved = this.resolveToolTarget(toolName, args);
     const rec: ToolCallRecord = {
@@ -5220,6 +7201,21 @@ export class AgentOrchestrator extends EventEmitter {
       return rec;
     }
 
+    // Defense-in-depth: Plan mode is strictly read-only on workspace files and shell execution
+    // even if a model emits raw fallback text tool calls for write_file, patch_file, or run_command.
+    if (
+      session.mode === 'plan' &&
+      (resolved.canonicalKey === 'write-file' ||
+        resolved.canonicalKey === 'patch-file' ||
+        resolved.canonicalKey === 'run-command')
+    ) {
+      rec.status = 'denied';
+      rec.output =
+        'Blocked: Plan mode is strictly read-only and cannot modify workspace files or run shell commands. Use save_implementation_plan to propose your plan, or ask the user to switch to Build mode.';
+      this.emit('session-update', session);
+      return rec;
+    }
+
     // Declarative PreToolUse lifecycle hooks (exit code 2 blocks tool execution)
     if (this.config.hooks && this.config.hooks.length > 0) {
       const preHook = await runLifecycleHooks(this.config.hooks, {
@@ -5238,7 +7234,7 @@ export class AgentOrchestrator extends EventEmitter {
       }
     }
 
-    const permTarget = this.mapToolToPermission(resolved, args);
+    const permTarget = this.mapToolToPermission(resolved, args, session.workspacePath);
     if (permTarget) {
       const sessionAllowed = this.sessionAllowedPermissions.get(session.id) || new Set<string>();
       const verdict = evaluatePermission({
@@ -5247,6 +7243,7 @@ export class AgentOrchestrator extends EventEmitter {
         rules: this.config.permissions,
         terminalPolicy: this.config.terminalPolicy,
         sessionAllowedKeys: sessionAllowed,
+        isOutsideWorkspace: permTarget.isOutsideWorkspace,
       });
 
       rec.matchedRule = verdict.matchedRule;
@@ -5333,6 +7330,7 @@ export class AgentOrchestrator extends EventEmitter {
         const listed = listWorkspaceDirectory(session.workspacePath, {
           subPath: filePathArg || '.',
           depth: Number.isFinite(depthNum) ? depthNum : undefined,
+          allowOutsideWorkspace: true,
         });
         const body = listed.entries.map((e) => e.path).join('\n');
         const footer = listed.truncated
@@ -5352,6 +7350,7 @@ export class AgentOrchestrator extends EventEmitter {
           pattern,
           subPath,
           maxResults,
+          allowOutsideWorkspace: true,
         });
         if (found.matches.length === 0) {
           rec.output = `No files matched "${pattern || '*'}" under "${found.baseRelative}" (scanned ${found.scannedFiles} files).`;
@@ -5361,6 +7360,75 @@ export class AgentOrchestrator extends EventEmitter {
               ? `\n[Showing ${found.matches.length} of ${found.totalMatched} matches across ${found.scannedFiles} files. Narrow with a more specific pattern or path.]`
               : `\n[${found.matches.length} match(es) across ${found.scannedFiles} files under "${found.baseRelative}".]`;
           rec.output = `${found.matches.join('\n')}${footer}`;
+        }
+      } else if (key === 'view-image' || (key === 'read-file' && isImageFilePath(filePathArg))) {
+        const rawPaths: string[] = [];
+        if (Array.isArray(args.paths)) {
+          for (const p of args.paths) {
+            const s = String(p || '').trim();
+            if (s) rawPaths.push(s);
+          }
+        }
+        const singlePath = String(
+          args.path || args.file_path || args.image_path || args.filename || ''
+        ).trim();
+        if (singlePath && !rawPaths.includes(singlePath)) {
+          rawPaths.unshift(singlePath);
+        }
+        if (rawPaths.length === 0) {
+          throw new Error('view_image requires "path" (string) or "paths" (array of image paths).');
+        }
+
+        const targetPaths = rawPaths.slice(0, 6);
+        const isRemoteModel = Boolean(
+          session.modelAlias && parseProviderModelAlias(session.modelAlias)
+        );
+        const visionStatus = this.resolveSessionVisionStatus(session.modelAlias, isRemoteModel);
+        const canAttachVision =
+          (visionEnabledOverride !== undefined ? visionEnabledOverride : visionStatus.active) &&
+          Array.isArray(pendingImages);
+
+        const loaded: LoadedVisionImage[] = [];
+        const errors: string[] = [];
+        for (const p of targetPaths) {
+          try {
+            loaded.push(
+              loadWorkspaceImageForVision(session.workspacePath, p, {
+                allowOutsideWorkspace: true,
+              })
+            );
+          } catch (imgErr) {
+            errors.push(`${p}: ${imgErr instanceof Error ? imgErr.message : String(imgErr)}`);
+          }
+        }
+
+        if (loaded.length === 0) {
+          throw new Error(`Could not load image(s): ${errors.join('; ')}`);
+        }
+
+        const summaries = loaded.map((img) => `- ${formatLoadedImageSummary(img)}`).join('\n');
+        if (canAttachVision && pendingImages) {
+          for (const img of loaded) {
+            pendingImages.push(img);
+          }
+          rec.output = [
+            `Loaded ${loaded.length} image(s) for direct visual inspection:`,
+            summaries,
+            errors.length > 0 ? `\nSkipped:\n- ${errors.join('\n- ')}` : '',
+            '\nThe image(s) are attached in the immediately following user message — examine them directly.',
+          ]
+            .filter(Boolean)
+            .join('\n');
+        } else {
+          rec.output = [
+            `Inspected image metadata (${loaded.length} file(s)), but direct vision input is NOT currently active on "${session.modelAlias}":`,
+            summaries,
+            '',
+            `Reason: ${visionStatus.reason}`,
+            errors.length > 0 ? `\nSkipped:\n- ${errors.join('\n- ')}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
         }
       } else if (key === 'read-file') {
         const rawStart = args.start_line ?? args.startLine;
@@ -5377,10 +7445,16 @@ export class AgentOrchestrator extends EventEmitter {
             : typeof rawEnd === 'string' && rawEnd.trim()
               ? Number.parseInt(rawEnd, 10)
               : undefined;
-        const read = readWorkspaceFile(session.workspacePath, filePathArg, {
-          startLine: Number.isFinite(startLine) ? startLine : undefined,
-          endLine: Number.isFinite(endLine) ? endLine : undefined,
-        });
+        const read = isUploadedAttachmentRef(filePathArg)
+          ? readAttachmentTextFile(session.workspacePath, filePathArg, {
+              startLine: Number.isFinite(startLine) ? startLine : undefined,
+              endLine: Number.isFinite(endLine) ? endLine : undefined,
+            })
+          : readWorkspaceFile(session.workspacePath, filePathArg, {
+              startLine: Number.isFinite(startLine) ? startLine : undefined,
+              endLine: Number.isFinite(endLine) ? endLine : undefined,
+              allowOutsideWorkspace: true,
+            });
         const maxOutputChars = 24000;
         const lines = read.content.split('\n');
         const numbered: string[] = [];
@@ -5414,6 +7488,7 @@ export class AgentOrchestrator extends EventEmitter {
           glob,
           regex,
           maxMatches: 80,
+          allowOutsideWorkspace: true,
         });
         rec.output =
           hits.length > 0
@@ -5527,10 +7602,20 @@ export class AgentOrchestrator extends EventEmitter {
         const subPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : undefined;
         rec.output = runWorkspaceDiagnostics(session.workspacePath, { subPath });
       } else if (key === 'write-file') {
+        if (!filePathArg.trim()) {
+          throw new Error('write_file requires a non-empty "path" argument.');
+        }
+        const rawContent = args.content ?? args.text ?? args.code ?? args.body;
+        if (typeof rawContent !== 'string') {
+          throw new Error(
+            'write_file requires a string "content" argument (refusing to overwrite file with empty content when "content" is missing).'
+          );
+        }
         const res = writeWorkspaceFile(
           session.workspacePath,
           filePathArg,
-          String(args.content ?? args.text ?? '')
+          rawContent,
+          { allowOutsideWorkspace: true }
         );
         if (!session.touchedFiles.includes(res.relativePath)) {
           session.touchedFiles.push(res.relativePath);
@@ -5541,9 +7626,18 @@ export class AgentOrchestrator extends EventEmitter {
           ? `${res.created ? 'Created' : 'Updated'} ${res.relativePath}\n\n[Post-Edit Diagnostics]\n${quickDiag}`
           : `${res.created ? 'Created' : 'Updated'} ${res.relativePath}`;
       } else if (key === 'patch-file') {
-        const oldStr = String(args.oldText ?? args.old_text ?? args.old_string ?? '');
-        const newStr = String(args.newText ?? args.new_text ?? args.new_string ?? '');
-        const res = patchWorkspaceFile(session.workspacePath, filePathArg, oldStr, newStr);
+        if (!filePathArg.trim()) {
+          throw new Error('patch_file requires a non-empty "path" argument.');
+        }
+        const oldStr = String(
+          args.oldText ?? args.old_text ?? args.old_string ?? args.search ?? args.target ?? ''
+        );
+        const newStr = String(
+          args.newText ?? args.new_text ?? args.new_string ?? args.replace ?? args.replacement ?? ''
+        );
+        const res = patchWorkspaceFile(session.workspacePath, filePathArg, oldStr, newStr, {
+          allowOutsideWorkspace: true,
+        });
         if (!session.touchedFiles.includes(res.relativePath)) {
           session.touchedFiles.push(res.relativePath);
         }
@@ -5553,14 +7647,29 @@ export class AgentOrchestrator extends EventEmitter {
           ? `Patched ${res.relativePath}\n\n[Post-Edit Diagnostics]\n${quickDiag}`
           : `Patched ${res.relativePath}`;
       } else if (key === 'run-command') {
-        const cmd = String(args.command || args.cmd || '');
+        const cmd = String(args.command || args.cmd || args.script || '');
+        const rawCwd =
+          typeof args.cwd === 'string'
+            ? args.cwd
+            : typeof args.working_directory === 'string'
+              ? args.working_directory
+              : typeof args.dir === 'string'
+                ? args.dir
+                : undefined;
         const rawSec = Number(args.timeout_sec ?? args.timeout);
         const timeoutMs =
           Number.isFinite(rawSec) && rawSec > 0
             ? Math.max(10_000, Math.min(600_000, Math.round(rawSec * 1000)))
             : 120_000;
-        const res = await runWorkspaceShellCommand(session.workspacePath, cmd, timeoutMs, signal);
-        rec.output = `exit ${res.exitCode}\n${res.output}`;
+        const res = await runWorkspaceShellCommand(
+          session.workspacePath,
+          cmd,
+          timeoutMs,
+          signal,
+          rawCwd
+        );
+        const outText = res.output.trim() || '(command completed with no output)';
+        rec.output = `exit ${res.exitCode}\n${outText}`;
       } else if (key === 'use-skill') {
         const requested = String(args.name || args.skill || resolved.displayName || '').trim();
         const normReq = normalizeUniversalName(requested, requested);

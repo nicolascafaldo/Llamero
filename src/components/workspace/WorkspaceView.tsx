@@ -33,23 +33,28 @@ import {
   Users,
   Copy,
   Check,
+  Image as ImageIcon,
+  Paperclip,
+  Upload,
 } from 'lucide-react';
 import { MarkdownContent } from '../ui/MarkdownContent';
 import { CompactionHandoffCard } from './CompactionHandoffCard';
 import type { DaemonConfig, HostTelemetrySnapshot, RuntimeStatus } from '../../../shared/types';
 import { resolveContextBudget as resolveSharedContextBudget } from '../../../shared/contextBudget';
-import type {
-  AgentMode,
-  AgentSession,
-  ArtifactType,
-  GitChangeFile,
-  HarnessConfig,
-  McpServerRuntime,
-  PendingApproval,
-  PendingQuestion,
-  QuestionAnswerPayload,
-  ToolCallRecord,
-  WorkspaceEntry,
+import {
+  normalizeWorkspaceKey,
+  pickSessionForWorkspace,
+  type AgentMode,
+  type AgentSession,
+  type ArtifactType,
+  type GitChangeFile,
+  type HarnessConfig,
+  type McpServerRuntime,
+  type PendingApproval,
+  type PendingQuestion,
+  type QuestionAnswerPayload,
+  type ToolCallRecord,
+  type WorkspaceEntry,
 } from '../../../shared/harnessTypes';
 import type { ProviderModelOption } from '../../../shared/oauthTypes';
 import {
@@ -67,6 +72,8 @@ import { AgentQuestionModal } from './AgentQuestionModal';
 import { KineticSlashes, LlameroIcon } from '../LlameroMark';
 import { formatTimestamp } from '../../utils/format';
 import {
+  buildInitAgentsPrompt,
+  buildManualToolPrompt,
   buildSlashCatalog,
   rankSlashItems,
   resolveClosestSlashItem,
@@ -98,6 +105,7 @@ interface WorkspaceViewProps {
     sessionId: string,
     patch: {
       title?: string;
+      workspacePath?: string;
       agentId?: string;
       mode?: AgentMode;
       personaId?: string | null;
@@ -108,7 +116,7 @@ interface WorkspaceViewProps {
   onSendPrompt: (sessionId: string, content: string, attachments: string[]) => Promise<void>;
   onStopSession: (sessionId: string) => Promise<void>;
   onCompactSession: (sessionId: string, instructions?: string) => Promise<void>;
-  onInitAgentsMd: (sessionId: string) => Promise<void>;
+  onInitAgentsMd: (sessionId: string, workspacePath?: string) => Promise<void>;
   onAddComment: (
     sessionId: string,
     payload: { artifactType: ArtifactType | 'diff'; sectionRef: string; selectedText?: string; body: string }
@@ -379,7 +387,7 @@ export function WorkspaceView({
   onSendPrompt,
   onStopSession,
   onCompactSession,
-  onInitAgentsMd,
+  onInitAgentsMd: _onInitAgentsMd,
   onAddComment,
   onToggleComment,
   onApprovePlan,
@@ -406,10 +414,15 @@ export function WorkspaceView({
 }: WorkspaceViewProps) {
   const [subView, setSubView] = useState<'session' | 'mission'>('session');
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() => {
-    const preferred = harnessConfig.workspacePrefs?.lastSessionId;
-    if (preferred && sessions.some((s) => s.id === preferred)) return preferred;
-    return sessions[0]?.id || null;
+    const matched = pickSessionForWorkspace(
+      sessions,
+      harnessConfig.activeWorkspace,
+      harnessConfig.workspacePrefs?.lastSessionId
+    );
+    return matched?.id || null;
   });
+  const prevWorkspaceKeyRef = useRef<string>(normalizeWorkspaceKey(harnessConfig.activeWorkspace));
+  const hadSessionsRef = useRef<boolean>(sessions.length > 0);
   const [workbenchOpen, setWorkbenchOpen] = useState<boolean>(
     () => harnessConfig.workspacePrefs?.workbenchOpen ?? true
   );
@@ -517,6 +530,8 @@ export function WorkspaceView({
   // Composer state
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<string[]>([]);
+  const [uploadingAttachments, setUploadingAttachments] = useState(false);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [sending, setSending] = useState(false);
   const [compactingManual, setCompactingManual] = useState(false);
   const [rewindingCheckpointId, setRewindingCheckpointId] = useState<string | null>(null);
@@ -541,29 +556,85 @@ export function WorkspaceView({
   const [atDismissed, setAtDismissed] = useState(false);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
 
   useEffect(() => {
     setPathDraft(harnessConfig.activeWorkspace);
   }, [harnessConfig.activeWorkspace]);
 
   useEffect(() => {
+    const activeWsKey = normalizeWorkspaceKey(harnessConfig.activeWorkspace);
+    const workspaceChanged = prevWorkspaceKeyRef.current !== activeWsKey;
+    prevWorkspaceKeyRef.current = activeWsKey;
+
     if (sessions.length === 0) {
+      hadSessionsRef.current = false;
       setActiveSessionId(null);
       return;
     }
-    if (!activeSessionId || !sessions.some((s) => s.id === activeSessionId)) {
-      const preferred = harnessConfig.workspacePrefs?.lastSessionId;
-      const fallback =
-        preferred && sessions.some((s) => s.id === preferred) ? preferred : sessions[0].id;
-      setActiveSessionId(fallback);
+
+    const justLoadedSessions = !hadSessionsRef.current;
+    hadSessionsRef.current = true;
+    const current = activeSessionId ? sessions.find((s) => s.id === activeSessionId) || null : null;
+
+    if (workspaceChanged) {
+      if (current) {
+        const curKey = normalizeWorkspaceKey(current.workspacePath);
+        if (!activeWsKey || curKey === activeWsKey || curKey.includes('/.llamad/worktrees/')) {
+          return;
+        }
+      }
+      const matched = pickSessionForWorkspace(
+        sessions,
+        harnessConfig.activeWorkspace,
+        harnessConfig.workspacePrefs?.lastSessionId
+      );
+      setActiveSessionId(matched?.id ?? null);
+      return;
     }
-  }, [sessions, activeSessionId, harnessConfig.workspacePrefs?.lastSessionId]);
+
+    if (activeSessionId && !current) {
+      const matched = pickSessionForWorkspace(
+        sessions,
+        harnessConfig.activeWorkspace,
+        harnessConfig.workspacePrefs?.lastSessionId
+      );
+      setActiveSessionId(matched?.id ?? null);
+      return;
+    }
+
+    if (!activeSessionId && justLoadedSessions) {
+      const matched = pickSessionForWorkspace(
+        sessions,
+        harnessConfig.activeWorkspace,
+        harnessConfig.workspacePrefs?.lastSessionId
+      );
+      if (matched) {
+        setActiveSessionId(matched.id);
+      }
+    }
+  }, [sessions, activeSessionId, harnessConfig.activeWorkspace, harnessConfig.workspacePrefs?.lastSessionId]);
 
   const selectSession = useCallback(
-    (sessionId: string) => {
+    (sessionId: string, opts?: { skipWorkspaceSync?: boolean }) => {
       setActiveSessionId(sessionId);
-      if (harnessConfig.workspacePrefs?.lastSessionId !== sessionId) {
+      const target = sessions.find((s) => s.id === sessionId);
+      const targetWs = target?.workspacePath?.trim();
+      const targetWsKey = normalizeWorkspaceKey(targetWs);
+      const activeWsKey = normalizeWorkspaceKey(harnessConfig.activeWorkspace);
+      const shouldSyncWorkspace =
+        !opts?.skipWorkspaceSync &&
+        Boolean(targetWs) &&
+        targetWsKey !== activeWsKey &&
+        !targetWsKey.includes('/.llamad/worktrees/');
+      const shouldSyncPref = harnessConfig.workspacePrefs?.lastSessionId !== sessionId;
+      if (shouldSyncWorkspace || shouldSyncPref) {
+        if (shouldSyncWorkspace && targetWs) {
+          prevWorkspaceKeyRef.current = targetWsKey;
+        }
         void onUpdateHarnessConfig({
+          ...(shouldSyncWorkspace && targetWs ? { activeWorkspace: targetWs } : {}),
           workspacePrefs: {
             ...(harnessConfig.workspacePrefs || {}),
             lastSessionId: sessionId,
@@ -571,7 +642,7 @@ export function WorkspaceView({
         });
       }
     },
-    [harnessConfig.workspacePrefs, onUpdateHarnessConfig]
+    [sessions, harnessConfig.activeWorkspace, harnessConfig.workspacePrefs, onUpdateHarnessConfig]
   );
 
   const toggleWorkbench = useCallback(() => {
@@ -1048,13 +1119,44 @@ export function WorkspaceView({
 
   useEffect(() => {
     setShowCompactedHistory(false);
+    // Clear session-scoped @upload/ attachments when switching to a different session
+    setAttachments((prev) => prev.filter((ref) => !ref.startsWith('@upload/')));
   }, [activeSession?.id]);
+
+  const switchActiveWorkspace = async (nextWorkspace: string) => {
+    const trimmed = nextWorkspace.trim();
+    if (!trimmed) return;
+    await onUpdateHarnessConfig({ activeWorkspace: trimmed });
+    const nextKey = normalizeWorkspaceKey(trimmed);
+    if (
+      activeSession &&
+      activeSession.messages.length === 0 &&
+      activeSession.status === 'idle' &&
+      normalizeWorkspaceKey(activeSession.workspacePath) !== nextKey
+    ) {
+      await onUpdateSessionMeta(activeSession.id, { workspacePath: trimmed });
+      return;
+    }
+    if (activeSession && normalizeWorkspaceKey(activeSession.workspacePath) === nextKey) {
+      return;
+    }
+    const matched = pickSessionForWorkspace(
+      sessions,
+      trimmed,
+      harnessConfig.workspacePrefs?.lastSessionId
+    );
+    if (matched) {
+      selectSession(matched.id, { skipWorkspaceSync: true });
+    } else {
+      setActiveSessionId(null);
+    }
+  };
 
   const handlePickFolder = async () => {
     if (window.llamadDesktop?.isDesktop) {
       const picked = await window.llamadDesktop.pickDirectory(harnessConfig.activeWorkspace);
       if (picked) {
-        await onUpdateHarnessConfig({ activeWorkspace: picked });
+        await switchActiveWorkspace(picked);
         onToast(`Workspace: ${picked}`);
       }
     } else {
@@ -1066,7 +1168,7 @@ export function WorkspaceView({
     e.preventDefault();
     if (!pathDraft.trim()) return;
     try {
-      await onUpdateHarnessConfig({ activeWorkspace: pathDraft.trim() });
+      await switchActiveWorkspace(pathDraft.trim());
       setEditingPath(false);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Invalid workspace folder', 'error');
@@ -1084,7 +1186,19 @@ export function WorkspaceView({
   };
 
   const ensureActiveSession = useCallback(async (): Promise<AgentSession> => {
-    if (activeSession) return activeSession;
+    const activeWsKey = normalizeWorkspaceKey(harnessConfig.activeWorkspace);
+    if (activeSession) {
+      const sessWsKey = normalizeWorkspaceKey(activeSession.workspacePath);
+      if (!activeWsKey || sessWsKey === activeWsKey || sessWsKey.includes('/.llamad/worktrees/')) {
+        return activeSession;
+      }
+      if (activeSession.messages.length === 0 && activeSession.status === 'idle') {
+        await onUpdateSessionMeta(activeSession.id, {
+          workspacePath: harnessConfig.activeWorkspace,
+        });
+        return { ...activeSession, workspacePath: harnessConfig.activeWorkspace };
+      }
+    }
     const modeToUse: AgentMode = effectiveModeRef.current || 'build';
     const personaToUse: string | null = effectivePersonaRef.current ?? null;
     const created = await onCreateSession({
@@ -1099,11 +1213,12 @@ export function WorkspaceView({
         remoteModels[0]?.id ||
         '',
     });
-    selectSession(created.id);
+    selectSession(created.id, { skipWorkspaceSync: true });
     return created;
   }, [
     activeSession,
     onCreateSession,
+    onUpdateSessionMeta,
     harnessConfig.activeWorkspace,
     harnessConfig.workspacePrefs?.lastModelAlias,
     daemonStatus.activeAlias,
@@ -1287,12 +1402,29 @@ export function WorkspaceView({
         return;
       }
       if (cmd === 'init') {
-        await onInitAgentsMd(sess.id);
-        await refreshWorkspace();
-        onToast('Created AGENTS.md');
+        if (sess.mode !== 'build') {
+          effectiveModeRef.current = 'build';
+          setOptimisticMode('build');
+          await onUpdateSessionMeta(sess.id, { mode: 'build', agentId: 'build' });
+        }
+        const targetWorkspace = sess.workspacePath || harnessConfig.activeWorkspace;
+        const initPrompt = buildInitAgentsPrompt(targetWorkspace, trailing);
+        setSending(true);
         setInput('');
+        const filesToSend = [...attachments];
+        setAttachments([]);
+        try {
+          await onSendPrompt(sess.id, initPrompt, filesToSend);
+        } finally {
+          setSending(false);
+        }
         return;
       }
+    }
+
+    if ((item.kind === 'tool' || item.kind === 'mcp') && item.requiresArgs && !trailing && attachments.length === 0) {
+      autocompleteSlashItem(item);
+      return;
     }
 
     const sess = await ensureActiveSession();
@@ -1314,10 +1446,13 @@ export function WorkspaceView({
     }
 
     if (item.kind === 'tool' || item.kind === 'mcp') {
-      const targetTool = item.toolName || item.name;
-      const toolPrompt = trailing
-        ? `Invoke the \`${targetTool}\` tool with: ${trailing}`
-        : `Invoke the \`${targetTool}\` tool now.`;
+      if (item.requiresBuildMode && sess.mode !== 'build') {
+        effectiveModeRef.current = 'build';
+        setOptimisticMode('build');
+        await onUpdateSessionMeta(sess.id, { mode: 'build', agentId: 'build' });
+      }
+      const targetWorkspace = sess.workspacePath || harnessConfig.activeWorkspace;
+      const toolPrompt = buildManualToolPrompt(item, trailing, targetWorkspace);
       setSending(true);
       setInput('');
       const filesToSend = [...attachments];
@@ -1330,9 +1465,201 @@ export function WorkspaceView({
     }
   };
 
+  const isImageAttachmentRef = (ref: string) => /\.(?:jpe?g|png|webp|gif|bmp)$/i.test(ref);
+
+  const formatAttachmentLabel = (ref: string) => {
+    if (ref.startsWith('@upload/')) {
+      const parts = ref.slice('@upload/'.length).split('/');
+      const raw = parts[parts.length - 1] || ref;
+      return raw.replace(/^\d{10,}-[a-f0-9]{4,8}-/i, '');
+    }
+    return `@${ref}`;
+  };
+
+  const getAttachmentPreviewUrl = (ref: string, sessionIdOverride?: string) => {
+    const sid = sessionIdOverride || activeSession?.id;
+    return sid
+      ? `/api/workspace/attachment-preview?ref=${encodeURIComponent(ref)}&sessionId=${encodeURIComponent(sid)}`
+      : `/api/workspace/attachment-preview?ref=${encodeURIComponent(ref)}`;
+  };
+
+  const readFileAsBase64 = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        const comma = result.indexOf(',');
+        resolve(comma >= 0 ? result.slice(comma + 1) : result);
+      };
+      reader.onerror = () => reject(new Error(`Could not read "${file.name}".`));
+      reader.readAsDataURL(file);
+    });
+
+  const uploadAndAttachFiles = async (rawFiles: FileList | File[]) => {
+    const picked = Array.from(rawFiles || []).filter((f) => f && f.size >= 0);
+    if (picked.length === 0) return;
+
+    const maxBatch = 8;
+    const maxBytes = 20 * 1024 * 1024;
+    const usable: File[] = [];
+    const skippedReasons: string[] = [];
+
+    for (const file of picked.slice(0, maxBatch)) {
+      if (file.size === 0) {
+        skippedReasons.push(`${file.name || 'file'} is empty`);
+        continue;
+      }
+      if (file.size > maxBytes) {
+        skippedReasons.push(`${file.name || 'file'} exceeds 20 MB`);
+        continue;
+      }
+      usable.push(file);
+    }
+    if (picked.length > maxBatch) {
+      skippedReasons.push(`only the first ${maxBatch} files were added`);
+    }
+    if (usable.length === 0) {
+      onToast(skippedReasons[0] || 'No valid files selected.', 'error');
+      return;
+    }
+
+    setUploadingAttachments(true);
+    try {
+      const sess = await ensureActiveSession();
+      const payloadFiles = await Promise.all(
+        usable.map(async (file, idx) => {
+          const fallbackExt =
+            file.type === 'image/png'
+              ? '.png'
+              : file.type === 'image/jpeg'
+                ? '.jpg'
+                : file.type === 'image/webp'
+                  ? '.webp'
+                  : file.type === 'image/gif'
+                    ? '.gif'
+                    : '';
+          const name = file.name && file.name.trim() ? file.name.trim() : `pasted-file-${idx + 1}${fallbackExt}`;
+          const dataBase64 = await readFileAsBase64(file);
+          return { name, mimeType: file.type || undefined, dataBase64 };
+        })
+      );
+
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sess.id)}/attachments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ files: payloadFiles }),
+      });
+      const data = await res.json().catch(() => ({ error: `Upload failed (HTTP ${res.status}).` }));
+      if (!res.ok) {
+        onToast(data.error || 'Failed to attach files.', 'error');
+        return;
+      }
+      const addedRefs: string[] = Array.isArray(data.attachments)
+        ? data.attachments
+            .map((a: { ref?: string }) => (typeof a?.ref === 'string' ? a.ref : ''))
+            .filter(Boolean)
+        : [];
+      if (addedRefs.length > 0) {
+        setAttachments((prev) => {
+          const next = [...prev];
+          for (const ref of addedRefs) {
+            if (!next.includes(ref)) next.push(ref);
+          }
+          return next;
+        });
+        if (skippedReasons.length > 0) {
+          onToast(`Attached ${addedRefs.length} file(s); skipped: ${skippedReasons.join(', ')}`);
+        }
+        composerRef.current?.focus();
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to attach files.', 'error');
+    } finally {
+      setUploadingAttachments(false);
+    }
+  };
+
+  const hasFilesInDragEvent = (e: React.DragEvent): boolean => {
+    const types = Array.from(e.dataTransfer?.types || []);
+    return types.includes('Files');
+  };
+
+  const handleWorkspaceDragEnter = (e: React.DragEvent) => {
+    if (!hasFilesInDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+
+  const handleWorkspaceDragOver = (e: React.DragEvent) => {
+    if (!hasFilesInDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleWorkspaceDragLeave = (e: React.DragEvent) => {
+    if (!hasFilesInDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  useEffect(() => {
+    const preventWindowFileDrop = (e: DragEvent) => {
+      const types = Array.from(e.dataTransfer?.types || []);
+      if (types.includes('Files')) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('dragover', preventWindowFileDrop);
+    window.addEventListener('drop', preventWindowFileDrop);
+    return () => {
+      window.removeEventListener('dragover', preventWindowFileDrop);
+      window.removeEventListener('drop', preventWindowFileDrop);
+    };
+  }, []);
+
+  const handleWorkspaceDrop = (e: React.DragEvent) => {
+    if (!hasFilesInDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      void uploadAndAttachFiles(e.dataTransfer.files);
+    }
+  };
+
+  const handleComposerPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const pastedFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length === 0 && e.clipboardData?.files && e.clipboardData.files.length > 0) {
+      pastedFiles.push(...Array.from(e.clipboardData.files));
+    }
+    if (pastedFiles.length > 0) {
+      const plainText = e.clipboardData?.getData('text/plain') || '';
+      if (!plainText) {
+        e.preventDefault();
+      }
+      void uploadAndAttachFiles(pastedFiles);
+    }
+  };
+
   const executeSlashOrPrompt = async (rawText: string, explicitItem?: SlashCommandItem) => {
+    if (sending || uploadingAttachments) return;
     const trimmed = rawText.trim();
-    if (!trimmed && !explicitItem) return;
+    if (!trimmed && !explicitItem && attachments.length === 0) return;
 
     if (explicitItem) {
       const parts = trimmed.startsWith('/') ? trimmed.slice(1).split(/\s+/).slice(1) : [];
@@ -1540,7 +1867,7 @@ export function WorkspaceView({
                   mode: 'build',
                   modelAlias: daemonStatus.activeAlias || modelAliases[0] || remoteModels[0]?.id || '',
                 });
-                setActiveSessionId(created.id);
+                selectSession(created.id, { skipWorkspaceSync: true });
                 setSubView('session');
               }}
               title="New session"
@@ -1667,7 +1994,7 @@ export function WorkspaceView({
             pendingApprovals={pendingApprovals}
             pendingQuestions={pendingQuestions}
             onOpenSession={(id) => {
-              setActiveSessionId(id);
+              selectSession(id);
               setSubView('session');
               // Ensure any pending question modal for that session opens immediately
               const q = pendingQuestions.find((pq) => pq.sessionId === id);
@@ -1688,7 +2015,7 @@ export function WorkspaceView({
                 personaId,
                 modelAlias,
               });
-              setActiveSessionId(created.id);
+              selectSession(created.id, { skipWorkspaceSync: true });
               void onSendPrompt(created.id, prompt, []);
             }}
             onStopSession={onStopSession}
@@ -1696,7 +2023,27 @@ export function WorkspaceView({
             onResolveApproval={onResolveApproval}
           />
         ) : (
-          <div className="flex-1 flex flex-col min-h-0 relative overflow-hidden">
+          <div
+            className="flex-1 flex flex-col min-h-0 relative overflow-hidden"
+            onDragEnter={handleWorkspaceDragEnter}
+            onDragOver={handleWorkspaceDragOver}
+            onDragLeave={handleWorkspaceDragLeave}
+            onDrop={handleWorkspaceDrop}
+          >
+            {isDraggingFiles && (
+              <div className="pointer-events-none absolute inset-3 z-40 rounded-sm border-2 border-dashed border-accent bg-canvas/90 backdrop-blur-xs flex flex-col items-center justify-center gap-2 text-center shadow-2xl">
+                <div className="h-11 w-11 rounded-sm border border-accent/50 bg-accent-soft/40 flex items-center justify-center text-accent">
+                  <Upload className="h-5 w-5" />
+                </div>
+                <div className="kinetic-heading text-sm text-ink">
+                  Drop images or files to attach
+                </div>
+                <p className="text-xs font-mono text-ink-muted">
+                  Supports JPG, PNG, WebP, GIF, BMP &amp; text/code files · up to 20 MB each
+                </p>
+              </div>
+            )}
+
             {/* Subtle Faded Kinetic Slash Logo Watermark */}
             <div
               className="pointer-events-none select-none absolute inset-0 flex items-center justify-center z-0"
@@ -1801,7 +2148,7 @@ export function WorkspaceView({
                     </div>
                     <p className="text-xs text-ink-muted font-mono">
                       Tab build/plan <span className="text-accent/60">/</span> Shift+Tab persona{' '}
-                      <span className="text-accent/60">/</span> @ attach file{' '}
+                      <span className="text-accent/60">/</span> @ or drop files &amp; images{' '}
                       <span className="text-accent/60">/</span> / commands
                     </p>
                   </div>
@@ -1973,12 +2320,39 @@ export function WorkspaceView({
                                 </div>
 
                                 {msg.attachments && msg.attachments.length > 0 && (
-                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-accent">
-                                    {msg.attachments.map((f) => (
-                                      <span key={f} className="inline-flex items-center gap-1">
-                                        <FileCode2 className="h-3 w-3" />@{f}
-                                      </span>
-                                    ))}
+                                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                                    {msg.attachments.map((f) => {
+                                      const isImg = isImageAttachmentRef(f);
+                                      const label = formatAttachmentLabel(f);
+                                      if (isImg) {
+                                        return (
+                                          <div
+                                            key={f}
+                                            title={label}
+                                            className="inline-flex items-center gap-2 rounded-sm border border-border-subtle bg-surface/80 p-1 pr-2.5 text-ink"
+                                          >
+                                            <img
+                                              src={getAttachmentPreviewUrl(f, activeSession.id)}
+                                              alt={label}
+                                              loading="lazy"
+                                              className="h-11 w-11 rounded-xs object-cover border border-border-subtle bg-canvas shrink-0"
+                                            />
+                                            <span className="truncate max-w-[180px] text-[11px] text-accent">
+                                              {label}
+                                            </span>
+                                          </div>
+                                        );
+                                      }
+                                      return (
+                                        <span
+                                          key={f}
+                                          className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-surface/60 px-2 py-0.5 text-accent"
+                                        >
+                                          <FileCode2 className="h-3 w-3 shrink-0" />
+                                          <span className="truncate max-w-[200px]">{label}</span>
+                                        </span>
+                                      );
+                                    })}
                                   </div>
                                 )}
 
@@ -2280,7 +2654,19 @@ export function WorkspaceView({
                               setSlashSelectedIdx(idx);
                               setSlashNavigated(true);
                             }}
-                            onClick={() => void executeSlashOrPrompt(`/${c.name}`, c)}
+                            onClick={() => {
+                              const currentTrailing = input.trim().startsWith('/')
+                                ? input.trim().slice(1).split(/\s+/).slice(1).join(' ').trim()
+                                : '';
+                              if (c.requiresArgs && !currentTrailing && attachments.length === 0) {
+                                autocompleteSlashItem(c);
+                                return;
+                              }
+                              const cmdText = currentTrailing
+                                ? `/${c.name} ${currentTrailing}`
+                                : `/${c.name}`;
+                              void executeSlashOrPrompt(cmdText, c);
+                            }}
                             className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-3 border-l-2 transition-colors ${
                               selected
                                 ? 'bg-elevated border-accent'
@@ -2309,24 +2695,65 @@ export function WorkspaceView({
                   </div>
                 )}
 
-                {attachments.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono px-1">
-                    {attachments.map((file) => (
-                      <span key={file} className="inline-flex items-center gap-1 text-accent">
-                        @{file}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setAttachments((prev) => prev.filter((f) => f !== file))
-                          }
-                          className="text-ink-muted hover:text-status-err"
+                {(attachments.length > 0 || uploadingAttachments) && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono px-1">
+                    {attachments.map((file) => {
+                      const isImg = isImageAttachmentRef(file);
+                      const label = formatAttachmentLabel(file);
+                      return (
+                        <span
+                          key={file}
+                          title={label}
+                          className={`inline-flex items-center gap-1.5 rounded-sm border border-border-subtle bg-surface/90 text-accent ${
+                            isImg ? 'p-1 pr-2' : 'px-2 py-1'
+                          }`}
                         >
-                          <X className="h-3 w-3" />
-                        </button>
+                          {isImg ? (
+                            <img
+                              src={getAttachmentPreviewUrl(file)}
+                              alt={label}
+                              className="h-8 w-8 rounded-xs object-cover border border-border-subtle bg-canvas shrink-0"
+                            />
+                          ) : (
+                            <FileCode2 className="h-3.5 w-3.5 shrink-0" />
+                          )}
+                          <span className="truncate max-w-[180px]">{label}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAttachments((prev) => prev.filter((f) => f !== file))
+                            }
+                            title={`Remove ${label}`}
+                            className="text-ink-muted hover:text-status-err ml-0.5 cursor-pointer"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      );
+                    })}
+                    {uploadingAttachments && (
+                      <span className="inline-flex items-center gap-1.5 rounded-sm border border-accent/40 bg-accent-soft/20 px-2 py-1 text-[11px] text-accent">
+                        <ImageIcon className="h-3 w-3 animate-pulse" />
+                        Attaching...
                       </span>
-                    ))}
+                    )}
                   </div>
                 )}
+
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept="image/*,text/*,.md,.json,.jsonc,.yaml,.yml,.toml,.csv,.xml,.html,.css,.js,.jsx,.ts,.tsx,.py,.rs,.go,.java,.c,.cpp,.h,.hpp,.sh,.sql,.log,.txt"
+                  className="hidden"
+                  onChange={(e) => {
+                    const picked = e.target.files;
+                    if (picked && picked.length > 0) {
+                      void uploadAndAttachFiles(picked);
+                    }
+                    e.target.value = '';
+                  }}
+                />
 
                 <div className="rounded-sm border border-border-subtle bg-surface hover:border-accent focus-within:border-border-strong transition-colors">
                   <textarea
@@ -2337,12 +2764,34 @@ export function WorkspaceView({
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
                     onKeyDown={(e) => void handleComposerKeyDown(e)}
-                    placeholder="Ask anything... (Tab: Build/Plan · Shift+Tab: Persona · @file · /command)"
+                    onPaste={handleComposerPaste}
+                    placeholder="Ask anything, paste/drop images, or attach files... (Tab: Build/Plan · @file · /command)"
                     className="w-full bg-transparent px-4 pt-3 pb-2 text-sm text-ink placeholder:text-ink-muted focus:outline-none resize-none"
                   />
 
                   <div className="px-3 pb-2.5 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
+                      {/* Attach Files / Images Button */}
+                      <button
+                        type="button"
+                        disabled={uploadingAttachments}
+                        onClick={() => fileInputRef.current?.click()}
+                        title="Attach images or files (or drag & drop / paste into prompt)"
+                        aria-label="Attach images or files"
+                        className={`inline-flex items-center justify-center gap-1 rounded-sm border px-2 py-1 text-[11px] font-mono transition-colors shrink-0 cursor-pointer disabled:opacity-40 ${
+                          attachments.length > 0
+                            ? 'border-accent/60 bg-accent-soft/30 text-accent hover:border-accent'
+                            : 'border-border-subtle bg-canvas text-ink-muted hover:border-accent hover:text-ink'
+                        }`}
+                      >
+                        <Paperclip className="h-3.5 w-3.5" />
+                        {attachments.length > 0 && (
+                          <span className="tabular-nums text-[10px] font-semibold">
+                            {attachments.length}
+                          </span>
+                        )}
+                      </button>
+
                       {/* Build / Plan Mode Tab (Tab) — Primary Theme Accent (Independent of Persona) */}
                       <div
                         title="Switch Build / Plan mode (Tab) — independent of persona"
@@ -2823,7 +3272,8 @@ export function WorkspaceView({
                           {activeSession &&
                             activeSession.messages.length > 0 &&
                             activeSession.status === 'idle' &&
-                            !input.trim() && (
+                            !input.trim() &&
+                            attachments.length === 0 && (
                               <button
                                 type="button"
                                 disabled={sending}
@@ -2839,7 +3289,11 @@ export function WorkspaceView({
                             )}
                           <button
                             type="button"
-                            disabled={sending || !input.trim()}
+                            disabled={
+                              sending ||
+                              uploadingAttachments ||
+                              (!input.trim() && attachments.length === 0)
+                            }
                             onClick={() => void executeSlashOrPrompt(input)}
                             title="Send (Enter)"
                             className="kinetic-btn inline-flex items-center justify-center h-7 w-8 bg-accent text-accent-ink hover:bg-accent-hover disabled:opacity-35"
@@ -2976,7 +3430,7 @@ export function WorkspaceView({
                       mode: 'build',
                       modelAlias: daemonStatus.activeAlias || modelAliases[0] || remoteModels[0]?.id || '',
                     });
-                    setActiveSessionId(created.id);
+                    selectSession(created.id, { skipWorkspaceSync: true });
                     setSubView('session');
                     setSessionsDrawerOpen(false);
                   }}

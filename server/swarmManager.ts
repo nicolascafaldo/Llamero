@@ -1031,9 +1031,17 @@ export class SwarmManager extends EventEmitter implements SwarmToolDelegate {
         subscribedViaChannel.has(member.name);
 
       // For smolswarm_peers (`wakeMode === 'any'`), allow natural peer replies up to 3 unmentioned turns,
-      // and always wake on explicit @mentions or human ('user') posts up to maxTurnsPerAgent.
+      // skipping short pure acknowledgements so peers do not ping-pong endlessly without new work.
+      const trimmedLower = msg.text.trim().toLowerCase();
+      const isPureAcknowledgement =
+        msg.agent !== 'user' &&
+        trimmedLower.length <= 120 &&
+        /^(?:ok|okay|got it|thanks|thank you|looks good|lgtm|agreed|sounds good|done|completed|acknowledged|nice work|great)[!.\s]*$/i.test(
+          trimmedLower
+        );
       const peerAutoWake =
         member.wakeMode === 'any' &&
+        !isPureAcknowledgement &&
         (msg.agent === 'user' || member.turnCount < Math.min(run.maxTurnsPerAgent, 3));
 
       if (!explicitlyMentioned && !peerAutoWake) continue;
@@ -1042,7 +1050,7 @@ export class SwarmManager extends EventEmitter implements SwarmToolDelegate {
         `New swarm board message in #${msg.channel} from ${msg.agent}:`,
         msg.text,
         '',
-        'Call read_board() to review the latest context, perform your work or verification, and reply via post_message() if you have concrete findings, fixes, or feedback.',
+        'Decide autonomously whether new work or verification is genuinely needed from you. Only call read_board() if you need older messages beyond the one above. Do NOT repeat tasks already completed on the board, and only reply via post_message() when you have concrete new findings, fixes, or status changes.',
       ].join('\n');
 
       const startedNow = this.wakeMember(run, member, wakePrompt, msg.id);

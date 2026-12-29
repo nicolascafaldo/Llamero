@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>License (Apache 2.0) — Llamero</title>
+    <meta name="description" content="Apache License, Version 2.0 and third-party attribution notices for Llamero." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg-canvas: #101215;
+        --bg-surface: #171a1f;
+        --bg-code: #0b0d10;
+        --border-subtle: #272c35;
+        --text-primary: #f8fafc;
+        --text-secondary: #cbd5e1;
+        --text-muted: #8b95a5;
+        --accent: #e63946;
+        --accent-hover: #cf2e3b;
+        --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+        --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+        --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      *, *::before, *::after { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg-canvas);
+        color: var(--text-primary);
+        font-family: var(--font-sans);
+        font-size: 15px;
+        line-height: 1.65;
+        letter-spacing: 0.01em;
+      }
+      a { color: inherit; text-decoration: none; }
+      .container { width: 100%; max-width: 980px; margin: 0 auto; padding: 0 24px; }
+      header.topbar {
+        position: sticky;
+        top: 0;
+        z-index: 40;
+        background: rgba(16, 18, 21, 0.94);
+        backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--border-subtle);
+      }
+      .topbar-inner {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 0 24px;
+        height: 60px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 32px;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: 18px;
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+      .nav-links { display: flex; gap: 28px; font-size: 14px; font-weight: 500; }
+      .nav-links a {
+        color: var(--text-muted);
+        white-space: nowrap;
+        padding: 4px 0;
+        border-bottom: 2px solid transparent;
+      }
+      .nav-links a:hover, .nav-links a.active { color: var(--text-primary); }
+      .nav-links a.active { border-bottom-color: var(--accent); }
+      .btn-primary {
+        padding: 9px 18px;
+        min-height: 40px;
+        display: inline-flex;
+        align-items: center;
+        background: var(--accent);
+        color: #fff;
+        font-size: 14px;
+        font-weight: 600;
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+      .btn-primary:hover { background: var(--accent-hover); }
+      main { padding: 64px 0 96px; }
+      .meta-line { font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); }
+      h1, h2 { font-family: var(--font-display); letter-spacing: -0.025em; text-wrap: balance; }
+      h1 { font-size: clamp(2rem, 3.6vw, 3rem); margin: 12px 0 16px; }
+      h2 { font-size: 20px; margin: 40px 0 12px; }
+      .lead { color: var(--text-secondary); max-width: 68ch; margin: 0 0 32px; }
+      pre.license-text {
+        background: var(--bg-code);
+        border: 1px solid var(--border-subtle);
+        padding: 28px;
+        overflow-x: auto;
+        font-family: var(--font-mono);
+        font-size: 12.5px;
+        line-height: 1.65;
+        color: var(--text-secondary);
+        white-space: pre-wrap;
+      }
+      footer {
+        border-top: 1px solid var(--border-subtle);
+        padding: 32px 0;
+        color: var(--text-muted);
+        font-size: 13px;
+      }
+      .footer-inner {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 0 24px;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 16px;
+      }
+      .footer-links { display: flex; flex-wrap: wrap; gap: 20px; }
+      .footer-links a:hover { color: var(--text-primary); }
+      @media (max-width: 920px) { .nav-links { display: none; } }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="./index.html">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="20" height="20" stroke="#E63946" stroke-width="2" />
+            <path d="M7 17V7h3v7h7v3H7Z" fill="#F8FAFC" />
+          </svg>
+          <span>Llamero</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="./index.html">Overview</a>
+          <a href="./downloads.html">Downloads</a>
+          <a href="https://github.com/nicolascafaldo/llamero#documentation--legal">Docs</a>
+          <a href="./license.html" class="active">License</a>
+          <a href="./tos.html">Terms</a>
+        </nav>
+        <a class="btn-primary" href="./downloads.html">Download Release</a>
+      </div>
+    </header>
+
+    <main>
+      <div class="container">
+        <div class="meta-line">Legal / Open-Source License / SPDX: Apache-2.0</div>
+        <h1>Apache License, Version 2.0</h1>
+        <p class="lead">
+          Llamero and its bundled extensions suite are open-source software licensed under the
+          Apache License, Version 2.0. You may freely use, modify, and redistribute Llamero in
+          accordance with the full license text below.
+        </p>
+
+        <pre class="license-text">                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work.
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship.
+
+      "Contribution" shall mean any work of authorship intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner.
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      patent license to make, have made, use, offer to sell, sell, import,
+      and otherwise transfer the Work.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, provided that You give recipients a copy of this
+      License, carry prominent notices on modified files, and retain all
+      copyright, patent, trademark, and NOTICE attributions.
+
+   5. Submission of Contributions. Contributions submitted for inclusion
+      in the Work are licensed under Apache 2.0 without additional terms.
+
+   6. Trademarks. This License does not grant permission to use trade
+      names, trademarks, service marks, or product names of the Licensor.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or agreed
+      to in writing, Licensor provides the Work on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+
+   8. Limitation of Liability. In no event and under no legal theory shall
+      any Contributor be liable to You for direct, indirect, special,
+      incidental, or consequential damages arising out of use of the Work.
+
+   9. Accepting Warranty or Additional Liability. When redistributing, You
+      may offer support or warranty solely on Your own behalf and responsibility.
+
+   Copyright 2026 Llamero Contributors
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0</pre>
+
+        <h2>Third-Party Notices</h2>
+        <p style="color: var(--text-secondary)">
+          Llamero integrates with open-source components governed by their own licenses (including
+          <code>llama.cpp</code>, Electron, React, Express, Vite, Tailwind CSS, Lucide Icons,
+          <code>yaml</code>, <code>dotenv</code>, and <code>qrcode</code>). See the repository
+          <a href="https://github.com/nicolascafaldo/llamero/blob/main/NOTICE" style="color: var(--text-primary); text-decoration: underline">NOTICE</a>
+          and
+          <a href="https://github.com/nicolascafaldo/llamero/blob/main/LICENSE" style="color: var(--text-primary); text-decoration: underline">LICENSE</a>
+          files for full verbatim text. Machine-learning model weights (GGUF files) remain subject
+          to their respective model publishers' licenses.
+        </p>
+      </div>
+    </main>
+
+    <footer>
+      <div class="footer-inner">
+        <div>Copyright 2026 Llamero Contributors · Licensed under Apache License 2.0</div>
+        <div class="footer-links">
+          <a href="./index.html">Overview</a>
+          <a href="./downloads.html">Downloads</a>
+          <a href="./license.html">License</a>
+          <a href="./tos.html">Terms of Service</a>
+          <a href="https://github.com/nicolascafaldo/llamero">GitHub</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

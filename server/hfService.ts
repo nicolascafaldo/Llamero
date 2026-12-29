@@ -539,6 +539,9 @@ export class HfPullManager {
               : targetPath;
           const safeToRegister = shouldScan ? this.verifyPulledGguf(job, scannedPath) : true;
           if (safeToRegister) {
+            if (scannedPath !== targetPath) {
+              job.targetPath = path.relative(localDir, scannedPath);
+            }
             job.status = 'completed';
             job.bytesDownloaded = job.totalBytes;
             job.completedAt = Date.now();
@@ -601,32 +604,55 @@ export class HfPullManager {
 
       const tempPath = `${targetPath}.part`;
       const writer = fs.createWriteStream(tempPath);
+      let writerErr: Error | null = null;
+      writer.on('error', (err) => {
+        writerErr = err;
+      });
       const nodeStream = Readable.fromWeb(res.body as unknown as import('node:stream/web').ReadableStream);
 
       let lastTick = Date.now();
       let bytesSinceTick = 0;
 
-      for await (const chunk of nodeStream) {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        if (!writer.write(buf)) {
-          await new Promise<void>((r) => writer.once('drain', r));
-        }
-        job.bytesDownloaded += buf.length;
-        bytesSinceTick += buf.length;
+      try {
+        for await (const chunk of nodeStream) {
+          if (writerErr) throw writerErr;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (!writer.write(buf)) {
+            await new Promise<void>((resolveDrain, rejectDrain) => {
+              const onDrain = () => {
+                writer.off('error', onErr);
+                resolveDrain();
+              };
+              const onErr = (err: Error) => {
+                writer.off('drain', onDrain);
+                rejectDrain(err);
+              };
+              writer.once('drain', onDrain);
+              writer.once('error', onErr);
+            });
+          }
+          job.bytesDownloaded += buf.length;
+          bytesSinceTick += buf.length;
 
-        const now = Date.now();
-        if (now - lastTick >= 350) {
-          job.speedBytesPerSec = Math.round((bytesSinceTick * 1000) / Math.max(1, now - lastTick));
-          lastTick = now;
-          bytesSinceTick = 0;
-          this.onUpdate({ ...job });
+          const now = Date.now();
+          if (now - lastTick >= 350) {
+            job.speedBytesPerSec = Math.round((bytesSinceTick * 1000) / Math.max(1, now - lastTick));
+            lastTick = now;
+            bytesSinceTick = 0;
+            this.onUpdate({ ...job });
+          }
         }
+
+        if (writerErr) throw writerErr;
+
+        await new Promise<void>((resolve, reject) => {
+          writer.once('error', reject);
+          writer.end(() => resolve());
+        });
+      } catch (streamErr) {
+        writer.destroy();
+        throw streamErr;
       }
-
-      await new Promise<void>((resolve, reject) => {
-        writer.end(() => resolve());
-        writer.on('error', reject);
-      });
 
       fs.renameSync(tempPath, targetPath);
 

@@ -14,9 +14,14 @@ export interface HostEnvironmentSummary {
   platform: string;
   osName: string;
   arch: string;
+  username: string;
+  hostname: string;
   homeDir: string;
   shell: string;
   displayServer: string;
+  desktopEnvironment: string;
+  gpuSummary: string[];
+  commonUserDirs: string[];
   packageManagers: string[];
   osPackageManagers: string[];
   appPackageManagers: string[];
@@ -306,6 +311,71 @@ export function getHostEnvironmentSummary(): HostEnvironmentSummary {
           ? 'x11'
           : 'headless';
 
+  const desktopEnvironment =
+    process.env.XDG_CURRENT_DESKTOP ||
+    process.env.DESKTOP_SESSION ||
+    (process.platform === 'darwin' ? 'macOS Aqua' : '');
+
+  let username = process.env.USER || process.env.USERNAME || '';
+  try {
+    username = os.userInfo().username || username;
+  } catch {
+    // ignore container userInfo lookup failure
+  }
+  const hostname = os.hostname();
+
+  const commonUserDirs = [
+    'Desktop',
+    'Documents',
+    'Downloads',
+    'Pictures',
+    'Projects',
+    'llamero',
+  ]
+    .filter((sub) => {
+      try {
+        const full = path.join(home, sub);
+        return fs.existsSync(full) && fs.statSync(full).isDirectory();
+      } catch {
+        return false;
+      }
+    })
+    .map((sub) => `~/${sub}`);
+
+  const gpuSummary: string[] = [];
+  const nvBin = findBinaryInPath('nvidia-smi', env);
+  if (nvBin) {
+    const nvRes = safeExecFile(
+      nvBin,
+      ['--query-gpu=name,memory.total', '--format=csv,noheader'],
+      env,
+      1500
+    );
+    if (nvRes.ok && nvRes.stdout) {
+      for (const line of nvRes.stdout.split('\n').slice(0, 4)) {
+        const cleaned = line.trim();
+        if (cleaned) gpuSummary.push(cleaned);
+      }
+    }
+  }
+  if (gpuSummary.length === 0 && process.platform === 'linux') {
+    const lspciBin = findBinaryInPath('lspci', env);
+    if (lspciBin) {
+      const lspciRes = safeExecFile(lspciBin, [], env, 1500);
+      if (lspciRes.ok && lspciRes.stdout) {
+        for (const line of lspciRes.stdout.split('\n')) {
+          if (/VGA compatible controller|3D controller|Display controller/i.test(line)) {
+            const idx = line.indexOf(': ');
+            const name = (idx >= 0 ? line.slice(idx + 2) : line).trim();
+            if (name && gpuSummary.length < 4) gpuSummary.push(name);
+          }
+        }
+      }
+    }
+  } else if (gpuSummary.length === 0 && process.platform === 'darwin') {
+    gpuSummary.push(process.arch === 'arm64' ? 'Apple Silicon GPU (Metal)' : 'macOS GPU (Metal)');
+  }
+
   const packageManagerGuide: string[] = [];
   if (osPackageManagers.includes('dnf')) {
     packageManagerGuide.push(
@@ -355,9 +425,14 @@ export function getHostEnvironmentSummary(): HostEnvironmentSummary {
     platform: process.platform,
     osName: detectOsPrettyName(),
     arch: process.arch,
+    username: username || 'user',
+    hostname,
     homeDir: home,
     shell: process.env.SHELL || '/bin/bash',
     displayServer,
+    desktopEnvironment,
+    gpuSummary,
+    commonUserDirs,
     packageManagers: [...osPackageManagers, ...appPackageManagers, ...languageManagers],
     osPackageManagers,
     appPackageManagers,
@@ -422,8 +497,9 @@ function checkWorkspaceManifestDeps(
       // ignore invalid json
     }
   }
-  const nmPath = path.join(workspacePath, 'node_modules', query);
-  if (fs.existsSync(nmPath)) {
+  const nmRoot = path.resolve(workspacePath, 'node_modules');
+  const nmPath = path.resolve(nmRoot, query);
+  if (nmPath.startsWith(nmRoot + path.sep) && fs.existsSync(nmPath)) {
     locations.push(nmPath);
     details.push(`Installed in workspace node_modules/${query}`);
   }
@@ -771,8 +847,9 @@ print('\\n'.join(found))
       if (npmBin) {
         const rootRes = safeExecFile(npmBin, ['root', '-g'], env, 1500);
         if (rootRes.ok && rootRes.stdout) {
-          const globalPkgDir = path.join(rootRes.stdout, query);
-          if (fs.existsSync(globalPkgDir)) {
+          const globalRoot = path.resolve(rootRes.stdout);
+          const globalPkgDir = path.resolve(globalRoot, query);
+          if (globalPkgDir.startsWith(globalRoot + path.sep) && fs.existsSync(globalPkgDir)) {
             locations.push(globalPkgDir);
             details.push(`Global npm package: ${globalPkgDir}`);
           }

@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { GitChangeFile, WorkspaceEntry } from '../shared/harnessTypes.ts';
 
@@ -60,8 +61,15 @@ const MAX_FILE_READ_BYTES = 512 * 1024;
 const MAX_TREE_NODES = 600;
 const MAX_TREE_DEPTH = 4;
 
+function expandLeadingTilde(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/')) return path.join(os.homedir(), trimmed.slice(2));
+  return trimmed;
+}
+
 export function resolveWorkspaceRoot(workspacePath: string): string {
-  const resolved = path.resolve(workspacePath);
+  const resolved = path.resolve(expandLeadingTilde(workspacePath));
   if (!fs.existsSync(resolved)) {
     throw new Error(`Workspace folder does not exist: ${resolved}`);
   }
@@ -70,6 +78,142 @@ export function resolveWorkspaceRoot(workspacePath: string): string {
     throw new Error(`Workspace path is not a directory: ${resolved}`);
   }
   return fs.realpathSync(resolved);
+}
+
+export interface ResolvedWorkspacePath {
+  root: string;
+  absolutePath: string;
+  relativePath: string;
+  isOutsideWorkspace: boolean;
+}
+
+/**
+ * Resolves a relative, `~/...`, or absolute path against the active workspace.
+ * By default (`allowOutsideWorkspace: false`), strictly confines paths inside the workspace
+ * and blocks `..` traversal and symlink escapes.
+ * Agent tools may opt into `allowOutsideWorkspace: true` (gated by permission rules) so models
+ * can locate, inspect, and edit files anywhere on the host when needed.
+ */
+export function resolveWorkspacePath(
+  workspacePath: string,
+  targetPath: string,
+  options?: { allowNewFile?: boolean; allowOutsideWorkspace?: boolean }
+): ResolvedWorkspacePath {
+  const allowNewFile = Boolean(options?.allowNewFile);
+  const allowOutside = Boolean(options?.allowOutsideWorkspace);
+  const root = resolveWorkspaceRoot(workspacePath);
+  const cleanedTarget = expandLeadingTilde(targetPath);
+  const candidate =
+    !cleanedTarget || cleanedTarget === '.' || cleanedTarget === './'
+      ? root
+      : path.isAbsolute(cleanedTarget)
+        ? path.resolve(cleanedTarget)
+        : path.resolve(root, cleanedTarget);
+
+  const relCheck = path.relative(root, candidate);
+  const candidateOutside = relCheck.startsWith('..') || path.isAbsolute(relCheck);
+  if (candidateOutside && !allowOutside) {
+    throw new Error(`Access denied: "${targetPath}" is outside the active workspace (${root}).`);
+  }
+
+  if (fs.existsSync(candidate)) {
+    const real = fs.realpathSync(candidate);
+    const realRel = path.relative(root, real);
+    const realOutside = realRel.startsWith('..') || path.isAbsolute(realRel);
+    if (realOutside && !allowOutside) {
+      throw new Error(`Access denied: symlink "${targetPath}" escapes the active workspace.`);
+    }
+    const normalizedAbs = real.split(path.sep).join('/');
+    return {
+      root,
+      absolutePath: real,
+      relativePath: realOutside ? normalizedAbs : realRel.split(path.sep).join('/'),
+      isOutsideWorkspace: realOutside,
+    };
+  }
+
+  if (!allowNewFile) {
+    const hint = allowOutside
+      ? ' If the file is outside the active workspace, pass an absolute or ~/ path (e.g. path="~" or path="~/Downloads") to find_files, list_files, search_files, or read_file.'
+      : '';
+    throw new Error(`File or directory not found (${candidate}): ${targetPath}.${hint}`);
+  }
+
+  // Verify the nearest existing ancestor
+  let ancestor = path.dirname(candidate);
+  while (!fs.existsSync(ancestor)) {
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) break;
+    ancestor = parent;
+  }
+  const realAncestor = fs.existsSync(ancestor) ? fs.realpathSync(ancestor) : ancestor;
+  const ancestorRel = path.relative(root, realAncestor);
+  const ancestorOutside = ancestorRel.startsWith('..') || path.isAbsolute(ancestorRel);
+  if (ancestorOutside && !allowOutside) {
+    throw new Error(`Access denied: target directory for "${targetPath}" escapes workspace.`);
+  }
+
+  const tail = path.relative(ancestor, candidate);
+  const finalAbs = tail ? path.join(realAncestor, tail) : realAncestor;
+  const finalRel = path.relative(root, finalAbs);
+  const finalOutside = finalRel.startsWith('..') || path.isAbsolute(finalRel);
+  const normalizedAbs = finalAbs.split(path.sep).join('/');
+
+  return {
+    root,
+    absolutePath: finalAbs,
+    relativePath: finalOutside ? normalizedAbs : finalRel.split(path.sep).join('/'),
+    isOutsideWorkspace: finalOutside,
+  };
+}
+
+/**
+ * Checks whether a requested relative, `~/...`, or absolute path resolves outside the workspace root.
+ */
+export function isPathOutsideWorkspace(workspacePath: string, targetPath: string): {
+  outside: boolean;
+  resolvedPath: string;
+} {
+  const root = resolveWorkspaceRoot(workspacePath);
+  const cleanedTarget = expandLeadingTilde(targetPath);
+  const candidate =
+    !cleanedTarget || cleanedTarget === '.' || cleanedTarget === './'
+      ? root
+      : path.isAbsolute(cleanedTarget)
+        ? path.resolve(cleanedTarget)
+        : path.resolve(root, cleanedTarget);
+
+  let effective = candidate;
+  if (fs.existsSync(candidate)) {
+    try {
+      effective = fs.realpathSync(candidate);
+    } catch {
+      effective = candidate;
+    }
+  } else {
+    let ancestor = path.dirname(candidate);
+    while (!fs.existsSync(ancestor)) {
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) break;
+      ancestor = parent;
+    }
+    if (fs.existsSync(ancestor)) {
+      try {
+        const realAnc = fs.realpathSync(ancestor);
+        const tail = path.relative(ancestor, candidate);
+        effective = tail ? path.join(realAnc, tail) : realAnc;
+      } catch {
+        effective = candidate;
+      }
+    }
+  }
+
+  const rel = path.relative(root, effective);
+  const outside = rel.startsWith('..') || path.isAbsolute(rel);
+  return {
+    outside,
+    resolvedPath: outside ? effective.split(path.sep).join('/') : rel.split(path.sep).join('/'),
+  };
 }
 
 /**
@@ -81,55 +225,11 @@ export function resolveConfinedWorkspacePath(
   targetPath: string,
   allowNewFile = false
 ): { root: string; absolutePath: string; relativePath: string } {
-  const root = resolveWorkspaceRoot(workspacePath);
-  const cleanedTarget = targetPath.trim();
-  const candidate =
-    !cleanedTarget || cleanedTarget === '.' || cleanedTarget === './'
-      ? root
-      : path.isAbsolute(cleanedTarget)
-        ? path.resolve(cleanedTarget)
-        : path.resolve(root, cleanedTarget);
-
-  const relCheck = path.relative(root, candidate);
-  if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
-    throw new Error(`Access denied: "${targetPath}" is outside the active workspace (${root}).`);
-  }
-
-  if (fs.existsSync(candidate)) {
-    const real = fs.realpathSync(candidate);
-    const realRel = path.relative(root, real);
-    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
-      throw new Error(`Access denied: symlink "${targetPath}" escapes the active workspace.`);
-    }
-    return {
-      root,
-      absolutePath: real,
-      relativePath: realRel.split(path.sep).join('/'),
-    };
-  }
-
-  if (!allowNewFile) {
-    throw new Error(`File or directory not found in workspace (${root}): ${targetPath}`);
-  }
-
-  // Verify the nearest existing ancestor stays inside workspace root
-  let ancestor = path.dirname(candidate);
-  while (!fs.existsSync(ancestor)) {
-    const parent = path.dirname(ancestor);
-    if (parent === ancestor) break;
-    ancestor = parent;
-  }
-  const realAncestor = fs.realpathSync(ancestor);
-  const ancestorRel = path.relative(root, realAncestor);
-  if (ancestorRel.startsWith('..') || path.isAbsolute(ancestorRel)) {
-    throw new Error(`Access denied: target directory for "${targetPath}" escapes workspace.`);
-  }
-
-  return {
-    root,
-    absolutePath: candidate,
-    relativePath: relCheck.split(path.sep).join('/'),
-  };
+  const { root, absolutePath, relativePath } = resolveWorkspacePath(workspacePath, targetPath, {
+    allowNewFile,
+    allowOutsideWorkspace: false,
+  });
+  return { root, absolutePath, relativePath };
 }
 
 function compileSimpleGlob(pattern: string): RegExp {
@@ -213,6 +313,7 @@ export function listWorkspaceDirectory(
     depth?: number;
     maxEntries?: number;
     includeIgnored?: boolean;
+    allowOutsideWorkspace?: boolean;
   }
 ): {
   baseRelative: string;
@@ -221,7 +322,12 @@ export function listWorkspaceDirectory(
   truncated: boolean;
 } {
   const sub = options?.subPath?.trim() || '.';
-  const { root, absolutePath, relativePath } = resolveConfinedWorkspacePath(workspacePath, sub, false);
+  const allowOutside = Boolean(options?.allowOutsideWorkspace);
+  const { root, absolutePath, relativePath, isOutsideWorkspace } = resolveWorkspacePath(
+    workspacePath,
+    sub,
+    { allowNewFile: false, allowOutsideWorkspace: allowOutside }
+  );
   const stat = fs.statSync(absolutePath);
   if (!stat.isDirectory()) {
     return {
@@ -237,6 +343,14 @@ export function listWorkspaceDirectory(
   const includeIgnored = Boolean(options?.includeIgnored);
   const results: Array<{ path: string; type: 'dir' | 'file'; sizeBytes?: number }> = [];
   let totalDiscovered = 0;
+  const visitedRealDirs = new Set<string>([absolutePath]);
+
+  const formatEntryPath = (abs: string): string => {
+    if (isOutsideWorkspace) {
+      return abs.split(path.sep).join('/');
+    }
+    return path.relative(root, abs).split(path.sep).join('/');
+  };
 
   const walk = (dir: string, currentDepth: number) => {
     if (currentDepth > maxDepth) return;
@@ -257,14 +371,18 @@ export function listWorkspaceDirectory(
       const abs = path.join(dir, d.name);
       let isDir = d.isDirectory();
       let isFile = d.isFile();
+      let realDirPath = abs;
       if (d.isSymbolicLink()) {
         try {
           const targetReal = fs.realpathSync(abs);
-          const relReal = path.relative(root, targetReal);
-          if (relReal.startsWith('..') || path.isAbsolute(relReal)) continue;
+          if (!allowOutside) {
+            const relReal = path.relative(root, targetReal);
+            if (relReal.startsWith('..') || path.isAbsolute(relReal)) continue;
+          }
           const st = fs.statSync(targetReal);
           isDir = st.isDirectory();
           isFile = st.isFile();
+          realDirPath = targetReal;
         } catch {
           continue;
         }
@@ -272,12 +390,12 @@ export function listWorkspaceDirectory(
 
       if (isDir && !includeIgnored && IGNORED_DIRS.has(d.name)) continue;
 
-      const rel = path.relative(root, abs).split(path.sep).join('/');
+      const entryPath = formatEntryPath(abs);
       totalDiscovered += 1;
 
       if (results.length < maxEntries) {
         if (isDir) {
-          results.push({ path: `${rel}/`, type: 'dir' });
+          results.push({ path: `${entryPath}/`, type: 'dir' });
         } else if (isFile) {
           let sizeBytes = 0;
           try {
@@ -285,11 +403,12 @@ export function listWorkspaceDirectory(
           } catch {
             // ignore
           }
-          results.push({ path: rel, type: 'file', sizeBytes });
+          results.push({ path: entryPath, type: 'file', sizeBytes });
         }
       }
 
-      if (isDir && currentDepth < maxDepth) {
+      if (isDir && currentDepth < maxDepth && !visitedRealDirs.has(realDirPath)) {
+        visitedRealDirs.add(realDirPath);
         walk(abs, currentDepth + 1);
       }
     }
@@ -306,7 +425,7 @@ export function listWorkspaceDirectory(
 }
 
 /**
- * Deeply locates files across the entire workspace (up to depth 12 / 12,000 files)
+ * Deeply locates files across the workspace or an external directory (up to depth 12 / 12,000 files)
  * matching a glob pattern (`*.tsx`, `**\/mcp*`) or case-insensitive filename/path substring.
  */
 export function findWorkspaceFiles(
@@ -315,6 +434,7 @@ export function findWorkspaceFiles(
     pattern?: string;
     subPath?: string;
     maxResults?: number;
+    allowOutsideWorkspace?: boolean;
   }
 ): {
   baseRelative: string;
@@ -323,7 +443,12 @@ export function findWorkspaceFiles(
   scannedFiles: number;
 } {
   const sub = options?.subPath?.trim() || '.';
-  const { root, absolutePath, relativePath } = resolveConfinedWorkspacePath(workspacePath, sub, false);
+  const allowOutside = Boolean(options?.allowOutsideWorkspace);
+  const { root, absolutePath, relativePath, isOutsideWorkspace } = resolveWorkspacePath(
+    workspacePath,
+    sub,
+    { allowNewFile: false, allowOutsideWorkspace: allowOutside }
+  );
   const rawPattern = (options?.pattern || '').trim();
   const maxResults = Math.max(10, Math.min(4000, options?.maxResults ?? 120));
 
@@ -337,6 +462,7 @@ export function findWorkspaceFiles(
   let scannedFiles = 0;
   const maxScanned = 12000;
   const maxDepth = 12;
+  const visitedRealDirs = new Set<string>([absolutePath]);
 
   const walk = (dir: string, depth: number) => {
     if (depth > maxDepth || scannedFiles >= maxScanned) return;
@@ -349,24 +475,45 @@ export function findWorkspaceFiles(
 
     for (const d of dirents) {
       if (scannedFiles >= maxScanned) break;
-      if (d.isSymbolicLink()) continue;
       const abs = path.join(dir, d.name);
-      if (d.isDirectory()) {
+      let isDir = d.isDirectory();
+      let isFile = d.isFile();
+      let realDirPath = abs;
+      if (d.isSymbolicLink()) {
+        if (!allowOutside) continue;
+        try {
+          const targetReal = fs.realpathSync(abs);
+          const st = fs.statSync(targetReal);
+          isDir = st.isDirectory();
+          isFile = st.isFile();
+          realDirPath = targetReal;
+        } catch {
+          continue;
+        }
+      }
+      if (isDir) {
         // Only skip ignored directories when traversing from above (if user explicitly passed subPath into one, walk it)
         if (IGNORED_DIRS.has(d.name)) continue;
-        walk(abs, depth + 1);
-      } else if (d.isFile()) {
+        if (!visitedRealDirs.has(realDirPath)) {
+          visitedRealDirs.add(realDirPath);
+          walk(abs, depth + 1);
+        }
+      } else if (isFile) {
         scannedFiles += 1;
-        const rel = path.relative(root, abs).split(path.sep).join('/');
+        const matchKey = isOutsideWorkspace
+          ? path.relative(absolutePath, abs).split(path.sep).join('/')
+          : path.relative(root, abs).split(path.sep).join('/');
+        const outPath = isOutsideWorkspace ? abs.split(path.sep).join('/') : matchKey;
         const matched = !rawPattern
           ? true
           : isGlob
-            ? Boolean(globRe?.test(rel) || globBasenameRe?.test(d.name))
-            : rel.toLowerCase().includes(lowerNeedle);
+            ? Boolean(globRe?.test(matchKey) || globBasenameRe?.test(d.name))
+            : matchKey.toLowerCase().includes(lowerNeedle) ||
+              outPath.toLowerCase().includes(lowerNeedle);
         if (matched) {
           totalMatched += 1;
           if (matches.length < maxResults) {
-            matches.push(rel);
+            matches.push(outPath);
           }
         }
       }
@@ -408,7 +555,7 @@ export function flattenWorkspaceFiles(entries: WorkspaceEntry[]): string[] {
 export function readWorkspaceFile(
   workspacePath: string,
   targetPath: string,
-  options?: { startLine?: number; endLine?: number }
+  options?: { startLine?: number; endLine?: number; allowOutsideWorkspace?: boolean }
 ): {
   relativePath: string;
   content: string;
@@ -416,8 +563,13 @@ export function readWorkspaceFile(
   lineCount: number;
   startLine: number;
   endLine: number;
+  isOutsideWorkspace: boolean;
 } {
-  const { absolutePath, relativePath } = resolveConfinedWorkspacePath(workspacePath, targetPath, false);
+  const { absolutePath, relativePath, isOutsideWorkspace } = resolveWorkspacePath(
+    workspacePath,
+    targetPath,
+    { allowNewFile: false, allowOutsideWorkspace: Boolean(options?.allowOutsideWorkspace) }
+  );
   const stat = fs.statSync(absolutePath);
   if (!stat.isFile()) {
     throw new Error(`Not a file (it is a directory — use list_files with path="${relativePath || '.'}" instead): ${relativePath}`);
@@ -453,6 +605,7 @@ export function readWorkspaceFile(
     lineCount: totalLines,
     startLine: reqStart,
     endLine: reqEnd,
+    isOutsideWorkspace,
   };
 }
 
@@ -486,9 +639,14 @@ export function buildSimpleUnifiedDiff(
 export function writeWorkspaceFile(
   workspacePath: string,
   targetPath: string,
-  content: string
-): { relativePath: string; diffPreview: string; created: boolean } {
-  const { absolutePath, relativePath } = resolveConfinedWorkspacePath(workspacePath, targetPath, true);
+  content: string,
+  options?: { allowOutsideWorkspace?: boolean }
+): { relativePath: string; diffPreview: string; created: boolean; isOutsideWorkspace: boolean } {
+  const { absolutePath, relativePath, isOutsideWorkspace } = resolveWorkspacePath(
+    workspacePath,
+    targetPath,
+    { allowNewFile: true, allowOutsideWorkspace: Boolean(options?.allowOutsideWorkspace) }
+  );
   const existed = fs.existsSync(absolutePath);
   const before = existed ? fs.readFileSync(absolutePath, 'utf8') : '';
   fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
@@ -497,6 +655,7 @@ export function writeWorkspaceFile(
     relativePath,
     diffPreview: buildSimpleUnifiedDiff(relativePath, before, content),
     created: !existed,
+    isOutsideWorkspace,
   };
 }
 
@@ -504,18 +663,82 @@ export function patchWorkspaceFile(
   workspacePath: string,
   targetPath: string,
   oldText: string,
-  newText: string
-): { relativePath: string; diffPreview: string } {
-  const { absolutePath, relativePath } = resolveConfinedWorkspacePath(workspacePath, targetPath, false);
-  const before = fs.readFileSync(absolutePath, 'utf8');
-  if (!before.includes(oldText)) {
-    throw new Error(`Could not find target snippet in ${relativePath}. Read the exact lines with read_file first.`);
+  newText: string,
+  options?: { allowOutsideWorkspace?: boolean }
+): { relativePath: string; diffPreview: string; isOutsideWorkspace: boolean } {
+  if (!oldText) {
+    throw new Error(
+      `patch_file requires a non-empty oldText snippet. Read ${targetPath} with read_file first or use write_file to create/replace the entire file.`
+    );
   }
-  const after = before.replace(oldText, newText);
+  const { absolutePath, relativePath, isOutsideWorkspace } = resolveWorkspacePath(
+    workspacePath,
+    targetPath,
+    { allowNewFile: false, allowOutsideWorkspace: Boolean(options?.allowOutsideWorkspace) }
+  );
+  const before = fs.readFileSync(absolutePath, 'utf8');
+  const usesCrlf = before.includes('\r\n');
+  let after: string | null = null;
+
+  if (before.includes(oldText)) {
+    const replacement =
+      usesCrlf && !newText.includes('\r\n') && newText.includes('\n')
+        ? newText.replace(/\n/g, '\r\n')
+        : newText;
+    // Use replacer callback so special patterns like $&, $$, $', $` in newText are inserted verbatim
+    after = before.replace(oldText, () => replacement);
+  } else {
+    // Tolerate LF-formatted patches against CRLF files while preserving the file's original line endings
+    const normalizedBefore = before.replace(/\r\n/g, '\n');
+    const normalizedOld = oldText.replace(/\r\n/g, '\n');
+    const normalizedNew = newText.replace(/\r\n/g, '\n');
+    if (normalizedBefore.includes(normalizedOld)) {
+      const patchedLf = normalizedBefore.replace(normalizedOld, () => normalizedNew);
+      after = usesCrlf ? patchedLf.replace(/\n/g, '\r\n') : patchedLf;
+    } else {
+      // Safe fallback: match line-by-line ignoring only trailing horizontal whitespace if match is unique
+      const fileLines = normalizedBefore.split('\n');
+      const oldLines = normalizedOld.split('\n');
+      if (oldLines.length > 0 && oldLines.length <= fileLines.length) {
+        const matchIndices: number[] = [];
+        for (let i = 0; i <= fileLines.length - oldLines.length; i += 1) {
+          let allMatch = true;
+          for (let j = 0; j < oldLines.length; j += 1) {
+            if (fileLines[i + j].replace(/[ \t]+$/, '') !== oldLines[j].replace(/[ \t]+$/, '')) {
+              allMatch = false;
+              break;
+            }
+          }
+          if (allMatch) {
+            matchIndices.push(i);
+            if (matchIndices.length > 1) break;
+          }
+        }
+        if (matchIndices.length === 1) {
+          const start = matchIndices[0];
+          const replacementLines = normalizedNew.split('\n');
+          const nextLines = [
+            ...fileLines.slice(0, start),
+            ...replacementLines,
+            ...fileLines.slice(start + oldLines.length),
+          ];
+          const patchedLf = nextLines.join('\n');
+          after = usesCrlf ? patchedLf.replace(/\n/g, '\r\n') : patchedLf;
+        }
+      }
+    }
+  }
+
+  if (after === null) {
+    throw new Error(
+      `Could not find target snippet in ${relativePath}. Read the exact lines with read_file first (and omit the "N: " line-number prefixes shown by read_file).`
+    );
+  }
   fs.writeFileSync(absolutePath, after, 'utf8');
   return {
     relativePath,
     diffPreview: buildSimpleUnifiedDiff(relativePath, before, after),
+    isOutsideWorkspace,
   };
 }
 
@@ -529,6 +752,7 @@ export function searchWorkspaceText(
         glob?: string;
         regex?: boolean;
         maxMatches?: number;
+        allowOutsideWorkspace?: boolean;
       } = 60
 ): Array<{ file: string; line: number; text: string }> {
   const q = query.trim();
@@ -540,7 +764,11 @@ export function searchWorkspaceText(
       : maxMatchesOrOptions || {};
   const maxMatches = Math.max(5, Math.min(200, opts.maxMatches ?? 60));
   const sub = opts.subPath?.trim() || '.';
-  const { root, absolutePath } = resolveConfinedWorkspacePath(workspacePath, sub, false);
+  const allowOutside = Boolean(opts.allowOutsideWorkspace);
+  const { root, absolutePath, isOutsideWorkspace } = resolveWorkspacePath(workspacePath, sub, {
+    allowNewFile: false,
+    allowOutsideWorkspace: allowOutside,
+  });
   const globPattern = opts.glob?.trim() || '';
 
   // Auto-detect regex syntax when caller passes regex patterns like `foo|bar` or `fn\s+\w+`
@@ -561,6 +789,7 @@ export function searchWorkspaceText(
   const rgBin = findBinaryInPath('rg', env);
   if (rgBin) {
     const rgArgs = [
+      '--with-filename',
       '--no-heading',
       '--line-number',
       '--color=never',
@@ -593,15 +822,17 @@ export function searchWorkspaceText(
         maxBuffer: 2 * 1024 * 1024,
       });
       if ((res.status === 0 || res.status === 1) && !res.error) {
-        const lines = (res.stdout || '').split('\n').filter(Boolean);
+        const lines = (res.stdout || '').replace(/\r\n/g, '\n').split('\n').filter(Boolean);
         const hits: Array<{ file: string; line: number; text: string }> = [];
         for (const line of lines) {
           if (hits.length >= maxMatches) break;
           const m = line.match(/^(.+?):(\d+):(.*)$/);
           if (!m) continue;
-          const relFile = path.isAbsolute(m[1])
-            ? path.relative(root, m[1]).split(path.sep).join('/')
-            : m[1].split(path.sep).join('/');
+          const relFile = isOutsideWorkspace
+            ? m[1].split(path.sep).join('/')
+            : path.isAbsolute(m[1])
+              ? path.relative(root, m[1]).split(path.sep).join('/')
+              : m[1].split(path.sep).join('/');
           hits.push({
             file: relFile,
             line: Number.parseInt(m[2], 10) || 1,
@@ -620,6 +851,7 @@ export function searchWorkspaceText(
     subPath: sub,
     pattern: globPattern || undefined,
     maxResults: 4000,
+    allowOutsideWorkspace: allowOutside,
   });
   const lowerQ = q.toLowerCase();
   const matches: Array<{ file: string; line: number; text: string }> = [];
@@ -629,7 +861,7 @@ export function searchWorkspaceText(
     const ext = path.extname(rel).toLowerCase();
     if (BINARY_EXTENSIONS.has(ext)) continue;
     try {
-      const abs = path.join(root, rel);
+      const abs = path.isAbsolute(rel) ? rel : path.join(root, rel);
       const stat = fs.statSync(abs);
       if (stat.size > 512 * 1024) continue;
       const lines = fs.readFileSync(abs, 'utf8').split('\n');
@@ -707,18 +939,35 @@ export function getWorkspaceGitInfo(workspacePath: string): {
 } {
   const root = resolveWorkspaceRoot(workspacePath);
   const gitEnv = getEnrichedEnv();
-  const branchRes = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+  const gitCheck = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], {
     cwd: root,
     encoding: 'utf8',
     timeout: 4000,
     env: gitEnv,
   });
 
-  if (branchRes.status !== 0) {
+  if (gitCheck.status !== 0 || gitCheck.stdout.trim() !== 'true') {
     return { isGitRepo: false, branch: null, changes: [] };
   }
 
-  const branch = branchRes.stdout.trim() || 'HEAD';
+  const branchRes = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 4000,
+    env: gitEnv,
+  });
+  const hasHead = branchRes.status === 0;
+  let branch: string = hasHead ? branchRes.stdout.trim() || 'HEAD' : '';
+  if (!branch) {
+    const symRef = spawnSync('git', ['symbolic-ref', '--short', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 4000,
+      env: gitEnv,
+    });
+    branch = symRef.status === 0 && symRef.stdout.trim() ? symRef.stdout.trim() : 'unborn';
+  }
+
   const statusRes = spawnSync('git', ['status', '--porcelain=v1'], {
     cwd: root,
     encoding: 'utf8',
@@ -730,7 +979,11 @@ export function getWorkspaceGitInfo(workspacePath: string): {
 
   for (const line of lines.slice(0, 40)) {
     const code = line.slice(0, 2).trim() || 'M';
-    const rawPath = line.slice(3).trim().replace(/^"|"$/g, '');
+    let rawPath = line.slice(3).trim();
+    if ((code.includes('R') || code.includes('C')) && rawPath.includes(' -> ')) {
+      rawPath = rawPath.split(' -> ').pop()!.trim();
+    }
+    rawPath = rawPath.replace(/^"|"$/g, '');
     if (!rawPath || rawPath.startsWith('.llamad/')) continue;
 
     let diff = '';
@@ -747,7 +1000,8 @@ export function getWorkspaceGitInfo(workspacePath: string): {
         diff = `(Untracked file: ${rawPath})`;
       }
     } else {
-      const diffRes = spawnSync('git', ['diff', 'HEAD', '--', rawPath], {
+      const diffArgs = hasHead ? ['diff', 'HEAD', '--', rawPath] : ['diff', '--cached', '--', rawPath];
+      const diffRes = spawnSync('git', diffArgs, {
         cwd: root,
         encoding: 'utf8',
         timeout: 5000,
