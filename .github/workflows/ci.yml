@@ -45,7 +45,7 @@ jobs:
       - name: Validate llamero.jsonc manifest
         run: npx tsx -e "import { readLlameroJsonc } from './server/extensionsStore.ts'; readLlameroJsonc(); console.log('llamero.jsonc OK');"
 
-      - name: Build hosted website bundle
+      - name: Build default bundle
         run: npm run build
 
       - name: Build standalone app-only bundle

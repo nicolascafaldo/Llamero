@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LLAMERO_APP_ROOT, resolveAppPath, resolveModelsDir } from './server/appRoot.ts';
 import type { DaemonConfig, ModelEntry, PullMethod } from './shared/types.ts';
 import {
@@ -2612,8 +2612,20 @@ async function startServer() {
   // 4c. Optional Hosted Public Website Routes (omitted in standalone app builds)
   // =========================================================================
   if (process.env.LLAMERO_STANDALONE_APP !== 'true') {
-    const { registerPublicWebsiteRoutes } = await import('./website/serverRoutes.ts');
-    registerPublicWebsiteRoutes(app, orchestrator, lifecycle);
+    const websiteRoutesPath = resolveAppPath('website/serverRoutes.ts');
+    if (fs.existsSync(websiteRoutesPath)) {
+      const websiteRoutesUrl = pathToFileURL(websiteRoutesPath).href;
+      const websiteRoutesMod = (await import(
+        /* @vite-ignore */ websiteRoutesUrl
+      )) as {
+        registerPublicWebsiteRoutes?: (
+          app: express.Express,
+          orchestrator: AgentOrchestrator,
+          lifecycle: LlamaLifecycleManager
+        ) => void;
+      };
+      websiteRoutesMod.registerPublicWebsiteRoutes?.(app, orchestrator, lifecycle);
+    }
   }
 
   // =========================================================================

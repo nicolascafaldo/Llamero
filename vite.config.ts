@@ -8,17 +8,19 @@ import { defineConfig } from 'vite';
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(() => {
-  const isAppOnlyBuild = process.env.LLAMERO_BUILD_TARGET === 'app';
+  const hasPublicWebsite = fs.existsSync(path.resolve(ROOT_DIR, 'website/main.tsx'));
+  const isExplicitAppBuild = process.env.LLAMERO_BUILD_TARGET === 'app';
+  const isAppOnlyBuild = isExplicitAppBuild || !hasPublicWebsite;
   const outDir = process.env.LLAMERO_OUT_DIR
     ? path.resolve(process.env.LLAMERO_OUT_DIR)
-    : path.resolve(ROOT_DIR, isAppOnlyBuild ? 'dist-app' : 'dist');
+    : path.resolve(ROOT_DIR, isExplicitAppBuild ? 'dist-app' : 'dist');
 
   return {
     plugins: [
       react(),
       tailwindcss(),
-      // For standalone app builds (LLAMERO_BUILD_TARGET=app), swap the entry
-      // script to /src/main.tsx so zero website code or assets are bundled.
+      // For standalone app builds (LLAMERO_BUILD_TARGET=app) or git clones where
+      // website/ is excluded, swap the entry script to /src/main.tsx cleanly.
       ...(isAppOnlyBuild
         ? [
             {

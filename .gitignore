@@ -21,6 +21,11 @@ releases/synced/
 .env*
 !.env.example
 
+# Public website (excluded from git)
+/website/
+/downloads.html
+/docs/*.html
+
 # OS artifacts
 .DS_Store
 Thumbs.db
